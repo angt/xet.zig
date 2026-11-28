@@ -28,3 +28,25 @@ pub fn roundTrip(
     return file.file_hash;
 }
 ```
+
+## Transfer a directory
+
+Use one upload session for all files so they share Xorbs and dedup metadata.
+For a new snapshot, `.per_session` probes the first chunk once and samples
+later chunks. The default `.per_file` also probes the first chunk of each
+file, which can discover more existing data on the server.
+
+```zig
+var session = try client.uploadSession(gpa, .{});
+defer session.deinit();
+session.first_chunk_probe = .per_session;
+for (readers) |reader| try session.addFile(reader);
+try session.finish();
+for (session.results()) |file|
+    std.debug.print("{s}\n", .{xet.hash.toHex(file.file_hash)});
+```
+
+For independent output writers and a thread-safe client allocator, use
+`try client.downloadManyConcurrent(outputs, 4)` to run up to four batches
+of eight files concurrently. Use `client.downloadMany(outputs)` when the
+writers must be called in input order.

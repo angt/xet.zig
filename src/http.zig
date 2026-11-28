@@ -156,7 +156,7 @@ pub const Client = struct {
 
     pub const Output = struct { id: hashing.Hash, writer: *std.Io.Writer };
 
-    /// Download whole files in order. Adjacent authorized ranges can share one GET.
+    /// Download whole files in order. Files covered by a common or adjacent range can share one GET.
     /// Each writer is borrowed and left unflushed. Output can be partial on failure.
     pub fn downloadMany(self: *Client, outputs: []const Output) !void {
         var remaining = outputs;
@@ -164,6 +164,33 @@ pub const Client = struct {
             const count = @min(remaining.len, Batch.limit);
             try Batch.run(self, remaining[0..count]);
             remaining = remaining[count..];
+        }
+    }
+
+    /// Fetch up to max_batches reconstruction batches at once. Writers for different
+    /// outputs must be independent, and the client allocator must be thread-safe.
+    /// All workers have stopped when the call returns, including on failure.
+    pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
+        if (max_batches == 0) return error.InvalidConcurrency;
+        if (max_batches == 1 or outputs.len <= Batch.limit) return self.downloadMany(outputs);
+        const Completion = union(enum) { batch: anyerror!void };
+        const window = @min(max_batches, 1 + (outputs.len - 1) / Batch.limit);
+        const slots = try self.allocator.alloc(Completion, window);
+        defer self.allocator.free(slots);
+        var jobs = std.Io.Select(Completion).init(self.http_client.io, slots);
+        defer jobs.cancelDiscard();
+        var remaining = outputs;
+        var pending: usize = 0;
+        while (remaining.len != 0 or pending != 0) {
+            while (pending < window and remaining.len != 0) {
+                const count = @min(remaining.len, Batch.limit);
+                const args = .{ self, remaining[0..count] };
+                jobs.concurrent(.batch, Batch.run, args) catch jobs.async(.batch, Batch.run, args);
+                remaining = remaining[count..];
+                pending += 1;
+            }
+            try (try jobs.await()).batch;
+            pending -= 1;
         }
     }
 
@@ -406,8 +433,8 @@ pub const Client = struct {
     }
 };
 
-/// The URI stays below 4 KiB. Only consecutive byte intervals with the same
-/// signed URL and Xorb hash are joined. Each file keeps its own trusted root.
+/// The URI stays below 4 KiB. A shared GET keeps the same signed URL and Xorb.
+/// Every file is checked against its own trusted root.
 const Batch = struct {
     const limit = 8;
     const max_bytes = 8 * 1024 * 1024;
@@ -449,7 +476,7 @@ const Batch = struct {
             1,
         );
         var plans: [limit]recon.Plan = undefined;
-        var exact: [limit]?recon.Location = @splat(null);
+        var ranged: [limit]?recon.Location = @splat(null);
         for (outputs, 0..) |output, i| {
             const hex = hashing.toHex(output.id);
             const values = files.get(&hex) orelse return error.NotFound;
@@ -459,7 +486,7 @@ const Batch = struct {
             if (terms.len == 1) {
                 const term = terms[0];
                 const loc = recon.findLocation(locations, term) orelse return error.MissingLocation;
-                if (loc.byte_range != null and std.meta.eql(term.range, loc.range)) exact[i] = loc;
+                if (loc.byte_range != null) ranged[i] = loc;
             }
         }
 
@@ -481,37 +508,102 @@ const Batch = struct {
                     continue;
                 }
             }
-            if (exact[i]) |first| {
-                var range = first.byte_range.?;
-                end = i + 1;
-                while (end < outputs.len) : (end += 1) {
-                    const next = exact[end] orelse break;
-                    const bytes = next.byte_range.?;
-                    if (range.end == std.math.maxInt(u64) or bytes.start != range.end + 1 or
-                        bytes.end - range.start >= max_bytes or !hashing.eql(
-                        next.hash,
-                        first.hash,
-                    ) or
-                        !std.mem.eql(u8, first.url, next.url)) break;
-                    range.end = bytes.end;
-                }
-                if (end > i + 1) {
-                    if (try readJoined(
-                        client,
-                        first,
-                        range,
-                        outputs[i..end],
-                        plans[i..end],
-                        exact[i..end],
-                    )) {
-                        i = end;
-                        continue;
-                    }
-                }
+            const count = try readRangeRun(client, outputs[i..], plans[i..outputs.len], ranged[i..outputs.len]);
+            if (count != 0) {
+                i += count;
+                continue;
             }
             _ = try client.downloadPlan(plan, outputs[i].writer, .{});
             i += 1;
         }
+    }
+
+    fn readRangeRun(
+        client: *Client,
+        outputs: []const Client.Output,
+        plans: []const recon.Plan,
+        locations: []const ?recon.Location,
+    ) !usize {
+        if (outputs.len < 2) return 0;
+        const first = locations[0] orelse return 0;
+        var range = first.byte_range.?;
+        if (try rangeLength(range) > max_bytes) return 0;
+
+        var count: usize = 1;
+        while (count < outputs.len) : (count += 1) {
+            const next = locations[count] orelse break;
+            if (!sameLocation(first, next) or
+                plans[count].terms[0].range.start < plans[count - 1].terms[0].range.end) break;
+        }
+        if (count > 1) {
+            try readShared(client, first, outputs[0..count], plans[0..count]);
+            return count;
+        }
+
+        if (!std.meta.eql(first.range, plans[0].terms[0].range)) return 0;
+        while (count < outputs.len) : (count += 1) {
+            const next = locations[count] orelse break;
+            const bytes = next.byte_range.?;
+            if (!std.meta.eql(next.range, plans[count].terms[0].range) or
+                range.end == std.math.maxInt(u64) or bytes.start != range.end + 1 or
+                bytes.end - range.start >= max_bytes or !hashing.eql(next.hash, first.hash) or
+                !std.mem.eql(u8, first.url, next.url)) break;
+            range.end = bytes.end;
+        }
+        if (count <= 1) return 0;
+        if (try readJoined(client, first, range, outputs[0..count], plans[0..count], locations[0..count])) return count;
+        return 0;
+    }
+
+    fn sameLocation(a: recon.Location, b: recon.Location) bool {
+        return std.meta.eql(a.range, b.range) and std.meta.eql(a.byte_range, b.byte_range) and
+            hashing.eql(a.hash, b.hash) and std.mem.eql(u8, a.url, b.url);
+    }
+
+    /// The same authorized response covers these files in forward chunk order.
+    fn readShared(
+        client: *Client,
+        loc: recon.Location,
+        outputs: []const Client.Output,
+        plans: []const recon.Plan,
+    ) !void {
+        const reader = try ResponseStream.open(client, .{
+            .hash = loc.hash,
+            .url = loc.url,
+            .byte_range = loc.byte_range,
+        }, true);
+        defer ResponseStream.close(reader);
+        var cursor = loc.range.start;
+        for (outputs, plans) |output, plan| {
+            const term = plan.terms[0];
+            try readFileTerm(client, reader, reader, term, cursor, output);
+            cursor = term.range.end;
+        }
+    }
+
+    fn readFileTerm(
+        client: *Client,
+        reader: *std.Io.Reader,
+        response: *std.Io.Reader,
+        term: recon.Term,
+        base: u32,
+        output: Client.Output,
+    ) !void {
+        var verifier = verify.Verifier.initWith(client.allocator, output.writer, null);
+        defer verifier.deinit();
+        const n = xorb.decodeStreamSized(
+            client.allocator,
+            reader,
+            term.range.start - base,
+            term.range.end - base,
+            null,
+            &verifier.interface,
+        ) catch |err| switch (err) {
+            error.ReadFailed => return ResponseStream.readError(response) orelse err,
+            else => return verifier.failure(err),
+        };
+        if (n != term.unpacked_length) return error.SizeMismatch;
+        try verifier.finish(output.id);
     }
 
     fn readJoined(
@@ -540,22 +632,8 @@ const Batch = struct {
                 .limited64(try rangeLength(loc.byte_range.?)),
                 &buffer,
             );
-            var verifier = verify.Verifier.initWith(client.allocator, output.writer, null);
-            defer verifier.deinit();
-            const term = plan.terms[0];
-            const n = recon.decodeLocatedTerm(
-                client.allocator,
-                term,
-                loc,
-                &limited.interface,
-                &verifier.interface,
-            ) catch |err| switch (err) {
-                error.ReadFailed => return ResponseStream.readError(reader) orelse err,
-                else => return verifier.failure(err),
-            };
-            if (n != term.unpacked_length or limited.remaining != .nothing or limited.interface.bufferedLen() != 0)
-                return error.SizeMismatch;
-            try verifier.finish(output.id);
+            try readFileTerm(client, &limited.interface, reader, plan.terms[0], loc.range.start, output);
+            if (limited.remaining != .nothing or limited.interface.bufferedLen() != 0) return error.SizeMismatch;
         }
         return true;
     }
@@ -633,6 +711,9 @@ pub const UploadSession = struct {
     client: *Client,
     allocator: std.mem.Allocator,
     opts: storage.PackOptions,
+    /// Probe the first chunk per file or per session in addition to the usual hash sample.
+    first_chunk_probe: enum { per_file, per_session } = .per_file,
+    read_buffer: []u8 = &.{},
     global: GlobalDedup,
     packing: storage.Packing,
     results_list: std.ArrayList(storage.PublishResult) = .empty,
@@ -659,6 +740,7 @@ pub const UploadSession = struct {
 
     pub fn deinit(self: *UploadSession) void {
         if (self.pending) |*pending| pending.deinit();
+        self.allocator.free(self.read_buffer);
         self.results_list.deinit(self.allocator);
         self.allocator.free(self.published);
         self.packing.deinit();
@@ -677,7 +759,7 @@ pub const UploadSession = struct {
         self.active_file_id = id;
         errdefer self.active_file_id = null;
         self.packing.writer.destination = .{ .context = self, .put_fn = putData };
-        self.global.beginFile();
+        self.global.beginFile(self.first_chunk_probe == .per_file);
         errdefer self.global.rollback();
         self.packing.writer.new_xorb_listener = .{
             .context = &self.global,
@@ -702,16 +784,17 @@ pub const UploadSession = struct {
             source.toss(buffered.len);
         }
         var first: [128 * 1024]u8 = undefined;
-        const n = try source.readSliceShort(&first);
-        if (n != 0) try file.write(first[0..n]);
-        if (n == first.len) {
-            const buffer = try self.allocator.alloc(u8, constants.target_xorb_size);
-            defer self.allocator.free(buffer);
-            while (true) {
-                const count = try source.readSliceShort(buffer);
-                if (count != 0) try file.write(buffer[0..count]);
-                if (count != buffer.len) break;
+        var buffer: []u8 = &first;
+        while (true) {
+            const n = try source.readSliceShort(buffer);
+            if (n < buffer.len) {
+                if (n != 0) try file.publisher.writeLast(buffer[0..n]);
+                break;
             }
+            try file.write(buffer);
+            if (self.read_buffer.len == 0)
+                self.read_buffer = try self.allocator.alloc(u8, constants.target_xorb_size);
+            buffer = self.read_buffer;
         }
         _ = try file.finish();
     }
@@ -751,10 +834,10 @@ const GlobalDedup = struct {
         self.index.deinit();
     }
 
-    fn beginFile(self: *GlobalDedup) void {
+    fn beginFile(self: *GlobalDedup, probe_each_file: bool) void {
         std.debug.assert(self.point == null);
         self.point = self.index.checkpoint();
-        self.first_query = true;
+        if (probe_each_file) self.first_query = true;
     }
 
     fn commit(self: *GlobalDedup) void {
@@ -914,14 +997,13 @@ fn responsePrefix(
         if (response.head.status != .ok) return statusError(response.head.status);
         return .{ .skip = 0, .remaining = std.math.maxInt(u64) };
     };
+    const requested_length = try rangeLength(requested);
     return .{
-        .remaining = try rangeLength(requested),
+        .remaining = requested_length,
         .skip = switch (response.head.status) {
             // Some CAS V1 servers return the requested slice with status 200.
             // An exact-length body is accepted here only for a checked file ID.
-            .ok => if (verify_file and response.head.content_length == try rangeLength(
-                requested,
-            )) 0 else requested.start,
+            .ok => if (verify_file and response.head.content_length == requested_length) 0 else requested.start,
             .partial_content => skip: {
                 if (try contentRange(response)) |actual| {
                     if (actual.start != requested.start or actual.end != requested.end) return error.InvalidResponse;
@@ -929,9 +1011,7 @@ fn responsePrefix(
                     // The upstream local CAS omits Content-Range on V2. An exact-length
                     // response is sufficient only when the final file ID is checked.
                     const len = response.head.content_length orelse return error.InvalidResponse;
-                    if (!verify_file or len != try rangeLength(
-                        requested,
-                    )) return error.InvalidResponse;
+                    if (!verify_file or len != requested_length) return error.InvalidResponse;
                 }
                 break :skip 0;
             },

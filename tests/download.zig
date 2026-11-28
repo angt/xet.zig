@@ -739,3 +739,77 @@ test "a verified plan accepts an exact 206 slice without Content-Range" {
     try std.testing.expectError(error.HashMismatch, plan.write(a, client.opener(), &sink));
     try server.finish();
 }
+
+test "downloadMany shares a covering range across files and verifies each root" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const filler = "\x00\x03\x00\x00\x00\x03\x00\x00---";
+    const frames = filler ++ raw_records[0..11] ++ filler ++ raw_records[11..];
+    const object = xet.hash.toHex(xet.hash.data(frames));
+    const first = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("AAA"), .size = 3 }});
+    const second = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("BBB"), .size = 3 }});
+
+    for ([_]xet.Hash{ second, xet.hash.zero }) |id| {
+        var responses = [_]support.HttpResponse{
+            .{}, .{ .body = frames }, .{ .status = .bad_request },
+        };
+        var server = try support.Loopback.init(a, io, &responses);
+        defer server.deinit();
+        const url = try server.objectUrl(a);
+        defer a.free(url);
+        var body: std.Io.Writer.Allocating = .init(a);
+        defer body.deinit();
+        var json: std.json.Stringify = .{ .writer = &body.writer };
+        try json.beginObject();
+        try json.objectField("files");
+        try json.beginObject();
+        for ([_]xet.Hash{ first, id }, [_]u32{ 6, 8 }) |file_id, start| {
+            try json.objectField(&xet.hash.toHex(file_id));
+            try json.write(.{.{ .hash = &object, .unpacked_length = 3, .range = .{ .start = start, .end = start + 1 } }});
+        }
+        try json.endObject();
+        try json.objectField("fetch_info");
+        try json.beginObject();
+        try json.objectField(&object);
+        try json.write(.{.{ .url = url, .range = .{ .start = 5, .end = 9 }, .url_range = .{ .start = 55, .end = 55 + frames.len - 1 } }});
+        try json.endObject();
+        try json.endObject();
+        responses[0].body = body.written();
+        try server.start();
+        var client = try xet.Client.init(a, io, server.origin, "");
+        defer client.deinit();
+        var buf: [6]u8 = undefined;
+        var out1 = std.Io.Writer.fixed(buf[0..3]);
+        var out2 = std.Io.Writer.fixed(buf[3..]);
+        const result = client.downloadMany(&.{ .{ .id = first, .writer = &out1 }, .{ .id = id, .writer = &out2 } });
+        if (xet.hash.eql(id, second)) {
+            try result;
+            try std.testing.expectEqualStrings("AAABBB", &buf);
+        } else try std.testing.expectError(error.HashMismatch, result);
+        server.exchange_mutex.lockUncancelable(io);
+        defer server.exchange_mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 2), server.exchanges.items.len);
+        try std.testing.expectEqualStrings("bytes=55-98", server.exchanges.items[1].range.?);
+    }
+}
+
+test "independent batches propagate worker errors and join before returning" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const empty = xet.hash.toHex(xet.hash.zero);
+    const bad = xet.hash.data("not empty");
+    const response = try std.fmt.allocPrint(a, "{{\"files\":{{\"{s}\":[],\"{s}\":[]}},\"fetch_info\":{{}}}}", .{ &empty, &xet.hash.toHex(bad) });
+    defer a.free(response);
+    const replies: [2]support.HttpResponse = @splat(.{ .body = response });
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var writers: [16]std.Io.Writer = @splat(std.Io.Writer.fixed(&.{}));
+    var outputs: [16]xet.Client.Output = undefined;
+    for (&outputs, &writers) |*out, *writer| out.* = .{ .id = xet.hash.zero, .writer = writer };
+    try std.testing.expectError(error.InvalidConcurrency, client.downloadManyConcurrent(&outputs, 0));
+    outputs[8].id = bad;
+    try std.testing.expectError(error.HashMismatch, client.downloadManyConcurrent(&outputs, 2));
+}

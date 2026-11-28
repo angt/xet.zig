@@ -8,11 +8,9 @@ pub const zero: Hash = @splat(0);
 
 /// Converts a big-endian digest to Xet's little-endian u64 words
 pub fn fromStandard(digest: [32]u8) Hash {
-    var out: Hash = undefined;
-    for (0..4) |word| {
-        for (0..8) |byte| out[word * 8 + byte] = digest[word * 8 + 7 - byte];
-    }
-    return out;
+    // Flip the three low index bits to reverse the bytes in each 64-bit word.
+    const order_in_words = comptime std.simd.iota(i32, 32) ^ @as(@Vector(32, i32), @splat(7));
+    return @shuffle(u8, @as(@Vector(32, u8), digest), undefined, order_in_words);
 }
 
 pub const Node = struct {
@@ -35,11 +33,7 @@ pub fn internal(bytes: []const u8) Hash {
 }
 
 pub fn verification(hashes: []const Hash) Hash {
-    var hasher = std.crypto.hash.Blake3.init(.{ .key = constants.verification_key });
-    for (hashes) |item| hasher.update(&item);
-    var out: Hash = undefined;
-    hasher.final(&out);
-    return out;
+    return keyed(constants.verification_key, std.mem.sliceAsBytes(hashes));
 }
 
 pub fn verificationNodes(nodes: []const Node) Hash {
@@ -52,26 +46,18 @@ pub fn verificationNodes(nodes: []const Node) Hash {
 
 /// Formats four little-endian u64 words as hexadecimal
 pub fn toHex(value: Hash) [64]u8 {
-    const hex = "0123456789abcdef";
-    var out: [64]u8 = undefined;
-    for (0..4) |i| {
-        const word = std.mem.readInt(u64, value[i * 8 ..][0..8], .little);
-        for (0..16) |digit| {
-            out[i * 16 + digit] = hex[@as(u4, @truncate(word >> @intCast(60 - 4 * digit)))];
-        }
-    }
-    return out;
+    const Bytes = @Vector(32, u8);
+    const bytes: Bytes = fromStandard(value);
+    const digits = std.simd.interlace(.{ bytes >> @splat(4), bytes & @as(Bytes, @splat(15)) });
+    const Chars = @TypeOf(digits);
+    return digits + @select(u8, digits > @as(Chars, @splat(9)), @as(Chars, @splat('a' - 10)), @as(Chars, @splat('0')));
 }
 
 pub fn fromHex(text: []const u8) error{InvalidHash}!Hash {
     if (text.len != 64) return error.InvalidHash;
-    var out: Hash = undefined;
-    for (0..4) |i| {
-        const word = std.fmt.parseInt(u64, text[i * 16 ..][0..16], 16) catch
-            return error.InvalidHash;
-        std.mem.writeInt(u64, out[i * 8 ..][0..8], word, .little);
-    }
-    return out;
+    var digest: Hash = undefined;
+    _ = std.fmt.hexToBytes(&digest, text) catch return error.InvalidHash;
+    return fromStandard(digest);
 }
 
 pub fn eql(a: Hash, b: Hash) bool {
@@ -307,5 +293,8 @@ test "hash hex uses Xet word order" {
     const text = "d6834b04843aaf16f29903e2428a99be635099f9ea5056cc4e95e7ec8a41509f";
     try std.testing.expectEqualStrings(text, &toHex(raw));
     try std.testing.expectEqual(raw, try fromHex(text));
+    try std.testing.expectEqual(raw, try fromHex("D6834B04843AAF16F29903E2428A99BE635099F9EA5056CC4E95E7EC8A41509F"));
+    try std.testing.expectError(error.InvalidHash, fromHex("0000000_00000000000000000000000000000000000000000000000000000000"));
+    try std.testing.expectError(error.InvalidHash, fromHex("+000000000000000000000000000000000000000000000000000000000000000"));
     try std.testing.expectError(error.InvalidHash, fromHex("abc"));
 }

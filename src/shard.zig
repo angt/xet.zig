@@ -132,9 +132,32 @@ fn appendXorb(output: *std.ArrayList(u8), allocator: std.mem.Allocator, object: 
     if (total != object.raw_size) return error.InvalidCounts;
 }
 
-const FileLocation = struct { hash: hashing.Hash, index: u32 };
-const XorbLocation = struct { hash: hashing.Hash, index: u32 };
-const ChunkLocation = struct { hash: hashing.Hash, xorb_index: u32, chunk_index: u32 };
+/// A chunk lookup entry uses the same 16 bytes in memory and in an MDB shard.
+pub const ChunkLocation = extern struct {
+    prefix_le: u64 align(1),
+    xorb_index_le: u32 align(1),
+    chunk_index_le: u32 align(1),
+
+    fn init(hash: hashing.Hash, xorb_index: u32, chunk_index: u32) ChunkLocation {
+        return .{
+            .prefix_le = @bitCast(hash[0..8].*),
+            .xorb_index_le = std.mem.nativeToLittle(u32, xorb_index),
+            .chunk_index_le = std.mem.nativeToLittle(u32, chunk_index),
+        };
+    }
+
+    fn prefix(self: ChunkLocation) u64 {
+        return std.mem.littleToNative(u64, self.prefix_le);
+    }
+
+    fn compare(needle: u64, entry: ChunkLocation) std.math.Order {
+        return std.math.order(needle, entry.prefix());
+    }
+};
+
+fn fileEntries(file: File) usize {
+    return 1 + file.segments.len + file.verification.len + @intFromBool(file.sha256 != null);
+}
 
 fn fileLess(_: void, a: File, b: File) bool {
     return hashing.order(a.hash, b.hash) == .lt;
@@ -154,7 +177,7 @@ fn sameXorb(a: Xorb, b: Xorb) bool {
 }
 
 fn chunkLess(_: void, a: ChunkLocation, b: ChunkLocation) bool {
-    return hashing.truncated(a.hash) < hashing.truncated(b.hash);
+    return a.prefix() < b.prefix();
 }
 
 /// Sorts inputs internally to serialize a deterministic, unkeyed shard
@@ -184,71 +207,50 @@ pub fn serialize(
     }
     xorbs = xorbs[0..unique];
 
-    const file_locations = try allocator.alloc(FileLocation, files.len);
-    defer allocator.free(file_locations);
-    const xorb_locations = try allocator.alloc(XorbLocation, xorbs.len);
-    defer allocator.free(xorb_locations);
+    var file_entries: usize = 1; // Bookend.
+    for (files) |file| file_entries = try offsetAfter(file_entries, fileEntries(file), 1);
     var chunk_count: usize = 0;
-    for (xorbs) |object| chunk_count = std.math.add(usize, chunk_count, object.chunks.len) catch
+    for (xorbs) |object| chunk_count = try offsetAfter(chunk_count, object.chunks.len, 1);
+    const xorb_entries = try offsetAfter(chunk_count, xorbs.len + 1, 1);
+    if (file_entries - 1 > std.math.maxInt(u32) or xorb_entries - 1 > std.math.maxInt(u32))
         return error.InvalidCounts;
-    const chunk_locations = try allocator.alloc(ChunkLocation, chunk_count);
-    defer allocator.free(chunk_locations);
-
-    var file_section: std.ArrayList(u8) = .empty;
-    defer file_section.deinit(allocator);
-    for (files, file_locations) |file, *location| {
-        location.* = .{ .hash = file.hash, .index = @intCast(file_section.items.len / entry_size) };
-        try appendFile(&file_section, allocator, file);
-    }
-    try file_section.appendSlice(allocator, &bookend);
-
-    var xorb_section: std.ArrayList(u8) = .empty;
-    defer xorb_section.deinit(allocator);
-    var chunk_position: usize = 0;
-    for (xorbs, xorb_locations) |object, *location| {
-        location.* = .{
-            .hash = object.hash,
-            .index = @intCast(xorb_section.items.len / entry_size),
-        };
-        for (object.chunks, 0..) |chunk, index| {
-            chunk_locations[chunk_position] = .{
-                .hash = chunk.hash,
-                .xorb_index = location.index,
-                .chunk_index = @intCast(index),
-            };
-            chunk_position += 1;
-        }
-        try appendXorb(&xorb_section, allocator, object);
-    }
-    try xorb_section.appendSlice(allocator, &bookend);
-    std.mem.sort(ChunkLocation, chunk_locations, {}, chunkLess);
-
-    const xorb_info_offset = try offsetAfter(header_size, file_section.items.len, 1);
-    const file_lookup_offset = try offsetAfter(xorb_info_offset, xorb_section.items.len, 1);
+    const xorb_info_offset = try offsetAfter(header_size, file_entries, entry_size);
+    const file_lookup_offset = try offsetAfter(xorb_info_offset, xorb_entries, entry_size);
     const xorb_lookup_offset = try offsetAfter(file_lookup_offset, files.len, 12);
     const chunk_lookup_offset = try offsetAfter(xorb_lookup_offset, xorbs.len, 12);
-    const footer_offset = try offsetAfter(chunk_lookup_offset, chunk_locations.len, 16);
-    var output: std.ArrayList(u8) = .empty;
+    const footer_offset = try offsetAfter(chunk_lookup_offset, chunk_count, 16);
+
+    var output = try std.ArrayList(u8).initCapacity(allocator, try offsetAfter(footer_offset, footer_size, 1));
     errdefer output.deinit(allocator);
-    try output.ensureTotalCapacity(allocator, footer_offset + footer_size);
     try output.appendSlice(allocator, &magic);
     try putU64(&output, allocator, 2);
     try putU64(&output, allocator, footer_size);
-    try output.appendSlice(allocator, file_section.items);
-    try output.appendSlice(allocator, xorb_section.items);
-    for (file_locations) |location| {
-        try putU64(&output, allocator, hashing.truncated(location.hash));
-        try putU32(&output, allocator, location.index);
+    for (files) |file| try appendFile(&output, allocator, file);
+    try output.appendSlice(allocator, &bookend);
+    for (xorbs) |object| try appendXorb(&output, allocator, object);
+    try output.appendSlice(allocator, &bookend);
+
+    var file_index: u32 = 0;
+    for (files) |file| {
+        try putU64(&output, allocator, hashing.truncated(file.hash));
+        try putU32(&output, allocator, file_index);
+        file_index += @intCast(fileEntries(file));
     }
-    for (xorb_locations) |location| {
-        try putU64(&output, allocator, hashing.truncated(location.hash));
-        try putU32(&output, allocator, location.index);
+    const chunk_locations = try allocator.alloc(ChunkLocation, chunk_count);
+    defer allocator.free(chunk_locations);
+    var xorb_index: u32 = 0;
+    var chunk_position: usize = 0;
+    for (xorbs) |object| {
+        try putU64(&output, allocator, hashing.truncated(object.hash));
+        try putU32(&output, allocator, xorb_index);
+        for (object.chunks, 0..) |chunk, i| {
+            chunk_locations[chunk_position] = .init(chunk.hash, xorb_index, @intCast(i));
+            chunk_position += 1;
+        }
+        xorb_index += @intCast(1 + object.chunks.len);
     }
-    for (chunk_locations) |location| {
-        try putU64(&output, allocator, hashing.truncated(location.hash));
-        try putU32(&output, allocator, location.xorb_index);
-        try putU32(&output, allocator, location.chunk_index);
-    }
+    std.mem.sort(ChunkLocation, chunk_locations, {}, chunkLess);
+    try output.appendSlice(allocator, std.mem.sliceAsBytes(chunk_locations));
 
     var stored_on_disk: u64 = 0;
     var stored: u64 = 0;
@@ -427,13 +429,30 @@ pub const Reader = struct {
     }
 
     pub fn findChunks(self: Reader, hash: hashing.Hash) !ChunkLookup {
-        const index = try self.lowerBound(
-            self.footer.chunk_lookup_offset,
-            self.footer.chunk_count,
-            16,
-            hashing.truncated(hash),
-        );
-        return .{ .reader = self, .hash = hash, .index = index };
+        const table = self.data[self.footer.chunk_lookup_offset..self.footer.footer_offset];
+        if (table.len / @sizeOf(ChunkLocation) != self.footer.chunk_count) return error.InvalidOffset;
+        return ChunkLookup.init(self, std.mem.bytesAsSlice(ChunkLocation, table), hash);
+    }
+
+    /// Builds the missing lookup once for a sequential shard used for dedup.
+    pub fn indexChunks(self: Reader, allocator: std.mem.Allocator) ![]ChunkLocation {
+        const table = try allocator.alloc(ChunkLocation, self.footer.chunk_count);
+        errdefer allocator.free(table);
+        var index: u32 = 0;
+        var pos: usize = 0;
+        for (0..self.footer.xorb_count) |_| {
+            const object = try self.xorbAt(index);
+            if (object.count > table.len - pos) return error.InvalidCounts;
+            for (0..object.count) |i| {
+                const chunk = try object.chunk(@intCast(i));
+                table[pos] = .init(chunk.hash, index, @intCast(i));
+                pos += 1;
+            }
+            index = std.math.cast(u32, @as(u64, index) + object.count + 1) orelse return error.InvalidCounts;
+        }
+        if (pos != table.len) return error.InvalidCounts;
+        std.mem.sort(ChunkLocation, table, {}, chunkLess);
+        return table;
     }
 
     /// First lookup index whose truncated hash is at least `needle`
@@ -636,23 +655,22 @@ pub const FileInfo = struct {
 pub const ChunkLookup = struct {
     reader: Reader,
     hash: hashing.Hash,
-    index: usize,
+    remaining: []const ChunkLocation,
+
+    pub fn init(reader: Reader, table: []const ChunkLocation, hash: hashing.Hash) ChunkLookup {
+        const i = std.sort.lowerBound(ChunkLocation, table, hashing.truncated(hash), ChunkLocation.compare);
+        return .{ .reader = reader, .hash = hash, .remaining = table[i..] };
+    }
 
     pub fn next(self: *ChunkLookup) !?ChunkInfo {
-        while (self.index < self.reader.footer.chunk_count) : (self.index += 1) {
-            const offset = self.reader.footer.chunk_lookup_offset + 16 * self.index;
-            if (try readU64(self.reader.data, offset) != hashing.truncated(self.hash)) return null;
-            const xorb_index = try readU32(self.reader.data, offset + 8);
-            const chunk_index = try readU32(self.reader.data, offset + 12);
-            const object = try self.reader.xorbAt(xorb_index);
-            const chunk = try object.chunk(chunk_index);
-            if (hashing.eql(chunk.hash, self.hash)) {
-                self.index += 1;
-                return .{
-                    .object = object,
-                    .index = chunk_index,
-                };
-            }
+        while (self.remaining.len != 0) {
+            const entry = self.remaining[0];
+            if (entry.prefix() != hashing.truncated(self.hash)) return null;
+            self.remaining = self.remaining[1..];
+            const object = try self.reader.xorbAt(std.mem.littleToNative(u32, entry.xorb_index_le));
+            const index = std.mem.littleToNative(u32, entry.chunk_index_le);
+            const chunk = try object.chunk(index);
+            if (hashing.eql(chunk.hash, self.hash)) return .{ .object = object, .index = index };
         }
         return null;
     }

@@ -337,3 +337,43 @@ test "Client.upload gates remote misses after the first chunk" {
     try std.testing.expect(lookups >= 1);
     try std.testing.expect(lookups <= 4);
 }
+
+test "directory uploads probe once per session and still look up sampled chunks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{ .max_xorb_chunks = 1 });
+    defer session.deinit();
+    session.first_chunk_probe = .per_session;
+
+    const ordinary = "AAA";
+    try std.testing.expect(!xet.dedup.eligible(xet.hash.data(ordinary)));
+    var sampled: [4]u8 = undefined;
+    var i: u32 = 0;
+    while (true) : (i += 1) {
+        std.mem.writeInt(u32, &sampled, i, .little);
+        if (xet.dedup.eligible(xet.hash.data(&sampled))) break;
+    }
+    for ([_][]const u8{ "", ordinary, "BBB", &sampled, ordinary, &sampled }) |input| {
+        var reader = std.Io.Reader.fixed(input);
+        try session.addFile(&reader);
+    }
+    try session.finish();
+    try server.finish();
+    var probes: usize = 0;
+    var xorbs: usize = 0;
+    for (server.exchanges.items) |exchange| {
+        if (std.mem.startsWith(u8, exchange.target, "/v1/chunks/")) {
+            const expected = if (probes == 0) ordinary else &sampled;
+            try std.testing.expect(std.mem.endsWith(u8, exchange.target, &xet.hash.toHex(xet.hash.data(expected))));
+            probes += 1;
+        }
+        if (std.mem.startsWith(u8, exchange.target, "/v1/xorbs/")) xorbs += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), probes);
+    try std.testing.expectEqual(@as(usize, 3), xorbs);
+}

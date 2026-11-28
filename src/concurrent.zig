@@ -942,23 +942,6 @@ test "whole-file identity rejects corruption without changing the consume API" {
     }));
 }
 
-/// Fixed-size strategy so a file hash only matches when the caller's boundaries are used
-const FixedChunks = struct {
-    size: usize,
-
-    fn strategy(self: *const FixedChunks) chunker.Strategy {
-        return .{ .context = @constCast(self), .next_fn = next };
-    }
-
-    fn next(raw: *anyopaque, previous: []const u8, input: []const u8) !?usize {
-        const self: *const FixedChunks = @ptrCast(@alignCast(raw));
-        const remaining = self.size -| previous.len;
-        if (remaining == 0) return error.InvalidChunkBoundary;
-        if (input.len < remaining) return null;
-        return remaining;
-    }
-};
-
 test "concurrent fallbacks keep the caller chunk strategy for whole-file verification" {
     const allocator = std.testing.allocator;
     const data = "alphabeta!";
@@ -973,7 +956,7 @@ test "concurrent fallbacks keep the caller chunk strategy for whole-file verific
         .unpacked_length = 10,
         .range = .{ .start = 0, .end = 2 },
     }};
-    var fixed = FixedChunks{ .size = 5 };
+    var fixed = try chunker.Fixed.init(5);
     const fixed_chunks = try chunker.chunkWith(allocator, data, fixed.strategy());
     defer allocator.free(fixed_chunks);
     try std.testing.expectEqual(@as(usize, 2), fixed_chunks.len);
@@ -1067,7 +1050,7 @@ test "concurrent prefetch verifies with the caller chunk strategy" {
         .url = "memory://strategy",
         .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
     }};
-    var fixed = FixedChunks{ .size = 5 };
+    var fixed = try chunker.Fixed.init(5);
     const fixed_chunks = try chunker.chunkWith(allocator, data, fixed.strategy());
     defer allocator.free(fixed_chunks);
     const nodes = try allocator.alloc(hashing.Node, fixed_chunks.len);

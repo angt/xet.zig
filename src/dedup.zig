@@ -61,6 +61,16 @@ pub const ShardIndex = struct {
     const Shard = struct {
         bytes: []u8,
         reader: shard.Reader,
+        lookup: []shard.ChunkLocation = &.{},
+
+        fn size(self: Shard) usize {
+            return self.bytes.len + self.lookup.len * @sizeOf(shard.ChunkLocation);
+        }
+
+        fn deinit(self: Shard, allocator: std.mem.Allocator) void {
+            allocator.free(self.lookup);
+            allocator.free(self.bytes);
+        }
     };
 
     pub fn init(max_bytes: usize) ShardIndex {
@@ -68,7 +78,7 @@ pub const ShardIndex = struct {
     }
 
     pub fn deinit(self: *ShardIndex, allocator: std.mem.Allocator) void {
-        for (self.shards.items) |item| allocator.free(item.bytes);
+        for (self.shards.items) |item| item.deinit(allocator);
         self.shards.deinit(allocator);
         self.* = .{};
     }
@@ -80,15 +90,22 @@ pub const ShardIndex = struct {
         if (self.max_bytes != 0 and bytes.len > self.max_bytes) return false;
         const reader = try shard.Reader.init(bytes);
         if (reader.footer.expiry != 0 and reader.footer.expiry <= now) return false;
+        var item = Shard{ .bytes = bytes, .reader = reader };
+        const fits = self.max_bytes == 0 or
+            reader.footer.chunk_count <= (self.max_bytes - bytes.len) / @sizeOf(shard.ChunkLocation);
+        if (fits and reader.footer.chunk_count > 1 and reader.footer.chunk_lookup_offset == reader.footer.footer_offset)
+            item.lookup = try reader.indexChunks(allocator);
+        errdefer allocator.free(item.lookup);
+        try self.shards.ensureUnusedCapacity(allocator, 1);
         if (self.max_bytes != 0) {
-            while (bytes.len > self.max_bytes - self.total_bytes) {
+            while (item.size() > self.max_bytes - self.total_bytes) {
                 const oldest = self.shards.orderedRemove(0);
-                self.total_bytes -= oldest.bytes.len;
-                allocator.free(oldest.bytes);
+                self.total_bytes -= oldest.size();
+                oldest.deinit(allocator);
             }
         }
-        try self.shards.append(allocator, .{ .bytes = bytes, .reader = reader });
-        self.total_bytes += bytes.len;
+        self.shards.appendAssumeCapacity(item);
+        self.total_bytes += item.size();
         owned = false;
         return true;
     }
@@ -103,7 +120,7 @@ pub const ShardIndex = struct {
         while (index != 0) {
             index -= 1;
             const item = self.shards.items[index];
-            if (findInShard(item.reader, hashes)) |located| {
+            if (findInShard(item, hashes)) |located| {
                 const nodes = try allocator.alloc(hashing.Node, located.count);
                 errdefer allocator.free(nodes);
                 for (nodes, 0..) |*node, i| {
@@ -160,11 +177,6 @@ pub const SessionIndex = struct {
 
     /// Copies the metadata so it outlives the current Xorb
     pub fn addXorb(self: *SessionIndex, object: shard.Xorb) !void {
-        return self.addXorbTracked(object, null);
-    }
-
-    pub fn addXorbTracked(self: *SessionIndex, object: shard.Xorb, point: ?*Checkpoint) !void {
-        _ = point;
         const xorb_index = self.xorbs.items.len;
         const chunks = try self.allocator.dupe(shard.Chunk, object.chunks);
         errdefer self.allocator.free(chunks);
@@ -197,6 +209,7 @@ pub const SessionIndex = struct {
     pub fn rollback(self: *SessionIndex, checkpoint_point: *?Checkpoint) void {
         const point = checkpoint_point.* orelse return;
         checkpoint_point.* = null;
+        if (self.xorbs.items.len == point.xorb_count) return;
         while (self.xorbs.items.len > point.xorb_count) {
             const object = self.xorbs.pop().?;
             self.allocator.free(object.chunks);
@@ -243,11 +256,15 @@ const Located = struct {
     count: u32,
 };
 
-fn findInShard(reader: shard.Reader, hashes: []const hashing.Hash) ?Located {
+fn findInShard(item: ShardIndex.Shard, hashes: []const hashing.Hash) ?Located {
+    const reader = item.reader;
     const target = keyed(reader.footer.chunk_hash_key, hashes[0]);
-    if (reader.footer.chunk_lookup_offset != reader.footer.footer_offset) {
+    if (item.lookup.len != 0 or reader.footer.chunk_lookup_offset != reader.footer.footer_offset) {
         var best: ?Located = null;
-        var lookup = reader.findChunks(target) catch return null;
+        var lookup = if (item.lookup.len != 0)
+            shard.ChunkLookup.init(reader, item.lookup, target)
+        else
+            reader.findChunks(target) catch return null;
         while (lookup.next() catch return null) |first| {
             const located = contiguousRun(
                 reader,
@@ -270,6 +287,7 @@ fn findInShard(reader: shard.Reader, hashes: []const hashing.Hash) ?Located {
             const first = object.chunk(@intCast(i)) catch return null;
             if (!hashing.eql(target, first.hash)) continue;
             if (contiguousRun(reader, object, @intCast(i), hashes)) |located| {
+                if (located.count == hashes.len) return located;
                 if (best == null or located.count > best.?.count) best = located;
             }
         }
@@ -610,4 +628,37 @@ test "global dedup eligibility uses the last little-endian word" {
     try std.testing.expect(eligible(hash));
     hash[24] = 1;
     try std.testing.expect(!eligible(hash));
+}
+
+test "footerless lookup resolves prefix collisions and respects the cache budget" {
+    const a = std.testing.allocator;
+    const first = hashing.data("first");
+    var other = first;
+    other[31] ^= 1;
+    var chunks: [4]shard.Chunk = undefined;
+    for (&chunks, [_]hashing.Hash{ other, first, first, other }, 0..) |*chunk, hash, i| {
+        chunk.* = .{ .hash = hash, .unpacked_segment_bytes = 1, .byte_range_start = @intCast(i) };
+    }
+    const bytes = try shard.serialize(a, &.{}, &.{.{
+        .hash = hashing.data("object"),
+        .chunks = &chunks,
+        .raw_size = 4,
+        .serialized_size = 36,
+    }});
+    defer a.free(bytes);
+    const reader = try shard.Reader.init(bytes);
+    const wire_len = reader.footer.file_lookup_offset;
+    const index_bytes = chunks.len * @sizeOf(shard.ChunkLocation);
+    for ([_]usize{ 0, index_bytes }) |room| {
+        var index = ShardIndex.init(wire_len + room);
+        defer index.deinit(a);
+        const wire = try a.dupe(u8, bytes[0..wire_len]);
+        std.mem.writeInt(u64, wire[40..48], 0, .little);
+        try std.testing.expect(try index.addOwned(a, wire, 0));
+        try std.testing.expectEqual(wire_len + room, index.total_bytes);
+        var match = (try index.find(a, &.{ first, other })).?;
+        defer match.deinit(a);
+        try std.testing.expectEqual(@as(u32, 2), match.chunk_index_start);
+        try std.testing.expectEqual(@as(usize, 2), match.nodes.len);
+    }
 }

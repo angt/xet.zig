@@ -540,6 +540,7 @@ fn publishShardLimited(
     if (bytes.len <= limit) return putShard(destination, bytes, raw_size);
 
     const reader = try shard.Reader.init(bytes);
+    if (reader.footer.file_lookup_offset <= limit) return putShard(destination, bytes, raw_size);
     var xorbs: std.ArrayList(shard.Xorb) = .empty;
     defer {
         for (xorbs.items) |object| allocator.free(object.chunks);
@@ -2353,4 +2354,24 @@ test "a batch cannot resolve two independent writers' outstanding file terms" {
         right.writer.xorbs.items[0].hash,
         right.batch.plans.items[0].file.segments[0].xorb_hash,
     );
+}
+
+test "a shard whose wire records fit is published with its original lookup tables" {
+    const a = std.testing.allocator;
+    const h = hashing.data("x");
+    const bytes = try shard.serialize(a, &.{.{
+        .hash = h,
+        .segments = &.{.{ .xorb_hash = h, .unpacked_segment_bytes = 1, .chunk_index_start = 0, .chunk_index_end = 1 }},
+    }}, &.{.{
+        .hash = h,
+        .chunks = &.{.{ .hash = h, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .raw_size = 1,
+        .serialized_size = 9,
+    }});
+    defer a.free(bytes);
+    var destination = @import("test_support").MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    try publishShardLimited(a, bytes, 1, destination.store(), try wireShardSize(bytes));
+    try std.testing.expectEqual(@as(usize, 1), destination.objects.items.len);
+    try std.testing.expectEqualSlices(u8, bytes, destination.objects.items[0].data);
 }
