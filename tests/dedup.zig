@@ -56,6 +56,42 @@ test "global dedup allocation failures clean up pending matches and chunks" {
     }
 }
 
+test "publishing ABC reuses one segment after AD shadows its first chunk" {
+    const a = std.testing.allocator;
+    var index = xet.dedup.SessionIndex.init(a);
+    defer index.deinit();
+    const words = [_][]const u8{ "ABC", "AD" };
+    for (words) |word| {
+        var chunks: [3]xet.shard.Chunk = undefined;
+        for (word, 0..) |_, i| chunks[i] = .{
+            .hash = xet.hash.data(word[i..][0..1]),
+            .byte_range_start = @intCast(i),
+            .unpacked_segment_bytes = 1,
+        };
+        try index.addXorb(.{
+            .hash = xet.hash.data(word),
+            .chunks = chunks[0..word.len],
+            .raw_size = @intCast(word.len),
+            .serialized_size = @intCast(9 * word.len),
+        });
+    }
+    var fixed = try xet.chunker.Fixed.init(1);
+    var publisher = try xet.store.Publisher.init(a, xet.store.noStore(), .{
+        .strategy = fixed.strategy(),
+        .dedup_source = index.source(),
+    });
+    defer publisher.deinit();
+    try publisher.write("ABC");
+    var plan = try publisher.finishPlan();
+    defer plan.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), plan.file.segments.len);
+    const term = plan.file.segments[0];
+    try std.testing.expectEqual(xet.hash.data("ABC"), term.xorb_hash);
+    try std.testing.expectEqual(@as(u32, 0), term.chunk_index_start);
+    try std.testing.expectEqual(@as(u32, 3), term.chunk_index_end);
+    try std.testing.expectEqual(@as(usize, 0), plan.new_xorbs.len);
+}
+
 test "Client.upload reuses a server-provided global chunk match" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -155,7 +191,10 @@ fn exerciseFreshClientDedup(comptime streaming: bool) !void {
         "/v1/xorbs/default/" ++ xet.hash.toHex(object.hash),
         server.exchanges.items[1].target,
     );
-    try std.testing.expectEqual(@as(usize, object.body_length), server.exchanges.items[1].body.len);
+    try std.testing.expectEqual(
+        @as(usize, object.body_length),
+        server.exchanges.items[1].body.len,
+    );
     try std.testing.expectEqualStrings(
         "/v1/chunks/default-merkledb/" ++ xet.hash.toHex(chunks[0].hash),
         server.exchanges.items[3].target,
@@ -369,7 +408,11 @@ test "directory uploads probe once per session and still look up sampled chunks"
     for (server.exchanges.items) |exchange| {
         if (std.mem.startsWith(u8, exchange.target, "/v1/chunks/")) {
             const expected = if (probes == 0) ordinary else &sampled;
-            try std.testing.expect(std.mem.endsWith(u8, exchange.target, &xet.hash.toHex(xet.hash.data(expected))));
+            try std.testing.expect(std.mem.endsWith(
+                u8,
+                exchange.target,
+                &xet.hash.toHex(xet.hash.data(expected)),
+            ));
             probes += 1;
         }
         if (std.mem.startsWith(u8, exchange.target, "/v1/xorbs/")) xorbs += 1;

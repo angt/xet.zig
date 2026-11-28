@@ -677,7 +677,7 @@ pub const UploadFile = struct {
         };
     }
 
-    /// Queues the file plan, so only session.finish publishes the combined shard
+    /// Queues the file plan for the next flushBatch or finish
     pub fn finish(self: *UploadFile) !storage.PublishResult {
         switch (self.state) {
             .active => {},
@@ -773,7 +773,7 @@ pub const UploadSession = struct {
         return file;
     }
 
-    /// Append one file in input order. Only finish() publishes the combined shard.
+    /// Append one file in input order. Metadata is published by flushBatch or finish.
     pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !void {
         var file = try self.beginFile();
         defer file.deinit();
@@ -799,16 +799,33 @@ pub const UploadSession = struct {
         _ = try file.finish();
     }
 
-    pub fn finish(self: *UploadSession) !void {
+    fn beginPublication(self: *UploadSession) !void {
         if (self.finished) return error.AlreadyFinished;
         if (self.packing.writer.lost) return error.OperationFailed;
         if (self.active_file_id != null) return error.FileAlreadyActive;
         self.finished = true;
-        const owned = try self.results_list.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(owned);
+    }
+
+    fn publishBatch(self: *UploadSession) !void {
         try self.packing.seal();
         if (self.pending) |*pending| try pending.finish();
         try self.packing.publish();
+    }
+
+    /// Publish completed files now and release their plans. The session keeps its
+    /// chunk index and ordered results. A later batch can repeat a file record.
+    pub fn flushBatch(self: *UploadSession) !void {
+        try self.beginPublication();
+        try self.publishBatch();
+        self.packing.nextBatch();
+        self.finished = false;
+    }
+
+    pub fn finish(self: *UploadSession) !void {
+        try self.beginPublication();
+        const owned = try self.results_list.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned);
+        try self.publishBatch();
         self.published = owned;
     }
 

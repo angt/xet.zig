@@ -50,3 +50,14 @@ For independent output writers and a thread-safe client allocator, use
 `try client.downloadManyConcurrent(outputs, 4)` to run up to four batches
 of eight files concurrently. Use `client.downloadMany(outputs)` when the
 writers must be called in input order.
+
+## Publish large snapshots in batches
+
+Call `try session.flushBatch()` between files to publish the current HTTP upload
+batch and release its file plans. Call `finish()` after the last file. Each
+flushed batch is visible immediately and survives a failure in a later batch.
+The session keeps its chunk index and ordered results across flushes.
+
+For caller-scheduled `xet.Upload`, `flushBatch()` can return
+`error.PendingOperations`. Complete the outstanding operations from `next()`
+and retry `flushBatch()`.

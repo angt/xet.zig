@@ -62,6 +62,72 @@ fn uploadAll(session: *xet.upload.Session, destination: *support.MemoryStore) !v
     }
 }
 
+test "flushBatch drains dependencies, drops plans and reuses chunks across batches" {
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var session = xet.upload.Session.init(a, destination.store(), .{});
+    defer session.deinit();
+    errdefer discardUpload(&session) catch {};
+    var first: xet.upload.File = undefined;
+    try session.beginFile(&first, 0, .{});
+    var first_live = true;
+    defer if (first_live) first.deinit();
+    try std.testing.expectError(error.ActiveFile, session.flushBatch());
+    try first.write("ABC");
+    const id = (try first.finish()).file_hash;
+    try std.testing.expectError(error.PendingOperations, session.flushBatch());
+    try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
+    try uploadAll(&session, &destination);
+    try session.flushBatch();
+    try std.testing.expectEqual(@as(usize, 0), session.packing.batch.plans.capacity);
+    try std.testing.expectEqual(@as(usize, 0), session.packing.writer.xorbs.capacity);
+    try session.flushBatch();
+    try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
+
+    var second: xet.upload.File = undefined;
+    try session.beginFile(&second, 1, .{});
+    defer second.deinit();
+    first.deinit();
+    first_live = false;
+    try second.write("ABC");
+    try std.testing.expectEqual(id, (try second.finish()).file_hash);
+    const value = session.next() orelse return error.TestExpectedReference;
+    var ref = Issued{ .operation = value };
+    defer ref.release();
+    try std.testing.expect(ref.operation.work == .reference);
+    try std.testing.expectError(error.PendingOperations, session.flushBatch());
+    ref.complete();
+    try session.finish();
+    try std.testing.expectError(error.AlreadyFinished, session.flushBatch());
+    try std.testing.expectEqual(@as(usize, 2), destination.count(.shard));
+    try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
+}
+
+test "a failed batch stays closed and preserves previously published files" {
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var session = xet.upload.Session.init(a, destination.store(), .{});
+    defer session.deinit();
+    errdefer discardUpload(&session) catch {};
+    const first = try session.addFile(0, "first", .{});
+    try uploadAll(&session, &destination);
+    try session.flushBatch();
+    _ = try session.addFile(1, "second", .{});
+    try uploadAll(&session, &destination);
+    destination.fail_on_put = destination.puts;
+    try std.testing.expectError(error.InjectedStoreFailure, session.flushBatch());
+    try std.testing.expectError(error.AlreadyFinished, session.addFile(2, "third", .{}));
+    try std.testing.expectError(error.AlreadyFinished, session.flushBatch());
+    try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
+    for (destination.objects.items) |item| {
+        if (item.kind != .shard) continue;
+        const r = try xet.shard.Reader.init(item.data);
+        try std.testing.expect((try r.findFile(first.file_hash)) != null);
+    }
+}
+
 test "upload operations own deferred payloads and deduplicate multiple files" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };

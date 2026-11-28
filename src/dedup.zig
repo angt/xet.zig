@@ -115,26 +115,23 @@ pub const ShardIndex = struct {
         allocator: std.mem.Allocator,
         hashes: []const hashing.Hash,
     ) !?Match {
-        if (hashes.len == 0) return null;
-        var index = self.shards.items.len;
-        while (index != 0) {
-            index -= 1;
-            const item = self.shards.items[index];
-            if (findInShard(item, hashes)) |located| {
-                const nodes = try allocator.alloc(hashing.Node, located.count);
-                errdefer allocator.free(nodes);
-                for (nodes, 0..) |*node, i| {
-                    const entry = try located.object.chunk(@intCast(located.chunk_index + i));
-                    node.* = .{ .hash = hashes[i], .size = entry.unpacked_segment_bytes };
-                }
-                return .{
-                    .nodes = nodes,
-                    .xorb_hash = located.object.hash,
-                    .chunk_index_start = located.chunk_index,
-                };
-            }
+        const found = self.longerThan(hashes, 0) orelse return null;
+        return try found.toMatch(allocator, hashes);
+    }
+
+    fn longerThan(self: *const ShardIndex, hashes: []const hashing.Hash, minimum: usize) ?Located {
+        if (hashes.len <= minimum) return null;
+        var best: ?Located = null;
+        var count = minimum;
+        var it = std.mem.reverseIterator(self.shards.items);
+        while (it.next()) |item| {
+            const candidate = findInShard(item, hashes) orelse continue;
+            if (candidate.count <= count) continue;
+            best = candidate;
+            count = candidate.count;
+            if (count == hashes.len) break;
         }
-        return null;
+        return best;
     }
 };
 
@@ -145,18 +142,21 @@ pub fn eligible(chunk_hash: hashing.Hash) bool {
 /// Local metadata uses raw hashes while global shards retain their HMAC keys
 pub const SessionIndex = struct {
     allocator: std.mem.Allocator,
-    entries: std.AutoHashMapUnmanaged(hashing.Hash, Location) = .empty,
+    entries: std.AutoHashMapUnmanaged(hashing.Hash, *const Chunk) = .empty,
     xorbs: std.ArrayList(Xorb) = .empty,
     global: ShardIndex = .{},
 
     const Xorb = struct {
         hash: hashing.Hash,
-        chunks: []shard.Chunk,
+        chunks: []Chunk,
     };
 
-    const Location = struct {
+    const Chunk = struct {
+        hash: hashing.Hash,
+        size: u32,
         xorb_index: usize,
         chunk_index: u32,
+        previous: ?*const Chunk,
     };
 
     pub fn init(allocator: std.mem.Allocator) SessionIndex {
@@ -178,19 +178,22 @@ pub const SessionIndex = struct {
     /// Copies the metadata so it outlives the current Xorb
     pub fn addXorb(self: *SessionIndex, object: shard.Xorb) !void {
         const xorb_index = self.xorbs.items.len;
-        const chunks = try self.allocator.dupe(shard.Chunk, object.chunks);
+        const chunks = try self.allocator.alloc(Chunk, object.chunks.len);
         errdefer self.allocator.free(chunks);
         try self.xorbs.ensureUnusedCapacity(self.allocator, 1);
         try self.entries.ensureUnusedCapacity(self.allocator, @intCast(chunks.len));
+        for (chunks, object.chunks, 0..) |*chunk, source_chunk, i| {
+            const entry = self.entries.getOrPutAssumeCapacity(source_chunk.hash);
+            chunk.* = .{
+                .hash = source_chunk.hash,
+                .size = source_chunk.unpacked_segment_bytes,
+                .xorb_index = xorb_index,
+                .chunk_index = @intCast(i),
+                .previous = if (entry.found_existing) entry.value_ptr.* else null,
+            };
+            entry.value_ptr.* = chunk;
+        }
         self.xorbs.appendAssumeCapacity(.{ .hash = object.hash, .chunks = chunks });
-        for (chunks, 0..) |chunk, index| self.addEntry(chunk, xorb_index, @intCast(index));
-    }
-
-    fn addEntry(self: *SessionIndex, chunk: shard.Chunk, xorb_index: usize, chunk_index: u32) void {
-        self.entries.getOrPutAssumeCapacity(chunk.hash).value_ptr.* = .{
-            .xorb_index = xorb_index,
-            .chunk_index = chunk_index,
-        };
     }
 
     pub const Checkpoint = struct {
@@ -209,18 +212,17 @@ pub const SessionIndex = struct {
     pub fn rollback(self: *SessionIndex, checkpoint_point: *?Checkpoint) void {
         const point = checkpoint_point.* orelse return;
         checkpoint_point.* = null;
-        if (self.xorbs.items.len == point.xorb_count) return;
         while (self.xorbs.items.len > point.xorb_count) {
             const object = self.xorbs.pop().?;
+            var it = std.mem.reverseIterator(object.chunks);
+            while (it.next()) |chunk| {
+                if (chunk.previous) |previous| {
+                    self.entries.getPtr(chunk.hash).?.* = previous;
+                } else {
+                    _ = self.entries.remove(chunk.hash);
+                }
+            }
             self.allocator.free(object.chunks);
-        }
-        self.entries.clearRetainingCapacity();
-        for (self.xorbs.items, 0..) |object, xorb_index| {
-            for (object.chunks, 0..) |chunk, chunk_index| self.addEntry(
-                chunk,
-                xorb_index,
-                @intCast(chunk_index),
-            );
         }
     }
 
@@ -230,17 +232,27 @@ pub const SessionIndex = struct {
 
     fn query(raw: *anyopaque, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !?Match {
         const self: *SessionIndex = @ptrCast(@alignCast(raw));
-        const first = self.entries.get(hashes[0]) orelse
-            return self.global.find(allocator, hashes);
-        const object = self.xorbs.items[first.xorb_index];
-        var count: usize = 1;
-        while (count < hashes.len and first.chunk_index + count < object.chunks.len) : (count += 1) {
-            const next = object.chunks[first.chunk_index + count];
-            if (!hashing.eql(next.hash, hashes[count])) break;
+        var candidate = self.entries.get(hashes[0]);
+        var best: ?*const Chunk = null;
+        var count: usize = 0;
+        while (candidate) |first| : (candidate = first.previous) {
+            const tail = self.xorbs.items[first.xorb_index].chunks[first.chunk_index..];
+            const limit = @min(tail.len, hashes.len);
+            if (limit <= count) continue;
+            var run: usize = 1;
+            while (run < limit and hashing.eql(tail[run].hash, hashes[run])) run += 1;
+            if (run <= count) continue;
+            best = first;
+            count = run;
+            if (count == hashes.len) break;
         }
+        if (self.global.longerThan(hashes, count)) |found|
+            return try found.toMatch(allocator, hashes);
+        const first = best orelse return null;
+        const object = self.xorbs.items[first.xorb_index];
         const nodes = try allocator.alloc(hashing.Node, count);
         for (nodes, object.chunks[first.chunk_index..][0..count]) |*node, chunk| {
-            node.* = .{ .hash = chunk.hash, .size = chunk.unpacked_segment_bytes };
+            node.* = .{ .hash = chunk.hash, .size = chunk.size };
         }
         return .{
             .nodes = nodes,
@@ -254,6 +266,20 @@ const Located = struct {
     object: shard.XorbInfo,
     chunk_index: u32,
     count: u32,
+
+    fn toMatch(self: Located, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !Match {
+        const nodes = try allocator.alloc(hashing.Node, self.count);
+        errdefer allocator.free(nodes);
+        for (nodes, 0..) |*node, i| {
+            const entry = try self.object.chunk(@intCast(self.chunk_index + i));
+            node.* = .{ .hash = hashes[i], .size = entry.unpacked_segment_bytes };
+        }
+        return .{
+            .nodes = nodes,
+            .xorb_hash = self.object.hash,
+            .chunk_index_start = self.chunk_index,
+        };
+    }
 };
 
 fn findInShard(item: ShardIndex.Shard, hashes: []const hashing.Hash) ?Located {
@@ -354,7 +380,11 @@ test "dedup source rejects overflowing node sizes and releases their nodes" {
 
 test "session lookup owns Xorb metadata and returns contiguous runs" {
     const allocator = std.testing.allocator;
-    const hashes = [_]hashing.Hash{ hashing.data("A"), hashing.data("B"), hashing.data("C") };
+    const hashes = [_]hashing.Hash{
+        hashing.data("A"),
+        hashing.data("B"),
+        hashing.data("C"),
+    };
     var chunks: [3]shard.Chunk = undefined;
     for (&chunks, hashes, 0..) |*chunk, hash, index| chunk.* = .{
         .hash = hash,
@@ -400,6 +430,64 @@ fn expectSessionChunk(
     try std.testing.expectEqual(hashing.data(xorb_name), match.xorb_hash);
     try std.testing.expectEqual(@as(usize, 1), match.nodes.len);
     try std.testing.expectEqual(size, match.nodes[0].size);
+}
+
+test "session picks the longest occurrence within and across Xorbs and cached shards" {
+    const a = std.testing.allocator;
+    const hashes = [_]hashing.Hash{
+        hashing.data("A"),
+        hashing.data("B"),
+        hashing.data("C"),
+        hashing.data("D"),
+    };
+    const sequence = [_]usize{ 0, 1, 2, 0, 3 };
+    var chunks: [sequence.len]shard.Chunk = undefined;
+    for (&chunks, sequence, 0..) |*chunk, h, i| chunk.* = .{
+        .hash = hashes[h],
+        .byte_range_start = @intCast(i),
+        .unpacked_segment_bytes = 1,
+    };
+    const longer = shard.Xorb{
+        .hash = hashing.data("ABCAD"),
+        .chunks = &chunks,
+        .raw_size = 5,
+        .serialized_size = 45,
+    };
+    const shorter = shard.Xorb{
+        .hash = hashing.data("A"),
+        .chunks = chunks[0..1],
+        .raw_size = 1,
+        .serialized_size = 9,
+    };
+    var session = SessionIndex.init(a);
+    defer session.deinit();
+    try session.addXorb(longer);
+    var point: ?SessionIndex.Checkpoint = session.checkpoint();
+    try session.addXorb(shorter);
+    {
+        var match = (try session.source().query(a, hashes[0..3])).?;
+        defer match.deinit(a);
+        try std.testing.expectEqual(longer.hash, match.xorb_hash);
+        try std.testing.expectEqual(@as(u32, 0), match.chunk_index_start);
+        try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
+    }
+    try expectSessionChunk(&session, hashes[0], "A", 1);
+    session.rollback(&point);
+    {
+        var match = (try session.source().query(a, &.{ hashes[0], hashes[3] })).?;
+        defer match.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3), match.chunk_index_start);
+        try std.testing.expectEqual(@as(usize, 2), match.nodes.len);
+    }
+    var cached = SessionIndex.init(a);
+    defer cached.deinit();
+    try std.testing.expect(try cached.addGlobalOwned(try shard.serialize(a, &.{}, &.{longer}), 0));
+    try std.testing.expect(try cached.addGlobalOwned(try shard.serialize(a, &.{}, &.{shorter}), 0));
+    try cached.addXorb(shorter);
+    var match = (try cached.source().query(a, hashes[0..3])).?;
+    defer match.deinit(a);
+    try std.testing.expectEqual(longer.hash, match.xorb_hash);
+    try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
 }
 
 test "session rollback restores shadowed mappings and removes new chunks" {
@@ -469,7 +557,11 @@ test "session rollback after insertion allocation failure restores prior mapping
 test "global shard lookup honors HMAC keys and contiguous runs" {
     const allocator = std.testing.allocator;
     const key = hashing.data("key");
-    const chunk_hashes = [_]hashing.Hash{ hashing.data("A"), hashing.data("B"), hashing.data("C") };
+    const chunk_hashes = [_]hashing.Hash{
+        hashing.data("A"),
+        hashing.data("B"),
+        hashing.data("C"),
+    };
     var metadata: [3]shard.Chunk = undefined;
     var offset: u32 = 0;
     for (&metadata, chunk_hashes) |*entry, hash| {

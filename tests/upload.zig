@@ -183,6 +183,44 @@ fn captureUpload(
     return .{ .result = published, .shard = try allocator.dupe(u8, shard_bytes) };
 }
 
+test "HTTP flushBatch publishes committed files and preserves all result IDs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const responses = [_]support.HttpResponse{
+        .{ .status = .not_found }, .{}, .{ .body = support.result_json },
+        .{
+            .body = support.result_json,
+        },
+    };
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    var file = try session.beginFile();
+    defer file.deinit();
+    try std.testing.expectError(error.FileAlreadyActive, session.flushBatch());
+    try file.write("ABC");
+    const first = try file.finish();
+    try session.flushBatch();
+    try session.flushBatch();
+    try std.testing.expectEqual(@as(usize, 0), session.packing.batch.plans.capacity);
+    try support.addBytes(&session, "ABC");
+    try session.finish();
+    try std.testing.expectError(error.AlreadyFinished, session.flushBatch());
+    try server.finish();
+    try std.testing.expectEqual(@as(usize, 2), session.results().len);
+    for (session.results()) |result| try std.testing.expectEqual(first.file_hash, result.file_hash);
+    try std.testing.expectEqual(@as(usize, 4), server.exchanges.items.len);
+    for (server.exchanges.items[2..], 0..) |exchange, i| {
+        const reader = try xet.shard.Reader.init(exchange.body);
+        try std.testing.expect((try reader.findFile(first.file_hash)) != null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(i == 0)), reader.footer.xorb_count);
+    }
+}
+
 test "UploadSession incremental writes match whole-buffer file and recon metadata" {
     const allocator = std.testing.allocator;
     const data = try support.deterministicData(allocator);

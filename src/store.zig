@@ -138,11 +138,16 @@ pub const XorbWriter = struct {
         };
     }
 
+    fn clearXorbs(self: *XorbWriter) void {
+        for (self.xorbs.items) |object| self.allocator.free(object.chunks);
+        self.xorbs.clearAndFree(self.allocator);
+        self.stored.clearAndFree(self.allocator);
+        self.retained = 0;
+    }
+
     pub fn deinit(self: *XorbWriter) void {
         self.serializer.deinit(self.allocator);
-        for (self.xorbs.items) |object| self.allocator.free(object.chunks);
-        self.xorbs.deinit(self.allocator);
-        self.stored.deinit(self.allocator);
+        self.clearXorbs();
         self.open.deinit(self.allocator);
         self.* = undefined;
     }
@@ -759,23 +764,87 @@ pub const BatchPublisher = struct {
         defer files.deinit(self.allocator);
         var new_xorbs: std.ArrayList(shard.Xorb) = .empty;
         defer new_xorbs.deinit(self.allocator);
-        var hashes: std.AutoHashMapUnmanaged(hashing.Hash, void) = .empty;
-        defer hashes.deinit(self.allocator);
         var raw_size: u64 = 0;
-        for (self.plans.items) |plan| {
-            try new_xorbs.appendSlice(self.allocator, plan.new_xorbs);
-            const entry = try hashes.getOrPut(self.allocator, plan.file.hash);
-            if (entry.found_existing) continue;
-            try files.append(self.allocator, plan.file);
-            raw_size = std.math.add(u64, raw_size, plan.size) catch return error.FileTooLarge;
+        {
+            var hashes: std.AutoHashMapUnmanaged(hashing.Hash, void) = .empty;
+            defer hashes.deinit(self.allocator);
+            for (self.plans.items) |plan| {
+                try new_xorbs.appendSlice(self.allocator, plan.new_xorbs);
+                const entry = try hashes.getOrPut(self.allocator, plan.file.hash);
+                if (entry.found_existing) continue;
+                try files.append(self.allocator, plan.file);
+                raw_size = std.math.add(u64, raw_size, plan.size) catch return error.FileTooLarge;
+            }
         }
         try new_xorbs.appendSlice(self.allocator, extra_xorbs);
         if (files.items.len == 0) return;
-        const bytes = try shard.serialize(self.allocator, files.items, new_xorbs.items);
-        defer self.allocator.free(bytes);
-        try publishShard(self.allocator, bytes, raw_size, self.destination);
+        try publishRecords(
+            self.allocator,
+            self.destination,
+            files.items,
+            new_xorbs.items,
+            raw_size,
+            max_shard_size,
+        );
     }
 };
+
+fn publishRecords(
+    allocator: std.mem.Allocator,
+    destination: Store,
+    files: []shard.File,
+    new_xorbs: []shard.Xorb,
+    raw_size: u64,
+    limit: usize,
+) !void {
+    if (limit < empty_shard_size) return error.ShardTooLarge;
+    const capacity = (limit - empty_shard_size) / shard.entry_size;
+    const xorbs = try shard.prepareRecords(files, new_xorbs);
+    var total: usize = 0;
+    inline for (.{ xorbs, files }) |records| {
+        for (records) |record| {
+            const count = record.entryCount();
+            if (count > capacity) return error.ShardTooLarge;
+            total +|= count;
+        }
+    }
+    if (total <= capacity) return putRecords(allocator, destination, files, xorbs, raw_size);
+
+    // Publish all Xorb metadata before any file can reference it.
+    inline for (.{ xorbs, files }) |records| {
+        const is_file = std.meta.Child(@TypeOf(records)) == shard.File;
+        var remaining = records;
+        while (remaining.len != 0) {
+            var room = capacity;
+            var count: usize = 0;
+            for (remaining) |record| {
+                const size = record.entryCount();
+                if (size > room) break;
+                room -= size;
+                count += 1;
+            }
+            const group = remaining[0..count];
+            if (is_file) {
+                try putRecords(allocator, destination, group, &.{}, raw_size);
+            } else {
+                try putRecords(allocator, destination, &.{}, group, 0);
+            }
+            remaining = remaining[count..];
+        }
+    }
+}
+
+fn putRecords(
+    allocator: std.mem.Allocator,
+    destination: Store,
+    files: []const shard.File,
+    xorbs: []const shard.Xorb,
+    raw_size: u64,
+) !void {
+    const bytes = try shard.serializePrepared(allocator, files, xorbs);
+    defer allocator.free(bytes);
+    try putShard(destination, bytes, raw_size);
+}
 
 /// Both transport adapters bind file plans and their one open Xorb here.
 /// The address must stay stable after begin until all file handles are released.
@@ -849,6 +918,16 @@ pub const Packing = struct {
     pub fn publish(self: *Packing) !void {
         if (self.writer.lost) return error.OperationFailed;
         return self.batch.finishWith(self.writer.xorbs.items);
+    }
+
+    /// Release per-batch metadata. Keep the writer and its handle generations alive.
+    pub fn nextBatch(self: *Packing) void {
+        std.debug.assert(self.batch.finished and self.writer.count() == 0);
+        const next = BatchPublisher.init(self.batch.allocator, self.batch.destination);
+        self.batch.deinit();
+        self.batch = next;
+        self.writer.clearXorbs();
+        self.files_in_tail = 0;
     }
 
     fn resolve(raw: *anyopaque, hash: hashing.Hash) !void {
@@ -2319,6 +2398,41 @@ test "oversized shard publication uses the package allocator" {
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
     try std.testing.expectEqual(@as(usize, 0), tracker.invalid_frees);
     try std.testing.expectEqual(@as(usize, 0), tracker.outstanding());
+}
+
+test "record-based splitting matches serialized shards and preflights the last record" {
+    const a = std.testing.allocator;
+    const MemoryStore = @import("test_support").MemoryStore;
+    const h = hashing.data("A");
+    const chunks = [_]shard.Chunk{.{ .hash = h, .byte_range_start = 0, .unpacked_segment_bytes = 1 }};
+    const first = shard.Xorb{ .hash = h, .chunks = &chunks, .raw_size = 1, .serialized_size = 9 };
+    var second = first;
+    second.hash = hashing.data("B");
+    var objects = [_]shard.Xorb{ second, first, second };
+    const term = [_]shard.Segment{.{ .xorb_hash = h, .chunk_index_start = 0, .chunk_index_end = 1, .unpacked_segment_bytes = 1 }};
+    var files = [_]shard.File{ .{ .hash = second.hash, .segments = &term }, .{ .hash = h, .segments = &term } };
+    const bytes = try shard.serialize(a, &files, &objects);
+    defer a.free(bytes);
+    const limit = empty_shard_size + 2 * shard.entry_size;
+    var expected = MemoryStore{ .allocator = a };
+    defer expected.deinit();
+    try publishShardLimited(a, bytes, 2, expected.store(), limit);
+    var actual = MemoryStore{ .allocator = a };
+    defer actual.deinit();
+    try publishRecords(a, actual.store(), &files, &objects, 2, limit);
+    try std.testing.expectEqual(@as(usize, 4), actual.objects.items.len);
+    for (expected.objects.items, actual.objects.items) |left, right| {
+        try std.testing.expectEqualSlices(u8, left.data, right.data);
+        try std.testing.expectEqual(left.raw_size, right.raw_size);
+    }
+    var failed = MemoryStore{ .allocator = a };
+    defer failed.deinit();
+    files[1].sha256 = h;
+    try std.testing.expectError(error.ShardTooLarge, publishRecords(a, failed.store(), &files, &objects, 2, limit));
+    files[1].sha256 = null;
+    files[1].verification = &.{ h, h };
+    try std.testing.expectError(error.InvalidCounts, publishRecords(a, failed.store(), &files, &objects, 2, limit));
+    try std.testing.expectEqual(@as(usize, 0), failed.puts);
 }
 
 test "a batch cannot resolve two independent writers' outstanding file terms" {

@@ -28,6 +28,19 @@ pub const File = struct {
     segments: []const Segment,
     verification: []const hashing.Hash = &.{},
     sha256: ?hashing.Hash = null,
+
+    pub fn entryCount(self: File) usize {
+        return 1 + self.segments.len + self.verification.len + @intFromBool(self.sha256 != null);
+    }
+
+    fn validate(self: File) !void {
+        if (self.segments.len > std.math.maxInt(u32) or
+            (self.verification.len != 0 and self.verification.len != self.segments.len))
+            return error.InvalidCounts;
+        for (self.segments) |segment| {
+            if (segment.chunk_index_start >= segment.chunk_index_end) return error.InvalidRange;
+        }
+    }
 };
 
 pub const Xorb = struct {
@@ -36,6 +49,21 @@ pub const Xorb = struct {
     chunks: []const Chunk,
     raw_size: u32,
     serialized_size: u32,
+
+    pub fn entryCount(self: Xorb) usize {
+        return 1 + self.chunks.len;
+    }
+
+    fn validate(self: Xorb) !void {
+        if (self.chunks.len > std.math.maxInt(u32)) return error.InvalidCounts;
+        var offset: u64 = 0;
+        for (self.chunks) |chunk| {
+            if (chunk.byte_range_start != offset or chunk.unpacked_segment_bytes == 0)
+                return error.InvalidRange;
+            offset += chunk.unpacked_segment_bytes;
+        }
+        if (offset != self.raw_size) return error.InvalidCounts;
+    }
 };
 
 pub const Chunk = struct {
@@ -83,8 +111,6 @@ fn readHash(input: []const u8, offset: usize) !hashing.Hash {
 
 fn appendFile(output: *std.ArrayList(u8), allocator: std.mem.Allocator, file: File) !void {
     const count: u32 = @intCast(file.segments.len);
-    if (file.verification.len != 0 and file.verification.len != file.segments.len)
-        return error.InvalidCounts;
     var flags: u32 = 0;
     if (file.verification.len != 0) flags |= verification_flag;
     if (file.sha256 != null) flags |= metadata_extension_flag;
@@ -93,7 +119,6 @@ fn appendFile(output: *std.ArrayList(u8), allocator: std.mem.Allocator, file: Fi
     try putU32(output, allocator, count);
     try putU64(output, allocator, 0);
     for (file.segments) |segment| {
-        if (segment.chunk_index_start >= segment.chunk_index_end) return error.InvalidRange;
         try output.appendSlice(allocator, &segment.xorb_hash);
         try putU32(output, allocator, segment.xorb_flags);
         try putU32(output, allocator, segment.unpacked_segment_bytes);
@@ -116,20 +141,13 @@ fn appendXorb(output: *std.ArrayList(u8), allocator: std.mem.Allocator, object: 
     try putU32(output, allocator, @intCast(object.chunks.len));
     try putU32(output, allocator, object.raw_size);
     try putU32(output, allocator, object.serialized_size);
-    var expected_start: u32 = 0;
-    var total: u64 = 0;
     for (object.chunks) |chunk| {
-        if (chunk.byte_range_start != expected_start or chunk.unpacked_segment_bytes == 0)
-            return error.InvalidRange;
         try output.appendSlice(allocator, &chunk.hash);
         try putU32(output, allocator, chunk.byte_range_start);
         try putU32(output, allocator, chunk.unpacked_segment_bytes);
         try putU32(output, allocator, chunk.flags);
         try putU32(output, allocator, 0);
-        total += chunk.unpacked_segment_bytes;
-        expected_start += chunk.unpacked_segment_bytes;
     }
-    if (total != object.raw_size) return error.InvalidCounts;
 }
 
 /// A chunk lookup entry uses the same 16 bytes in memory and in an MDB shard.
@@ -154,10 +172,6 @@ pub const ChunkLocation = extern struct {
         return std.math.order(needle, entry.prefix());
     }
 };
-
-fn fileEntries(file: File) usize {
-    return 1 + file.segments.len + file.verification.len + @intFromBool(file.sha256 != null);
-}
 
 fn fileLess(_: void, a: File, b: File) bool {
     return hashing.order(a.hash, b.hash) == .lt;
@@ -190,7 +204,13 @@ pub fn serialize(
     defer allocator.free(files);
     const owned_xorbs = try allocator.dupe(Xorb, xorbs_input);
     defer allocator.free(owned_xorbs);
-    var xorbs = owned_xorbs;
+    const xorbs = try prepareRecords(files, owned_xorbs);
+    return serializePrepared(allocator, files, xorbs);
+}
+
+/// Validate and sort borrowed records in place, returning the distinct Xorbs.
+pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
+    for (files) |file| try file.validate();
     std.mem.sort(File, files, {}, fileLess);
     std.mem.sort(Xorb, xorbs, {}, xorbLess);
     if (files.len > 1) for (files[1..], files[0 .. files.len - 1]) |current, previous| {
@@ -202,13 +222,17 @@ pub fn serialize(
             if (!sameXorb(current, xorbs[unique - 1])) return error.InvalidCounts;
             continue;
         }
+        try current.validate();
         xorbs[unique] = current;
         unique += 1;
     }
-    xorbs = xorbs[0..unique];
+    return xorbs[0..unique];
+}
 
+/// Encode whole records or subslices returned by prepareRecords.
+pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorbs: []const Xorb) ![]u8 {
     var file_entries: usize = 1; // Bookend.
-    for (files) |file| file_entries = try offsetAfter(file_entries, fileEntries(file), 1);
+    for (files) |file| file_entries = try offsetAfter(file_entries, file.entryCount(), 1);
     var chunk_count: usize = 0;
     for (xorbs) |object| chunk_count = try offsetAfter(chunk_count, object.chunks.len, 1);
     const xorb_entries = try offsetAfter(chunk_count, xorbs.len + 1, 1);
@@ -234,7 +258,7 @@ pub fn serialize(
     for (files) |file| {
         try putU64(&output, allocator, hashing.truncated(file.hash));
         try putU32(&output, allocator, file_index);
-        file_index += @intCast(fileEntries(file));
+        file_index += @intCast(file.entryCount());
     }
     const chunk_locations = try allocator.alloc(ChunkLocation, chunk_count);
     defer allocator.free(chunk_locations);

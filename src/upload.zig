@@ -93,7 +93,7 @@ pub const Session = struct {
     /// Bookkeeping only, so they do not make the allocator thread-safe
     in_flight: std.atomic.Value(usize) = .init(0),
     operation_failed: std.atomic.Value(bool) = .init(false),
-    /// Set by a successful `close`, after which no file can begin
+    /// Input stays closed until a successful flushBatch starts the next batch
     closed: bool = false,
     active: ?u64 = null,
     next_id: u64 = 0,
@@ -181,7 +181,7 @@ pub const Session = struct {
         return .{ .work = node.work, .session = self };
     }
 
-    /// Ends input permanently, queuing the last Xorb only before any failure
+    /// Closes input and queues the last Xorb so outstanding operations can be drained
     pub fn close(self: *Session) !void {
         if (self.closed) return;
         if (self.active != null) return error.ActiveFile;
@@ -220,6 +220,16 @@ pub const Session = struct {
         ) or self.packing.writer.lost) return error.OperationFailed;
         if (!self.closed) return error.InputOpen;
         return self.packing.publish();
+    }
+
+    /// Close this batch, publish its metadata and release its plans. On
+    /// PendingOperations, drain outstanding work and retry. The chunk index
+    /// survives publication, and later batches may repeat a file record.
+    pub fn flushBatch(self: *Session) !void {
+        try self.close();
+        try self.finish();
+        self.packing.nextBatch();
+        self.closed = false;
     }
 
     pub fn pending(self: *const Session) usize {
