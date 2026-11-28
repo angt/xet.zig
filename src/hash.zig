@@ -152,14 +152,11 @@ pub fn file(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
 
 /// Bounded-memory Xet Merkle aggregation
 pub const Aggregator = struct {
-    levels: [max_levels]Level = @splat(.{}),
+    levels: [max_levels][10]Node = undefined,
+    lengths: [max_levels]u4 = @splat(0),
     leaves: u64 = 0,
 
     const max_levels = 32;
-    const Level = struct {
-        nodes: [10]Node = undefined,
-        len: u4 = 0,
-    };
 
     pub fn add(self: *Aggregator, node: Node) !void {
         self.leaves = std.math.add(u64, self.leaves, 1) catch return error.TooManyChunks;
@@ -168,41 +165,40 @@ pub const Aggregator = struct {
 
     fn addAt(self: *Aggregator, level: usize, node: Node) !void {
         if (level == max_levels) return error.TooManyChunks;
-        var current = &self.levels[level];
-        current.nodes[current.len] = node;
-        current.len += 1;
-        if (current.len != current.nodes.len) return;
-        const cut = nextCut(current.nodes[0 .. current.nodes.len - 1]);
-        const parent = merge(current.nodes[0..cut]);
-        const remaining = current.nodes.len - cut;
-        std.mem.copyForwards(
-            Node,
-            current.nodes[0..remaining],
-            current.nodes[cut..current.nodes.len],
-        );
-        current.len = @intCast(remaining);
+        const nodes = &self.levels[level];
+        const len = &self.lengths[level];
+        nodes[len.*] = node;
+        len.* += 1;
+        if (len.* != nodes.len) return;
+        const cut = nextCut(nodes[0 .. nodes.len - 1]);
+        const parent = merge(nodes[0..cut]);
+        const remaining = nodes.len - cut;
+        std.mem.copyForwards(Node, nodes[0..remaining], nodes[cut..]);
+        len.* = @intCast(remaining);
         try self.addAt(level + 1, parent);
     }
 
     pub fn root(self: *const Aggregator) !Hash {
         if (self.leaves == 0) return zero;
-        if (self.leaves == 1) return self.levels[0].nodes[0].hash;
-        var work = self.*;
+        if (self.leaves == 1) return self.levels[0][0].hash;
+        var work: Aggregator = .{ .lengths = self.lengths };
+        for (self.lengths, 0..) |len, i|
+            @memcpy(work.levels[i][0..len], self.levels[i][0..len]);
         for (0..max_levels) |i| {
-            const level = &work.levels[i];
-            if (level.len == 0) continue;
-            const higher = for (work.levels[i + 1 ..]) |other| {
-                if (other.len != 0) break true;
+            const nodes = work.levels[i][0..work.lengths[i]];
+            if (nodes.len == 0) continue;
+            const higher = for (work.lengths[i + 1 ..]) |len| {
+                if (len != 0) break true;
             } else false;
-            if (level.len == 1 and !higher) return level.nodes[0].hash;
+            if (nodes.len == 1 and !higher) return nodes[0].hash;
 
             var pos: usize = 0;
-            while (pos < level.len) {
-                const cut = nextCut(level.nodes[pos..level.len]);
-                try work.addAt(i + 1, merge(level.nodes[pos..][0..cut]));
+            while (pos < nodes.len) {
+                const cut = nextCut(nodes[pos..]);
+                try work.addAt(i + 1, merge(nodes[pos..][0..cut]));
                 pos += cut;
             }
-            level.len = 0;
+            work.lengths[i] = 0;
         }
         return error.TooManyChunks;
     }
@@ -231,8 +227,8 @@ test "incremental aggregation matches every small tree" {
         const actual = try aggregator.root();
         if (!eql(expected, actual)) {
             std.debug.print("incremental mismatch at {d}: levels", .{count});
-            for (aggregator.levels) |level| {
-                if (level.len != 0) std.debug.print(" {d}", .{level.len});
+            for (aggregator.lengths) |len| {
+                if (len != 0) std.debug.print(" {d}", .{len});
             }
             std.debug.print(" expected {s} actual {s}\n", .{ toHex(expected), toHex(actual) });
             return error.TestExpectedEqual;

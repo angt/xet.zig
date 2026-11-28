@@ -159,7 +159,7 @@ pub fn consumeWith(
         const written = consumeUnverified(
             allocator,
             plan,
-            opener,
+            opener.verified(),
             &verifier.interface,
             null,
         ) catch |err|
@@ -531,7 +531,7 @@ pub fn consumeVerified(
     }
     var verifier = ChunkVerifier{ .allocator = allocator, .expected = expected, .output = sink };
     defer verifier.pending.deinit(allocator);
-    const count = consumeUnverified(allocator, plan, opener, &verifier.writer, expected) catch |err|
+    const count = consumeUnverified(allocator, plan, opener.verified(), &verifier.writer, expected) catch |err|
         return verifier.error_value orelse err;
     if (verifier.index != expected.len or verifier.pending.items.len != 0) return error.SizeMismatch;
     return count;

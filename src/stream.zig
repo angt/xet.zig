@@ -24,10 +24,20 @@ pub const Request = struct {
 
 /// Returned readers are owned by the opener and must not outlive `close`
 pub const Opener = struct {
+    const Open = *const fn (context: *anyopaque, request: Request) anyerror!*std.Io.Reader;
+
     context: *anyopaque,
-    open_fn: *const fn (context: *anyopaque, request: Request) anyerror!*std.Io.Reader,
+    open_fn: Open,
+    /// An optional transport mode for a consumer that verifies the emitted bytes.
+    open_verified_fn: ?Open = null,
     close_fn: *const fn (context: *anyopaque, reader: *std.Io.Reader) void,
     read_error_fn: ?*const fn (context: *anyopaque, reader: *std.Io.Reader) ?anyerror = null,
+
+    pub fn verified(self: Opener) Opener {
+        var result = self;
+        result.open_fn = self.open_verified_fn orelse self.open_fn;
+        return result;
+    }
 
     pub fn open(self: Opener, request: Request) !*std.Io.Reader {
         return self.open_fn(self.context, request);

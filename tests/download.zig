@@ -709,3 +709,33 @@ fn makeV2ReconJson(
     }};
     return writeReconJson(allocator, 0, terms, "xorbs", &hash, locations);
 }
+
+test "a verified plan accepts an exact 206 slice without Content-Range" {
+    const a = std.testing.allocator;
+    const chunks = [_]xet.xorb.Chunk{
+        .{ .data = "AAA", .hash = xet.hash.data("AAA") },
+        .{ .data = "BBB", .hash = xet.hash.data("BBB") },
+    };
+    var object = try xet.xorb.serialize(a, &chunks, .none);
+    defer object.deinit(a);
+    const response = support.HttpResponse{ .status = .partial_content, .body = object.bytes[11..22] };
+    const responses = [_]support.HttpResponse{ response, response };
+    var server = try support.Loopback.init(a, std.testing.io, &responses);
+    defer server.deinit();
+    try server.start();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    var plan = try makeHttpRangePlan(a, &object, url);
+    defer plan.deinit(a);
+    var client = try xet.Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    var result: [3]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&result);
+    plan.file_hash = try xet.hash.file(a, &.{.{ .hash = chunks[1].hash, .size = 3 }});
+    try std.testing.expectEqual(3, try plan.write(a, client.opener(), &sink));
+    try std.testing.expectEqualStrings("BBB", sink.buffered());
+    plan.file_hash = try xet.hash.file(a, &.{.{ .hash = chunks[0].hash, .size = 3 }});
+    sink.end = 0;
+    try std.testing.expectError(error.HashMismatch, plan.write(a, client.opener(), &sink));
+    try server.finish();
+}

@@ -167,7 +167,7 @@ pub const Session = struct {
         var file: module.File = undefined;
         try self.beginFile(&file, file_id, opts);
         defer file.deinit();
-        try file.write(input);
+        if (input.len != 0) try file.publisher.writeLast(input);
         return file.finish();
     }
 
@@ -355,7 +355,8 @@ pub const File = struct {
         self.err = null;
         var file_opts = opts;
         file_opts.operation_listener = .{ .context = self, .callback = Session.enqueue };
-        self.publisher = try session.packing.begin(
+        try session.packing.beginInto(
+            &self.publisher,
             file_opts,
             .{ .context = session, .callback = Session.enqueueFinal },
         );

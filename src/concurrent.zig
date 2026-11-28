@@ -132,12 +132,10 @@ pub fn consume(
     sink: *std.Io.Writer,
     opts: ConsumeOptions,
 ) !u64 {
-    return consumePass(allocator, io, plan, opener, sink, opts, null, null);
+    return consumePass(allocator, io, plan, opener, sink, opts, false);
 }
 
-/// A repeatable HTTP source can authenticate native Xorb chunks directly. For a
-/// different framing, replay and bind the canonical verification to the bytes
-/// already written by checking their original ordered chunk commitment as well.
+/// Verifies whole files from immutable storage using their canonical chunk boundaries.
 pub fn consumeFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -146,8 +144,6 @@ pub fn consumeFile(
     sink: *std.Io.Writer,
     opts: ConsumeOptions,
 ) !u64 {
-    var frames: ?hashing.Hash = null;
-    var written: u64 = 0;
     if (plan.terms.len == 1 and plan.file_hash != null and opts.strategy == null) {
         try plan.validate();
         const term = plan.terms[0];
@@ -157,31 +153,16 @@ pub fn consumeFile(
                 term.range.end - term.range.start <= constants.max_xorb_chunks and try stream.rangeLength(
                 range,
             ) <= opts.max_term_size) {
-                frames = try streamFrames(allocator, io, opener, term, loc, sink);
-                written = term.unpacked_length;
+                try streamFrames(allocator, io, opener, term, loc, sink, plan.file_hash.?);
+                return term.unpacked_length;
             }
         }
     }
-    if (frames == null) written = try consumePass(
-        allocator,
-        io,
-        plan,
-        opener,
-        sink,
-        opts,
-        &frames,
-        null,
-    );
-    const digest = frames orelse return written;
-    if (hashing.eql(digest, plan.file_hash.?)) return written;
-    var discard = std.Io.Writer.Discarding.init(&.{});
-    var replay: ?hashing.Hash = null;
-    _ = try consumePass(allocator, io, plan, opener, &discard.writer, opts, &replay, digest);
-    return written;
+    return consumePass(allocator, io, plan, opener, sink, opts, true);
 }
 
 /// One HTTP body, two decoded buffers. While the caller decodes the next
-/// group, a worker hashes the previous group and extends its Xet tree in order.
+/// group, a worker verifies the previous group in stream order.
 fn streamFrames(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -189,7 +170,8 @@ fn streamFrames(
     term: recon.Term,
     loc: recon.Location,
     sink: *std.Io.Writer,
-) !hashing.Hash {
+    expected: hashing.Hash,
+) !void {
     const range = loc.byte_range.?;
     const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = range });
     defer opener.close(source);
@@ -199,12 +181,12 @@ fn streamFrames(
         .limited64(try stream.rangeLength(range)),
         &buffer,
     );
-    var tree: hashing.Aggregator = .{};
+    var verifier = verify.Verifier.initWith(allocator, null, null);
+    defer verifier.deinit();
     const group = 16;
     const capacity = group * constants.max_chunk_size;
     const data = try allocator.alloc(u8, 2 * capacity);
     defer allocator.free(data);
-    var nodes: [2][group]hashing.Node = undefined;
     var job: ?std.Io.Future(anyerror!void) = null;
     defer if (job) |*active| active.await(io) catch {};
     var slot: usize = 0;
@@ -214,7 +196,6 @@ fn streamFrames(
     while (remaining != 0) {
         const count = @min(remaining, group);
         var out: std.Io.Writer = .fixed(data[slot * capacity ..][0..capacity]);
-        const batch = nodes[slot][0..count];
         total += xorb.decodeFrames(
             allocator,
             &limited.interface,
@@ -222,7 +203,7 @@ fn streamFrames(
             skip + count,
             null,
             &out,
-            batch,
+            null,
         ) catch |err| switch (err) {
             error.ReadFailed => return opener.readError(source, err),
             error.WriteFailed => return error.SizeMismatch,
@@ -234,7 +215,7 @@ fn streamFrames(
             job = null;
             try result;
         }
-        job = io.async(appendFrames, .{ &tree, out.buffered(), batch });
+        job = io.async(verify.Verifier.update, .{ &verifier, out.buffered() });
         try sink.writeAll(out.buffered());
         slot ^= 1;
         remaining -= count;
@@ -251,12 +232,7 @@ fn streamFrames(
         job = null;
         try result;
     }
-    return tree.fileHash();
-}
-
-fn appendFrames(tree: *hashing.Aggregator, data: []const u8, nodes: []hashing.Node) anyerror!void {
-    hashRun(data, nodes);
-    for (nodes) |node| try tree.add(node);
+    try verifier.finish(expected);
 }
 
 fn consumePass(
@@ -266,8 +242,7 @@ fn consumePass(
     opener: stream.Opener,
     sink: *std.Io.Writer,
     opts: ConsumeOptions,
-    frames: ?*?hashing.Hash,
-    replay: ?hashing.Hash,
+    repeatable: bool,
 ) !u64 {
     if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
     try plan.validate();
@@ -306,16 +281,15 @@ fn consumePass(
     else
         null;
     defer if (verifier) |*value| value.deinit();
-    var frame_tree: hashing.Aggregator = .{};
     var context = Context{
-        .io = io,
         .allocator = allocator,
         .opener = opener,
         .sink = if (verifier) |*value| &value.interface else sink,
         .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
-        .wire_frames = hash_terms and frames != null,
+        // Parallelize chunking inside a worker only when no other term can run.
+        .batch_io = if (needed == 1 or opts.window == 1) io else null,
         .skip = plan.offset_into_first_range,
     };
     const completions = try allocator.alloc(TermCompletion, opts.window);
@@ -325,74 +299,66 @@ fn consumePass(
     defer allocator.free(tasks);
     for (tasks) |*task| task.* = .{ .context = &context };
     defer for (tasks) |*task| task.deinit();
-    const completed = try allocator.alloc(bool, opts.window);
-    defer allocator.free(completed);
-    @memset(completed, false);
     // Workers must stop before their tasks and context are freed
     defer select.cancelDiscard();
 
     var next: usize = 0;
-    var current: usize = 0;
-    while (current < needed and context.written != wanted) {
-        while (next - current < opts.window and next < needed) {
-            const location = try locator.find(plan.terms[next]) orelse return error.MissingLocation;
-            const task = &tasks[next % opts.window];
+    var submitted: usize = 0;
+    var consumed: usize = 0;
+    while (next < needed or consumed < submitted) {
+        while (submitted - consumed < opts.window and next < needed) {
+            const term = plan.terms[next];
+            const location = try locator.find(term) orelse return error.MissingLocation;
+            const task = &tasks[submitted % opts.window];
             task.index = next;
             task.location = location;
             task.err = null;
             task.nodes.clearRetainingCapacity();
-            completed[next % opts.window] = false;
+            task.ready = false;
             next += 1;
+            // On the immutable file path these terms select the very same object bytes.
+            if (repeatable) {
+                while (next < needed and std.meta.eql(term, plan.terms[next])) next += 1;
+            }
+            task.repetitions = next - task.index;
+            submitted += 1;
             select.concurrent(.result, fetch, .{task}) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => select.async(.result, fetch, .{task}),
             };
         }
-        const task = &tasks[current % opts.window];
-        while (!completed[current % opts.window]) {
+        const task = &tasks[consumed % opts.window];
+        while (!task.ready) {
             const finished = (try select.await()).result.?;
             // Await synchronizes task writes while allowing out-of-order completion
-            completed[finished.index % opts.window] = true;
+            finished.ready = true;
         }
         if (task.err) |err| return err;
-        const decoded = if (hash_terms) decoded: {
-            if (context.wire_frames) {
-                for (task.nodes.items) |node| try frame_tree.add(node);
-                if (replay != null) {
-                    verifier.?.interface.writeAll(
-                        task.data,
-                    ) catch |err| return verifier.?.failure(err);
-                } else try sink.writeAll(task.data);
-            } else try verifier.?.writeTerm(task.data, task.nodes.items);
-            context.written += task.data.len;
-            break :decoded task.data.len;
-        } else decode(task, &context) catch |err| {
-            if (verifier) |*value| return value.failure(err);
-            return err;
-        };
-        current += 1;
-        if (decoded != plan.terms[current - 1].unpacked_length) return error.SizeMismatch;
+        for (0..task.repetitions) |_| {
+            const decoded = if (hash_terms) decoded: {
+                try verifier.?.writeTerm(task.data, task.nodes.items);
+                context.written += task.data.len;
+                break :decoded task.data.len;
+            } else decode(task, &context) catch |err| {
+                if (verifier) |*value| return value.failure(err);
+                return err;
+            };
+            if (decoded != plan.terms[task.index].unpacked_length) return error.SizeMismatch;
+        }
+        consumed += 1;
     }
     if (context.skip != 0 or context.written != wanted) return error.SizeMismatch;
-    if (context.wire_frames) {
-        const digest = try frame_tree.fileHash();
-        frames.?.* = digest;
-        if (replay) |original| {
-            if (!hashing.eql(original, digest)) return error.HashMismatch;
-        } else return context.written;
-    }
     if (verifier) |*value| value.finish(plan.file_hash.?) catch |err| return value.failure(err);
     return context.written;
 }
 
 const Context = struct {
-    io: std.Io,
+    batch_io: ?std.Io,
     allocator: std.mem.Allocator,
     opener: stream.Opener,
     sink: *std.Io.Writer,
     plan: *const recon.Plan,
     wanted: u64,
     hash_terms: bool,
-    wire_frames: bool,
     skip: u64,
     written: u64 = 0,
 };
@@ -400,6 +366,8 @@ const Context = struct {
 const TermTask = struct {
     context: *Context,
     index: usize = undefined,
+    repetitions: usize = undefined,
+    ready: bool = false,
     location: recon.Location = undefined,
     buffer: []u8 = &.{},
     data: []u8 = &.{},
@@ -450,11 +418,7 @@ fn fetchInner(task: *TermTask) !void {
         var output: std.Io.Writer = .fixed(task.data);
         var buffer: [256 * 1024]u8 = undefined;
         var limited = std.Io.Reader.Limited.init(source, .limited(size), &buffer);
-        if (context.wire_frames) try task.nodes.resize(
-            context.allocator,
-            term.range.end - term.range.start,
-        );
-        const n = decodeTerm(task, term, &limited.interface, &output) catch |err| switch (err) {
+        const n = recon.decodeLocatedTerm(context.allocator, term, location, &limited.interface, &output) catch |err| switch (err) {
             error.ReadFailed => return context.opener.readError(source, err),
             error.WriteFailed => return error.SizeMismatch,
             else => return err,
@@ -465,11 +429,10 @@ fn fetchInner(task: *TermTask) !void {
             error.ReadFailed,
         );
         if (limited.remaining != .nothing) return error.InvalidSize;
-        if (context.wire_frames) return;
         var c = chunker.Chunker.init();
         defer c.deinit(context.allocator);
         var it = @import("chunk_batch.zig").Iterator{
-            .io = if (task.data.len >= 2 * constants.target_xorb_size) context.io else null,
+            .io = context.batch_io,
             .input = task.data,
         };
         while (try it.next(&c, context.allocator)) |chunk|
@@ -484,58 +447,6 @@ fn fetchInner(task: *TermTask) !void {
         error.EndOfStream => return error.InvalidSize,
         error.ReadFailed => return context.opener.readError(source, error.ReadFailed),
     };
-}
-
-/// Hash large terms in groups as they arrive. Each group borrows a distinct
-/// region of the task's fixed output buffer until its worker completes.
-fn decodeTerm(task: *TermTask, term: recon.Term, source: *std.Io.Reader, out: *std.Io.Writer) !u64 {
-    const ctx = task.context;
-    if (!ctx.wire_frames)
-        return recon.decodeLocatedFrames(ctx.allocator, term, task.location, source, out, null);
-    var nodes = task.nodes.items;
-    if (task.data.len < 2 * constants.target_xorb_size) {
-        const size = try recon.decodeLocatedFrames(
-            ctx.allocator,
-            term,
-            task.location,
-            source,
-            out,
-            nodes,
-        );
-        hashRun(out.buffered(), nodes);
-        return size;
-    }
-    var skip = term.range.start - task.location.range.start;
-    var job: ?std.Io.Future(void) = null;
-    defer if (job) |*active| active.await(ctx.io);
-    while (nodes.len != 0) {
-        const count: u32 = @intCast(@min(nodes.len, 32));
-        const start = out.end;
-        _ = try xorb.decodeFrames(
-            ctx.allocator,
-            source,
-            skip,
-            skip + count,
-            null,
-            out,
-            nodes[0..count],
-        );
-        if (job) |*active| active.await(ctx.io);
-        job = ctx.io.async(hashRun, .{ out.buffered()[start..], nodes[0..count] });
-        nodes = nodes[count..];
-        skip = 0;
-    }
-    return out.end;
-}
-
-fn hashRun(data: []const u8, nodes: []hashing.Node) void {
-    var offset: usize = 0;
-    for (nodes) |*node| {
-        const size: usize = @intCast(node.size);
-        node.hash = hashing.data(data[offset..][0..size]);
-        offset += size;
-    }
-    std.debug.assert(offset == data.len);
 }
 
 fn decode(task: *TermTask, context: *Context) !u64 {
@@ -1685,7 +1596,7 @@ test "concurrent upload completes every xorb before storing the shard" {
     try std.testing.expect(test_store.shard_after_complete);
 }
 
-test "whole-file replay accepts alternative framing and binds both passes to the same bytes" {
+test "whole-file verification accepts alternative framing and reads its source once" {
     const gpa = std.testing.allocator;
     const data = try gpa.alloc(u8, verify.parallel_threshold);
     defer gpa.free(data);
@@ -1746,7 +1657,7 @@ test "whole-file replay accepts alternative framing and binds both passes to the
         &sink,
         .{ .window = 1 },
     ));
-    try std.testing.expectEqual(@as(usize, 2), source.opens);
+    try std.testing.expectEqual(@as(usize, 1), source.opens);
     try std.testing.expect(std.mem.allEqual(u8, sink.buffered(), 1));
     source.opens = 0;
     source.second = framed[1].bytes;
@@ -1760,5 +1671,49 @@ test "whole-file replay accepts alternative framing and binds both passes to the
         &sink,
         .{ .window = 1 },
     ));
-    try std.testing.expectEqual(@as(usize, 2), source.opens);
+    try std.testing.expectEqual(@as(usize, 1), source.opens);
+
+    // Even if the ID matches the transport frames, the default strategy uses canonical cuts.
+    source.opens = 0;
+    plan.file_hash = try hashing.file(gpa, framed[0].nodes);
+    sink.end = 0;
+    try std.testing.expectError(error.HashMismatch, consumeFile(
+        gpa,
+        std.testing.io,
+        &plan,
+        opener,
+        &sink,
+        .{ .window = 8 },
+    ));
+    try std.testing.expectEqual(@as(usize, 1), source.opens);
+}
+
+test "verified downloads fetch each consecutive run once and emit every occurrence in order" {
+    const a = std.testing.allocator;
+    const input = "AAAABBABBB";
+    const chunks = [_]xorb.Chunk{
+        .{ .data = "A", .hash = hashing.data("A") },
+        .{ .data = "B", .hash = hashing.data("B") },
+    };
+    var object = try xorb.serialize(a, &chunks, .none);
+    defer object.deinit(a);
+    var terms: [input.len]recon.Term = undefined;
+    for (input, &terms) |byte, *term| {
+        const i: u32 = if (byte == 'A') 0 else 1;
+        term.* = .{ .hash = object.hash, .unpacked_length = 1, .range = .{ .start = i, .end = i + 1 } };
+    }
+    var locations = [_]recon.Location{ termLocation(object.hash, 0), termLocation(object.hash, 1) };
+    const root = try hashing.file(a, &.{.{ .hash = hashing.data(input), .size = input.len }});
+    const plan = recon.Plan{ .terms = &terms, .locations = &locations, .file_hash = root };
+    var source = GateFetch{ .bytes = object.bytes };
+    var result: [input.len]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&result);
+    const size = try consumeFile(a, std.testing.io, &plan, .{
+        .context = &source,
+        .open_fn = GateFetch.open,
+        .close_fn = GateFetch.close,
+    }, &sink, .{ .window = 2 });
+    try std.testing.expectEqual(input.len, size);
+    try std.testing.expectEqualStrings(input, sink.buffered());
+    try std.testing.expectEqual(@as(usize, 4), source.opens.load(.monotonic));
 }

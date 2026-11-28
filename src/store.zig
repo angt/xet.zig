@@ -802,6 +802,18 @@ pub const Packing = struct {
     }
 
     pub fn begin(self: *Packing, options: PublisherOptions, sealed: ?OperationListener) !Publisher {
+        var file: Publisher = undefined;
+        try self.beginInto(&file, options, sealed);
+        return file;
+    }
+
+    /// Build the per-file state directly in the caller's storage.
+    pub fn beginInto(
+        self: *Packing,
+        file: *Publisher,
+        options: PublisherOptions,
+        sealed: ?OperationListener,
+    ) !void {
         if (self.writer.active_publisher != null) return error.ActivePublisher;
         // Bound random-read amplification when many independent files share an object.
         if (self.files_in_tail >= 64 and self.writer.rawSize() >= 64 * 1024) {
@@ -811,7 +823,7 @@ pub const Packing = struct {
         var opts = options;
         opts.xorb_writer = &self.writer;
         self.writer.flush_listener = .{ .context = self, .callback = resolve };
-        return Publisher.init(self.batch.allocator, self.writer.destination, opts);
+        try file.initInto(self.batch.allocator, self.writer.destination, opts);
     }
 
     pub fn endFile(self: *Packing, file: *Publisher) !PublishResult {
@@ -849,6 +861,11 @@ pub const dedup_window = 64;
 
 /// Buffers one file's metadata, its chunker, and up to 64 dedup chunks
 pub const Publisher = struct {
+    const empty_sha256 = blk: {
+        @setEvalBranchQuota(10000);
+        var sha = std.crypto.hash.sha2.Sha256.init(.{});
+        break :blk hashing.fromStandard(sha.finalResult());
+    };
     allocator: std.mem.Allocator,
     destination: Store,
     opts: PublisherOptions,
@@ -876,10 +893,9 @@ pub const Publisher = struct {
     held_index: ?usize = null,
     /// Segments whose Xorb hash stays unknown until the open Xorb closes
     awaiting: std.ArrayList(usize) = .empty,
-    held_verification: std.crypto.hash.Blake3 = .init(.{ .key = constants.verification_key }),
     /// Segments inspected while closing an Xorb, so tests can assert constant time
     resolve_visits: usize = 0,
-    open_verification: std.crypto.hash.Blake3 = .init(.{ .key = constants.verification_key }),
+    segment_verification: std.crypto.hash.Blake3 = undefined,
     file_nodes: hashing.Aggregator = .{},
     file_sha256: std.crypto.hash.sha2.Sha256 = .init(.{}),
     segments: std.ArrayList(shard.Segment) = .empty,
@@ -892,7 +908,6 @@ pub const Publisher = struct {
     reused_xorb: ?hashing.Hash = null,
     /// Segment that names a previously stored Xorb and can still be extended
     reuse_index: ?usize = null,
-    reused_verification: std.crypto.hash.Blake3 = .init(.{ .key = constants.verification_key }),
     pending_chunks: [dedup_window]chunker.Chunk = undefined,
     pending_borrowed: [dedup_window]bool = @splat(false),
     pending_head: usize = 0,
@@ -904,8 +919,19 @@ pub const Publisher = struct {
         destination: Store,
         opts: PublisherOptions,
     ) !Publisher {
+        var file: Publisher = undefined;
+        try file.initInto(allocator, destination, opts);
+        return file;
+    }
+
+    fn initInto(
+        publisher: *Publisher,
+        allocator: std.mem.Allocator,
+        destination: Store,
+        opts: PublisherOptions,
+    ) !void {
         try opts.validate();
-        var publisher: Publisher = .{
+        publisher.* = .{
             .allocator = allocator,
             .destination = destination,
             .opts = opts,
@@ -926,7 +952,6 @@ pub const Publisher = struct {
         }
         // The strategy resets only after the claim, since it may belong to a live file
         if (opts.strategy) |strategy| publisher.chunker = chunker.Chunker.initWith(strategy);
-        return publisher;
     }
 
     fn xorbWriter(self: *Publisher) *XorbWriter {
@@ -951,11 +976,21 @@ pub const Publisher = struct {
 
     /// An operational failure consumes an unspecified input prefix and makes the publisher terminal
     pub fn write(self: *Publisher, input: []const u8) !void {
+        return self.writeInput(input, false);
+    }
+
+    /// Consumes a known final slice and drains borrowed chunks before returning.
+    /// Custom strategies keep the same incremental and EOF callback sequence as write.
+    pub fn writeLast(self: *Publisher, input: []const u8) !void {
+        return self.writeInput(input, self.opts.strategy == null);
+    }
+
+    fn writeInput(self: *Publisher, input: []const u8, final: bool) !void {
         if (self.failed) return error.WriteFailed;
         if (self.finished) return error.AlreadyFinished;
         self.enter();
         defer self.leave();
-        self.writeFallible(input) catch |err| {
+        self.writeFallible(input, final) catch |err| {
             self.abort();
             return err;
         };
@@ -1024,7 +1059,7 @@ pub const Publisher = struct {
         if (self.shared_writer) |writer| writer.acceptPlan(self.publisher_gen);
     }
 
-    fn writeFallible(self: *Publisher, input: []const u8) !void {
+    fn writeFallible(self: *Publisher, input: []const u8, final: bool) !void {
         if (self.opts.io) |io| {
             if (self.opts.strategy == null and batch_hash.canBatch(input.len)) {
                 var next_sha = self.file_sha256;
@@ -1033,21 +1068,27 @@ pub const Publisher = struct {
                     sha.await(io);
                     self.file_sha256 = next_sha;
                 }
-                return self.writeChunks(input, io);
+                return self.writeChunks(input, io, final);
             }
         }
         self.file_sha256.update(input);
-        return self.writeChunks(input, null);
+        return self.writeChunks(input, null, final);
     }
 
-    fn writeChunks(self: *Publisher, input: []const u8, io: ?std.Io) !void {
-        var it = batch_hash.Iterator{ .io = io, .input = input };
+    fn writeChunks(self: *Publisher, input: []const u8, io: ?std.Io, final: bool) !void {
+        if (final and input.len < constants.min_chunk_size and self.chunker.pending.items.len == 0) {
+            if (input.len != 0) try self.queueChunk(.{ .hash = hashing.data(input), .data = input }, true);
+            return self.processPending();
+        }
+        const borrow = final or batch_hash.canBatch(input.len);
+        var it = batch_hash.Iterator{ .io = io, .input = input, .final = final };
         while (try it.next(&self.chunker, self.allocator)) |chunk| {
             try self.requireLive();
-            try self.queueChunk(chunk, io != null and it.from_input);
+            try self.queueChunk(chunk, borrow and it.from_input);
             try self.requireLive();
         }
-        if (io != null) {
+        if (final) return self.processPending();
+        if (borrow) {
             // Only the tail still awaiting a dedup match outlives the caller's buffer.
             for (0..self.pending_len) |i| {
                 const slot = (self.pending_head + i) % dedup_window;
@@ -1084,7 +1125,7 @@ pub const Publisher = struct {
         const final = try self.chunker.finish(self.allocator);
         // The final boundary runs a callback, which may abort this file
         try self.requireLive();
-        if (final.chunk) |chunk| try self.addChunk(chunk);
+        if (final.chunk) |chunk| try self.queueChunk(chunk, true);
         try self.requireLive();
         try self.processPending();
         try self.requireLive();
@@ -1098,10 +1139,13 @@ pub const Publisher = struct {
             self.held_index = null;
         }
         const file_hash = try self.file_nodes.fileHash();
-        const sha256 = if (self.has_complete_sha256)
-            hashing.fromStandard(self.file_sha256.finalResult())
+        const sha256: ?hashing.Hash = if (!self.has_complete_sha256)
+            null
+        else if (self.size == 0)
+            empty_sha256
         else
-            null;
+            hashing.fromStandard(self.file_sha256.finalResult());
+        self.finishSegment();
         const segments = try self.segments.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(segments);
         const checks = try self.checks.toOwnedSlice(self.allocator);
@@ -1172,7 +1216,7 @@ pub const Publisher = struct {
     ) !void {
         const final = try self.chunker.finish(self.allocator);
         try self.requireLive();
-        if (final.chunk) |chunk| try self.addChunk(chunk);
+        if (final.chunk) |chunk| try self.queueChunk(chunk, true);
         try self.requireLive();
         try self.processPending();
         try self.requireLive();
@@ -1226,7 +1270,7 @@ pub const Publisher = struct {
                 .chunk_index_start = chunk_index_start,
                 .chunk_index_end = chunk_index_start,
             });
-            self.checks.appendAssumeCapacity(hashing.zero);
+            self.beginSegment();
             self.reuse_index = self.segments.items.len - 1;
             self.xorb_count += 1;
         }
@@ -1236,12 +1280,11 @@ pub const Publisher = struct {
         self.held_index = null;
         self.open_index = null;
         for (nodes) |node| {
-            self.reused_verification.update(&node.hash);
+            self.segment_verification.update(&node.hash);
             self.segments.items[last].unpacked_segment_bytes += @intCast(node.size);
             self.segments.items[last].chunk_index_end += 1;
             try self.file_nodes.add(node);
         }
-        self.checks.items[last] = self.reuseVerification();
         if (self.opts.operation_listener) |listener| {
             _ = try listener.callback(listener.context, .{ .reference = .{
                 .xorb_hash = object_hash,
@@ -1258,20 +1301,20 @@ pub const Publisher = struct {
         try self.checks.ensureUnusedCapacity(self.allocator, count);
     }
 
-    fn reuseVerification(self: *const Publisher) hashing.Hash {
-        var result: hashing.Hash = undefined;
-        self.reused_verification.final(&result);
-        return result;
+    fn beginSegment(self: *Publisher) void {
+        self.finishSegment();
+        self.segment_verification = .init(.{ .key = constants.verification_key });
+        self.checks.appendAssumeCapacity(undefined);
+    }
+
+    fn finishSegment(self: *Publisher) void {
+        if (self.checks.items.len != 0)
+            self.segment_verification.final(&self.checks.items[self.checks.items.len - 1]);
     }
 
     fn resetReuse(self: *Publisher) void {
         self.reused_xorb = null;
         self.reuse_index = null;
-        self.reused_verification = .init(.{ .key = constants.verification_key });
-    }
-
-    fn addChunk(self: *Publisher, chunk: chunker.Chunk) !void {
-        return self.queueChunk(chunk, false);
     }
 
     fn queueChunk(self: *Publisher, chunk: chunker.Chunk, borrow: bool) !void {
@@ -1352,14 +1395,10 @@ pub const Publisher = struct {
         if (self.open_index) |index| {
             self.segments.items[index].unpacked_segment_bytes += @intCast(chunk.data.len);
             self.segments.items[index].chunk_index_end += 1;
-            self.open_verification.update(&chunk.hash);
-            self.checks.items[index] = self.openVerification();
         } else {
             // Reservations precede any move, so failure leaves the segment list intact
             try self.reserveReuseSegments(1);
             try self.awaiting.ensureUnusedCapacity(self.allocator, 1);
-            self.open_verification = .init(.{ .key = constants.verification_key });
-            self.open_verification.update(&chunk.hash);
             const index = self.segments.items.len;
             self.segments.appendAssumeCapacity(.{
                 .xorb_hash = hashing.zero,
@@ -1367,11 +1406,12 @@ pub const Publisher = struct {
                 .chunk_index_start = start,
                 .chunk_index_end = start + 1,
             });
-            self.checks.appendAssumeCapacity(self.openVerification());
+            self.beginSegment();
             self.awaiting.appendAssumeCapacity(index);
             self.open_index = index;
             self.xorb_count += 1;
         }
+        self.segment_verification.update(&chunk.hash);
         try self.file_nodes.add(.{ .hash = chunk.hash, .size = chunk.data.len });
         // A full Xorb cannot accept another chunk, so it closes right away
         if (writer.count() >= self.opts.max_xorb_chunks or
@@ -1392,7 +1432,6 @@ pub const Publisher = struct {
         try self.reserveReuseSegments(1);
         try self.awaiting.ensureUnusedCapacity(self.allocator, 1);
         self.resetReuse();
-        self.held_verification = .init(.{ .key = constants.verification_key });
         try self.referenceHold(self.segments.items.len, chunk, position);
         self.xorb_count += 1;
     }
@@ -1418,24 +1457,17 @@ pub const Publisher = struct {
                 .chunk_index_start = position,
                 .chunk_index_end = position,
             });
-            self.checks.appendAssumeCapacity(hashing.zero);
+            self.beginSegment();
             self.awaiting.appendAssumeCapacity(index);
             // Segments stay in file order, so a later new chunk opens its own term
             self.open_index = null;
         }
         self.size = size;
-        self.held_verification.update(&node.hash);
+        self.segment_verification.update(&node.hash);
         self.segments.items[index].unpacked_segment_bytes = @intCast(bytes);
         self.segments.items[index].chunk_index_end = position + 1;
         try self.file_nodes.add(node);
-        self.checks.items[index] = self.heldVerification();
         self.held_index = index;
-    }
-
-    fn heldVerification(self: *const Publisher) hashing.Hash {
-        var result: hashing.Hash = undefined;
-        self.held_verification.final(&result);
-        return result;
     }
 
     /// Closes the open Xorb and resolves every segment awaiting its hash
@@ -1452,12 +1484,6 @@ pub const Publisher = struct {
             self.segments.items[index].xorb_hash = hash;
         }
         self.awaiting.clearRetainingCapacity();
-    }
-
-    fn openVerification(self: *const Publisher) hashing.Hash {
-        var result: hashing.Hash = undefined;
-        self.open_verification.final(&result);
-        return result;
     }
 };
 
@@ -1570,10 +1596,10 @@ fn testRingFailure(fail_at: ?usize) !usize {
         };
         defer publisher.deinit();
         for (0..100) |index| {
-            publisher.addChunk(.{
+            publisher.queueChunk(.{
                 .data = "x",
                 .hash = support.syntheticHash(1, index),
-            }) catch |err| {
+            }, false) catch |err| {
                 try std.testing.expectEqual(error.OutOfMemory, err);
                 failed = true;
                 break :blk;

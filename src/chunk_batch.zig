@@ -106,6 +106,7 @@ pub const Iterator = struct {
     ready: []const chunker.Chunk = &.{},
     batch: Batch = undefined,
     from_input: bool = false,
+    final: bool = false,
 
     pub fn next(
         self: *Iterator,
@@ -130,7 +131,7 @@ pub const Iterator = struct {
                 self.input = self.input[result.data.len..];
                 return result;
             }
-            const result = try c.next(allocator, self.input, false);
+            const result = try c.next(allocator, self.input, self.final);
             self.input = self.input[result.consumed..];
             if (result.chunk) |chunk| {
                 self.from_input = !c.returned_pending;

@@ -99,6 +99,7 @@ pub const Client = struct {
         return .{
             .context = self,
             .open_fn = openObject,
+            .open_verified_fn = openVerifiedObject,
             .close_fn = closeObject,
             .read_error_fn = readObjectError,
         };
@@ -172,8 +173,7 @@ pub const Client = struct {
         sink: *std.Io.Writer,
         opts: DownloadOptions,
     ) !u64 {
-        var opener_ = self.opener();
-        if (plan.file_hash != null) opener_.open_fn = openVerifiedObject;
+        const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
         if (plan.file_hash != null and opts.strategy == null and opts.window > 1 and plan.terms.len != 0 and
             (plan.terms.len > 1 or plan.terms[0].unpacked_length >= verify.parallel_threshold))
         {
@@ -686,8 +686,9 @@ pub const UploadSession = struct {
         var opts = storage.PublisherOptions.fromPack(self.opts);
         opts.io = self.client.http_client.io;
         opts.dedup_source = self.global.source();
-        const publisher = try self.packing.begin(opts, null);
-        return .{ .session = self, .publisher = publisher, .id = id };
+        var file: UploadFile = .{ .session = self, .publisher = undefined, .id = id };
+        try self.packing.beginInto(&file.publisher, opts, null);
+        return file;
     }
 
     /// Append one file in input order. Only finish() publishes the combined shard.

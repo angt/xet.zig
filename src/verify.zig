@@ -58,7 +58,7 @@ pub const Verifier = struct {
         return std.Io.Writer.countSplat(data, splat);
     }
 
-    fn update(self: *Verifier, input: []const u8) !void {
+    pub fn update(self: *Verifier, input: []const u8) anyerror!void {
         var bytes = input;
         while (bytes.len != 0) {
             const result = try self.chunker.next(self.allocator, bytes, false);
