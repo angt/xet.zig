@@ -8,7 +8,7 @@ pub const zero: Hash = @splat(0);
 
 /// Converts a big-endian digest to Xet's little-endian u64 words
 pub fn fromStandard(digest: [32]u8) Hash {
-    // Flip the three low index bits to reverse the bytes in each 64-bit word.
+    // Flip the three low index bits to reverse bytes within each 64-bit word
     const order_in_words = comptime std.simd.iota(i32, 32) ^ @as(@Vector(32, i32), @splat(7));
     return @shuffle(u8, @as(@Vector(32, u8), digest), undefined, order_in_words);
 }

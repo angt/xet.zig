@@ -147,7 +147,7 @@ pub fn consume(
     return consumePass(allocator, io, plan, opener, sink, opts, false);
 }
 
-/// Verifies whole files from immutable storage using their canonical chunk boundaries.
+/// Verifies whole files from immutable storage using their canonical cuts
 pub fn consumeFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -173,8 +173,7 @@ pub fn consumeFile(
     return consumePass(allocator, io, plan, opener, sink, opts, true);
 }
 
-/// One HTTP body, two decoded buffers. While the caller decodes the next
-/// group, a worker verifies the previous group in stream order.
+/// Two decoded buffers let a worker verify the previous group while decoding
 fn streamFrames(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -300,7 +299,7 @@ fn consumePass(
         .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
-        // Parallelize chunking inside a worker only when no other term can run.
+        // Parallelize chunking inside a worker only when no other term can run
         .batch_io = if (needed == 1 or opts.window == 1) io else null,
         .skip = plan.offset_into_first_range,
     };
@@ -328,7 +327,7 @@ fn consumePass(
             task.nodes.clearRetainingCapacity();
             task.ready = false;
             next += 1;
-            // On the immutable file path these terms select the very same object bytes.
+            // On the immutable file path these terms select the same object bytes
             if (repeatable) {
                 while (next < needed and std.meta.eql(term, plan.terms[next])) next += 1;
             }
@@ -443,7 +442,7 @@ fn fetchInner(task: *TermTask) !void {
         if (limited.remaining != .nothing) return error.InvalidSize;
         var c = chunker.Chunker.init();
         defer c.deinit(context.allocator);
-        var it = @import("chunk_batch.zig").Iterator{
+        var it = chunker.Iterator{
             .io = context.batch_io,
             .input = task.data,
         };
@@ -1022,7 +1021,7 @@ test "concurrent fallbacks keep the caller chunk strategy for whole-file verific
         }, &test_fetch.writer, opts);
         try std.testing.expectEqualStrings(data, test_fetch.output.items);
 
-        // Dropping the strategy must fall back to canonical boundaries and mismatch
+        // Dropping the strategy falls back to canonical boundaries and mismatches
         test_fetch.output.clearRetainingCapacity();
         var plain = case.opts;
         plain.strategy = null;
@@ -1556,7 +1555,7 @@ test "upload slots survive allocation failure and release staging at finish" {
         try std.testing.expectError(error.OutOfMemory, uploader.store().put(item));
         tracked.fail_index = std.math.maxInt(usize);
         try uploader.store().put(item);
-        // The second object of the same size can reuse the completed slot.
+        // The second object of the same size can reuse the completed slot
         tracked.fail_index = tracked.alloc_index;
         try uploader.store().put(item);
         try uploader.finish();
@@ -1568,11 +1567,10 @@ test "upload slots survive allocation failure and release staging at finish" {
 test "upload errors drain outstanding tasks before finish returns" {
     const allocator = std.testing.allocator;
     const TestStore = struct {
-        calls: usize = 0,
+        calls: std.atomic.Value(usize) = .init(0),
         fn put(raw: *anyopaque, object: storage.Object) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            if (self.calls == 1) return error.InjectedFailure;
+            if (self.calls.fetchAdd(1, .monotonic) == 0) return error.InjectedFailure;
             _ = object;
         }
     };
@@ -1596,15 +1594,15 @@ test "upload errors drain outstanding tasks before finish returns" {
 test "concurrent upload completes every xorb before storing the shard" {
     const allocator = std.testing.allocator;
     const TestStore = struct {
-        completed: usize = 0,
+        completed: std.atomic.Value(usize) = .init(0),
         shard_after_complete: bool = false,
         fn put(raw: *anyopaque, object: storage.Object) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (object.kind == .shard) {
-                self.shard_after_complete = self.completed == 8;
+                self.shard_after_complete = self.completed.load(.monotonic) == 8;
                 return;
             }
-            self.completed += 1;
+            _ = self.completed.fetchAdd(1, .monotonic);
         }
     };
     var test_store = TestStore{};
@@ -1701,7 +1699,7 @@ test "whole-file verification accepts alternative framing and reads its source o
     ));
     try std.testing.expectEqual(@as(usize, 1), source.opens);
 
-    // Even if the ID matches the transport frames, the default strategy uses canonical cuts.
+    // Even when the ID matches the frames, the default strategy uses canonical cuts
     source.opens = 0;
     plan.file_hash = try hashing.file(gpa, framed[0].nodes);
     sink.end = 0;

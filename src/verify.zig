@@ -4,7 +4,7 @@ const chunker = @import("chunker.zig");
 
 pub const parallel_threshold = 4 * 1024 * 1024;
 
-/// Recomputes a complete file identity while optionally passing bytes through
+/// Recomputes a complete file identity and optionally forwards the bytes
 pub const Verifier = struct {
     allocator: std.mem.Allocator,
     chunker: chunker.Chunker,
@@ -42,7 +42,7 @@ pub const Verifier = struct {
         data: []const []const u8,
         splat: usize,
     ) std.Io.Writer.Error!usize {
-        const self: *Verifier = @fieldParentPtr("interface", interface);
+        const self: *Verifier = @alignCast(@fieldParentPtr("interface", interface));
         for (data[0 .. data.len - 1]) |bytes| {
             self.write(bytes) catch |err| {
                 self.error_value = err;
@@ -75,8 +75,8 @@ pub const Verifier = struct {
         if (self.output) |output| try output.writeAll(input);
     }
 
-    /// Workers hash complete canonical chunks starting at a term boundary.
-    /// If the preceding term ends mid-chunk, rechunk this term in stream order.
+    /// Workers may pass already computed whole-chunk hashes for the prefix
+    /// A term starting with a partial chunk from the preceding one is rechunked
     pub fn writeTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
         if (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
             return self.write(input);
@@ -133,7 +133,7 @@ test "a term beginning mid-chunk is verified with the preceding bytes" {
     var scalar = Verifier.initWith(allocator, null, null);
     defer scalar.deinit();
     try scalar.write(data);
-    const expected = try scalar.nodes.fileHash(); // Three forced 128 KiB cuts.
+    const expected = try scalar.nodes.fileHash(); // Three forced 128 KiB cuts
     var checked = Verifier.initWith(allocator, null, null);
     defer checked.deinit();
     const size = data.len / 3;

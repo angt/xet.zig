@@ -28,7 +28,7 @@ pub const Opener = struct {
 
     context: *anyopaque,
     open_fn: Open,
-    /// An optional transport mode for a consumer that verifies the emitted bytes.
+    /// Optional transport mode for consumers that verify the emitted bytes
     open_verified_fn: ?Open = null,
     close_fn: *const fn (context: *anyopaque, reader: *std.Io.Reader) void,
     read_error_fn: ?*const fn (context: *anyopaque, reader: *std.Io.Reader) ?anyerror = null,

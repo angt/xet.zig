@@ -1,4 +1,4 @@
-//! White-box imports for the package tests.
+//! White-box imports for the package tests
 
 pub const Client = @import("http.zig").Client;
 pub const Hash = hash.Hash;
@@ -16,7 +16,6 @@ pub const delta = @import("delta.zig");
 pub const lz4 = @import("lz4.zig");
 
 test {
-    _ = @import("shard_cache.zig");
     @import("std").testing.refAllDecls(@import("root.zig"));
     @import("std").testing.refAllDecls(@This());
 }

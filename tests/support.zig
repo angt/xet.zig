@@ -264,7 +264,7 @@ const cancel_vtable: std.Io.VTable = cancel: {
     break :cancel vtable;
 };
 
-/// Cancels the read numbered `fail_at`; later reads succeed
+/// Cancels the read numbered `fail_at` while later reads succeed
 pub fn cancelAtRead(fail_at: usize) std.Io {
     cancel_at_read = fail_at;
     reads_seen = 0;
@@ -276,7 +276,7 @@ pub fn cancelAfterReadBytes(limit: usize) std.Io {
     return .{ .userdata = std.testing.io.userdata, .vtable = &cancel_vtable };
 }
 
-/// Cancels the write numbered `fail_at`; later writes succeed
+/// Cancels the write numbered `fail_at` while later writes succeed
 pub fn cancelAtWrite(fail_at: usize) std.Io {
     cancel_at_write = fail_at;
     writes_seen = 0;

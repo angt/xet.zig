@@ -631,6 +631,61 @@ test "upload reference queue allocation failures release cloned metadata" {
     }
 }
 
+test "a trusted run borrows its nodes and reference reporting preserves the shard" {
+    const a = std.testing.allocator;
+    var seed = support.MemoryStore{ .allocator = a };
+    defer seed.deinit();
+    var original = xet.upload.Session.init(a, seed.store(), .{});
+    defer original.deinit();
+    const expected = try original.addFile(0, "seed bytes", .{});
+    try uploadAll(&original, &seed);
+    try original.finish();
+    const xorb = seed.objects.items[0];
+    try std.testing.expectEqual(.xorb, xorb.kind);
+    var shard_id: ?xet.Hash = null;
+    for ([_]bool{ true, false }) |report| {
+        var dest = support.MemoryStore{ .allocator = a };
+        defer dest.deinit();
+        var session = xet.upload.Session.init(a, dest.store(), .{ .report_references = report });
+        defer session.deinit();
+
+        var failed: xet.upload.File = undefined;
+        try session.beginFile(&failed, 2, .{});
+        defer failed.deinit();
+        var nodes = [_]xet.hash.Node{.{ .hash = xet.hash.data("seed bytes"), .size = 10 }};
+        const run: xet.upload.Session.Run = .{ .xorb_hash = xorb.hash, .chunk_index_start = 0, .nodes = &nodes };
+        var invalid = run;
+        invalid.xorb_hash = xet.hash.zero;
+        try failed.write("discard");
+        try std.testing.expectError(error.InvalidDedupMatch, failed.reuse(invalid));
+
+        var file: xet.upload.File = undefined;
+        try session.beginFile(&file, 3, .{});
+        defer file.deinit();
+        try std.testing.expectError(error.WriteFailed, failed.reuse(run));
+        try file.reuse(run);
+        nodes[0].size = 99;
+        const result = try file.finish();
+        try std.testing.expectEqual(expected.file_hash, result.file_hash);
+        try std.testing.expectEqual(expected.size, result.size);
+        try std.testing.expectError(error.AlreadyFinished, file.reuse(run));
+        try session.close();
+        if (report) {
+            var ref = Issued{ .operation = session.next() orelse return error.MissingReference };
+            defer ref.release();
+            try std.testing.expectEqual(@as(u64, 10), ref.operation.work.reference.nodes[0].size);
+            ref.complete();
+        }
+        try std.testing.expect(session.next() == null);
+        try session.finish();
+        try std.testing.expectEqual(@as(usize, 1), dest.objects.items.len);
+        const shard = dest.objects.items[0];
+        try std.testing.expectEqual(.shard, shard.kind);
+        if (shard_id) |id| try std.testing.expectEqual(id, shard.hash);
+        shard_id = shard.hash;
+    }
+}
+
 test "upload accepts an external deduplication source" {
     const allocator = std.testing.allocator;
     const data = "external database chunk";
@@ -1261,7 +1316,7 @@ test "the append window keeps a finished file's chunks until the plan is accepte
         .strategy = fixed.strategy(),
     };
 
-    // finish accepts the plan, so the session must commit after append, not before it
+    // Finish accepts the plan, so the session commits after append, not before it
     var file: xet.upload.File = undefined;
     try session.beginFile(&file, 1, opts);
     try file.write("a");

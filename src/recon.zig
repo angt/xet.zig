@@ -65,8 +65,9 @@ pub const Plan = struct {
         self.* = undefined;
     }
 
-    /// Stream through a caller-supplied opener. A whole-file plan with a trusted
-    /// file_hash verifies the emitted file before returning success.
+    /// Streams through a caller-supplied opener and verifies a trusted whole file
+    /// The file identity check runs only when the plan carries a trusted file hash
+    /// The sink stays caller-owned and output can be partial on failure
     pub fn write(
         self: *const Plan,
         allocator: std.mem.Allocator,
@@ -145,7 +146,7 @@ pub fn consume(
     return consumeWith(allocator, plan, opener, sink, null);
 }
 
-/// File hashes only match when the strategy matches the one used during upload
+/// A file hash matches only when the reader uses the upload strategy
 pub fn consumeWith(
     allocator: std.mem.Allocator,
     plan: *const Plan,
@@ -371,7 +372,7 @@ pub const RangeWriter = struct {
         data: []const []const u8,
         splat: usize,
     ) std.Io.Writer.Error!usize {
-        const self: *RangeWriter = @fieldParentPtr("writer", writer);
+        const self: *RangeWriter = @alignCast(@fieldParentPtr("writer", writer));
         for (data[0 .. data.len - 1]) |bytes| try self.write(bytes);
         for (0..splat) |_| try self.write(data[data.len - 1]);
         return std.Io.Writer.countSplat(data, splat);
@@ -452,7 +453,7 @@ pub fn validateShardFile(
     return info.hash;
 }
 
-/// Builds a verified whole-file plan using complete Xorbs and empty transport URLs
+/// Builds a verified whole-file plan using complete Xorbs and empty URLs
 pub fn planFromShard(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -615,7 +616,7 @@ fn checkLocation(locations: []const Location, term: Term) !void {
     return error.MissingLocation;
 }
 
-/// Best covering location that can serve a request, null when none can
+/// Best location that can serve a request or null when none can
 pub fn findLocation(locations: []const Location, term: Term) ?Location {
     var best: ?Location = null;
     for (locations) |location| {
@@ -654,7 +655,7 @@ fn covers(location: Location, term: Term) bool {
     return true;
 }
 
-/// Memoizes rankings for one pass, so each distinct query scans the list once
+/// Memoizes rankings for one pass so each distinct query scans the list once
 pub const Locator = struct {
     allocator: std.mem.Allocator,
     locations: []const Location,

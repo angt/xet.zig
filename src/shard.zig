@@ -150,7 +150,7 @@ fn appendXorb(output: *std.ArrayList(u8), allocator: std.mem.Allocator, object: 
     }
 }
 
-/// A chunk lookup entry uses the same 16 bytes in memory and in an MDB shard.
+/// A chunk lookup entry keeps the same 16 bytes in memory and on disk
 pub const ChunkLocation = extern struct {
     prefix_le: u64 align(1),
     xorb_index_le: u32 align(1),
@@ -194,7 +194,7 @@ fn chunkLess(_: void, a: ChunkLocation, b: ChunkLocation) bool {
     return a.prefix() < b.prefix();
 }
 
-/// Sorts inputs internally to serialize a deterministic, unkeyed shard
+/// Sorts inputs internally to serialize a deterministic unkeyed shard
 pub fn serialize(
     allocator: std.mem.Allocator,
     files_input: []const File,
@@ -208,7 +208,7 @@ pub fn serialize(
     return serializePrepared(allocator, files, xorbs);
 }
 
-/// Validate and sort borrowed records in place, returning the distinct Xorbs.
+/// Validates and sorts borrowed records in place and returns the distinct Xorbs
 pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
     for (files) |file| try file.validate();
     std.mem.sort(File, files, {}, fileLess);
@@ -229,9 +229,9 @@ pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
     return xorbs[0..unique];
 }
 
-/// Encode whole records or subslices returned by prepareRecords.
+/// Encodes whole records or subslices returned by prepareRecords
 pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorbs: []const Xorb) ![]u8 {
-    var file_entries: usize = 1; // Bookend.
+    var file_entries: usize = 1; // Bookend
     for (files) |file| file_entries = try offsetAfter(file_entries, file.entryCount(), 1);
     var chunk_count: usize = 0;
     for (xorbs) |object| chunk_count = try offsetAfter(chunk_count, object.chunks.len, 1);
@@ -458,7 +458,7 @@ pub const Reader = struct {
         return ChunkLookup.init(self, std.mem.bytesAsSlice(ChunkLocation, table), hash);
     }
 
-    /// Builds the missing lookup once for a sequential shard used for dedup.
+    /// Builds the missing lookup once for a sequential shard used for dedup
     pub fn indexChunks(self: Reader, allocator: std.mem.Allocator) ![]ChunkLocation {
         const table = try allocator.alloc(ChunkLocation, self.footer.chunk_count);
         errdefer allocator.free(table);
@@ -479,7 +479,7 @@ pub const Reader = struct {
         return table;
     }
 
-    /// First lookup index whose truncated hash is at least `needle`
+    /// First lookup index whose truncated hash reaches `needle`
     fn lowerBound(self: Reader, start: usize, count: usize, stride: usize, needle: u64) !usize {
         var low: usize = 0;
         var high = count;

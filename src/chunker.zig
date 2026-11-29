@@ -12,7 +12,7 @@ pub const Result = struct {
     consumed: usize,
 };
 
-/// Chooses chunk boundaries, and stateful contexts must not be shared concurrently
+/// Chooses chunk boundaries while stateful contexts stay single-threaded
 pub const Strategy = struct {
     context: *anyopaque,
     next_fn: *const fn (
@@ -22,7 +22,7 @@ pub const Strategy = struct {
     ) anyerror!?usize,
     reset_fn: ?*const fn (context: *anyopaque) void = null,
 
-    /// Returns a boundary relative to input, or null when more bytes are needed
+    /// Returns a boundary relative to input or null when more bytes are needed
     pub fn next(self: Strategy, previous: []const u8, input: []const u8) !?usize {
         const boundary = try self.next_fn(self.context, previous, input) orelse return null;
         if (boundary == 0 or boundary > input.len) return error.InvalidChunkBoundary;
@@ -55,7 +55,7 @@ pub const Fixed = struct {
     }
 };
 
-/// Chunks borrow input or internal storage until `next`, `reset`, or `deinit`
+/// Chunks borrow input or internal storage until `next`, `reset` or `deinit`
 pub const Chunker = struct {
     pending: std.ArrayList(u8),
     hash: u64 = 0,
@@ -150,7 +150,7 @@ pub const Chunker = struct {
         while (index < warmup_end) : (index += 1) {
             hash = hash +% hash +% constants.gear_table[input[index]];
         }
-        // Unroll independent byte loads while preserving the earliest canonical cut.
+        // Unroll independent byte loads while preserving the earliest canonical cut
         while (read_end - index >= 4) : (index += 4) {
             inline for (0..4) |lane| {
                 hash = hash +% hash +% constants.gear_table[input[index + lane]];
@@ -195,6 +195,147 @@ pub fn chunkWith(
     }
     return chunks.toOwnedSlice(allocator);
 }
+
+// Parallel fast path for a contiguous input starting on a canonical cut
+const block_size = 2 * 1024 * 1024;
+const lanes = 4;
+const min_batch = block_size / 4;
+
+const Candidates = struct {
+    offsets: [128]u32 = undefined,
+    count: usize = 0,
+
+    fn scan(self: *Candidates, input: []const u8, start: usize, end: usize) void {
+        var hash: u64 = 0;
+        // After 64 shifts the Gear state no longer depends on preceding bytes
+        for (input[start -| 64..start]) |b| hash = hash *% 2 +% constants.gear_table[b];
+        var i = start;
+        while (i < end) {
+            const byte = input[i];
+            // Once stable a uniform run with no cut can skip 32 bytes at a time
+            if (hash == 0 -% constants.gear_table[byte] and hash & constants.gear_mask != 0) {
+                const repeated: @Vector(32, u8) = @splat(byte);
+                while (end - i >= 32) : (i += 32) {
+                    const run: @Vector(32, u8) = input[i..][0..32].*;
+                    if (!@reduce(.And, run == repeated)) break;
+                }
+            }
+            const group_end = @min(i + 32, end);
+            while (i < group_end) : (i += 1) {
+                hash = hash *% 2 +% constants.gear_table[input[i]];
+                if (hash & constants.gear_mask == 0) {
+                    if (self.count == self.offsets.len) {
+                        self.count += 1;
+                        return;
+                    }
+                    self.offsets[self.count] = @intCast(i + 1);
+                    self.count += 1;
+                }
+            }
+        }
+    }
+};
+
+const Block = struct {
+    chunks: [block_size / constants.min_chunk_size]Chunk = undefined,
+
+    /// Returns complete canonical chunks, leaving the tail to the caller
+    /// Dense candidates exceed lane scratch, so an empty result selects the scalar path
+    fn collect(self: *Block, io: std.Io, bytes: []const u8) []const Chunk {
+        const input = bytes[0..@min(bytes.len, block_size)];
+        var candidates: [lanes]Candidates = @splat(.{});
+        var jobs: [lanes - 1]std.Io.Future(void) = undefined;
+        for (&jobs, 0..) |*job, i| {
+            job.* = io.async(Candidates.scan, .{
+                &candidates[i],
+                input,
+                i * input.len / lanes,
+                (i + 1) * input.len / lanes,
+            });
+        }
+        candidates[lanes - 1].scan(input, (lanes - 1) * input.len / lanes, input.len);
+        for (&jobs) |*job| job.await(io);
+        var count: usize = 0;
+        var start: usize = 0;
+        for (&candidates) |*lane| {
+            if (lane.count > lane.offsets.len) return &.{};
+            for (lane.offsets[0..lane.count]) |end| {
+                while (end > start + constants.max_chunk_size)
+                    self.cut(input, &start, &count, start + constants.max_chunk_size);
+                if (end >= start + constants.min_chunk_size)
+                    self.cut(input, &start, &count, end);
+            }
+        }
+        while (input.len - start >= constants.max_chunk_size)
+            self.cut(input, &start, &count, start + constants.max_chunk_size);
+        const chunks = self.chunks[0..count];
+        for (&jobs, 0..) |*job, i| {
+            job.* = io.async(hashChunks, .{chunks[i * count / lanes .. (i + 1) * count / lanes]});
+        }
+        hashChunks(chunks[(lanes - 1) * count / lanes ..]);
+        for (&jobs) |*job| job.await(io);
+        return chunks;
+    }
+
+    fn cut(self: *Block, input: []const u8, start: *usize, count: *usize, end: usize) void {
+        self.chunks[count.*].data = input[start.*..end];
+        count.* += 1;
+        start.* = end;
+    }
+};
+
+/// One independent hash per chunk
+fn hashChunks(chunks: []Chunk) void {
+    for (chunks) |*chunk| chunk.hash = hashing.data(chunk.data);
+}
+
+/// True when the parallel fast path can amortize its lane setup for this input
+pub fn canBatch(size: usize) bool {
+    return size >= min_batch;
+}
+
+/// Each yielded chunk borrows input or chunker bytes until the next call
+pub const Iterator = struct {
+    io: ?std.Io,
+    input: []const u8,
+    ready: []const Chunk = &.{},
+    batch: Block = undefined,
+    from_input: bool = false,
+    final: bool = false,
+
+    pub fn next(
+        self: *Iterator,
+        c: *Chunker,
+        allocator: std.mem.Allocator,
+    ) !?Chunk {
+        while (self.input.len != 0) {
+            if (self.ready.len == 0) {
+                if (self.io) |io| {
+                    if (canBatch(self.input.len) and c.strategy == null and
+                        (c.pending.items.len == 0 or c.returned_pending))
+                    {
+                        self.ready = self.batch.collect(io, self.input);
+                        if (self.ready.len == 0) self.io = null; // Dense candidates scan once
+                    }
+                }
+            }
+            if (self.ready.len != 0) {
+                self.from_input = true;
+                const result = self.ready[0];
+                self.ready = self.ready[1..];
+                self.input = self.input[result.data.len..];
+                return result;
+            }
+            const result = try c.next(allocator, self.input, self.final);
+            self.input = self.input[result.consumed..];
+            if (result.chunk) |chunk| {
+                self.from_input = !c.returned_pending;
+                return chunk;
+            }
+        }
+        return null;
+    }
+};
 
 fn fillRandom(output: []u8, initial_state: u64) void {
     var state = initial_state;
@@ -356,7 +497,7 @@ test "tiny input produces one complete chunk" {
     try std.testing.expectEqualStrings("hello", tiny[0].data);
 }
 
-// Compare borrowed chunks while they are valid. No list of payload copies is needed.
+// Compares borrowed chunks in place without copying payloads
 fn checkSteps(strategy: Strategy, input: []const u8, step: usize, expected: []const Chunk) !void {
     const allocator = std.testing.allocator;
     var current = Chunker.initWith(strategy);
@@ -441,7 +582,7 @@ test "a used strategy context resumes from a clean state on the next file" {
     const expected = try chunkWith(allocator, longer, new_context.strategy());
     defer allocator.free(expected);
 
-    // Leave the borrowed context mid-chunk, as a caller reusing a handle would
+    // Leave the borrowed context mid-chunk as a caller reusing a handle would
     var used_context: RollingHash = .{};
     const first = try chunkWith(allocator, single, used_context.strategy());
     defer allocator.free(first);
@@ -614,4 +755,35 @@ test "chunk strategies reject invalid boundaries and sizes" {
     ));
     try std.testing.expectError(error.InvalidChunkSize, Fixed.init(0));
     try std.testing.expectError(error.InvalidChunkSize, Fixed.init(constants.max_chunk_size + 1));
+}
+
+test "parallel chunks agree with scalar cuts and hashes across input fragments" {
+    const allocator = std.testing.allocator;
+    const bytes = try allocator.alloc(u8, 3 * block_size + 77);
+    defer allocator.free(bytes);
+    var rng = std.Random.DefaultPrng.init(96);
+    rng.random().bytes(bytes);
+    @memset(bytes[block_size - 77 .. 2 * block_size + 1], 0);
+    var expected = Chunker.init();
+    defer expected.deinit(allocator);
+    var actual = Chunker.init();
+    defer actual.deinit(allocator);
+    var pos: usize = 0;
+    var consumed: usize = 0;
+    for ([_]usize{ 37, block_size + 503, bytes.len }) |end| {
+        var it = Iterator{ .io = std.testing.io, .input = bytes[pos..end] };
+        while (try it.next(&actual, allocator)) |found| {
+            const next = try expected.next(allocator, bytes[consumed..], true);
+            try std.testing.expectEqual(next.chunk.?.hash, found.hash);
+            try std.testing.expectEqual(next.consumed, found.data.len);
+            consumed += found.data.len;
+        }
+        pos = end;
+    }
+    const tail = try actual.finish(allocator);
+    if (tail.chunk) |last| {
+        try std.testing.expectEqual(hashing.data(bytes[consumed..]), last.hash);
+        consumed += last.data.len;
+    }
+    try std.testing.expectEqual(bytes.len, consumed);
 }

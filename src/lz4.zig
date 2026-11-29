@@ -88,8 +88,7 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
         const slot: usize = @intCast((word *% 2654435761) >> 19);
         var prev: usize = scratch.table[slot];
         scratch.table[slot] = @intCast(pos);
-        // A repeated byte also matches the immediately preceding byte. Sparse
-        // sampling on a long literal run can otherwise miss the start of that match.
+        // A repeated byte matches the preceding byte, which sparse sampling can miss
         if (pos != 0 and word == std.math.rotl(u32, word, 8) and input[pos - 1] == input[pos])
             prev = pos - 1;
         if (prev == std.math.maxInt(u16) or std.mem.readInt(
@@ -145,8 +144,9 @@ fn decodeBlock(
 
         const literal_code: usize = token >> 4;
         const match_code: usize = token & 0x0f;
-        // Up to 14 literals and their two-byte offset fit in 16 input bytes.
-        // Two 16-byte stores cover the literals and a match of at most 16 bytes.
+        // Up to 14 literals, their two-byte offset and a short match fit two 16-byte stores
+        // The guard needs 16 readable source bytes and 32 writable destination bytes
+        // and `separate_buffers`, because each store rounds up to 16 bytes
         if (separate_buffers and literal_code < 15 and match_code <= 12 and
             src.len - pos >= 16 and dst.len - out >= 32)
         {
@@ -237,7 +237,7 @@ pub fn decompressInto(input: []const u8, output: []u8) Error!void {
         if (declared_size != expected_size) return error.InvalidSize;
     }
 
-    // A widened store could overwrite an unread token when the caller shares storage.
+    // A widened store could overwrite an unread token when the caller shares storage
     const src_addr = @intFromPtr(input.ptr);
     const dst_addr = @intFromPtr(output.ptr);
     const separate_buffers = if (src_addr <= dst_addr)
@@ -295,7 +295,7 @@ pub fn compressInto(
     _ = try appendFrame(allocator, input, output, scratch, false);
 }
 
-/// Leaves the output unchanged when a raw Xorb record would be smaller or equal.
+/// Leaves the output unchanged when a raw Xorb record would be no larger
 pub fn compressIfSmaller(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -369,7 +369,7 @@ fn appendFrame(
     return true;
 }
 
-/// Allocates scratch internally. Use `compressInto` to supply scratch
+/// Allocates scratch internally, use `compressInto` to supply scratch
 pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
@@ -399,7 +399,7 @@ test "short copies preserve unread tokens in shared decode storage" {
 
     var storage: [95]u8 = undefined;
     const frame = storage[28..];
-    @memcpy(frame[0..7], "\x04\x22\x4d\x18\x60\x40\x82"); // Independent 64 KiB blocks.
+    @memcpy(frame[0..7], "\x04\x22\x4d\x18\x60\x40\x82"); // Independent 64 KiB blocks
     const block = frame[11..];
     var len: usize = 0;
     try std.testing.expect(writeSeq(block, &len, prefix, .{ .offset = 16, .len = 32 }));
@@ -409,8 +409,9 @@ test "short copies preserve unread tokens in shared decode storage" {
     std.mem.writeInt(u32, frame[7..11], @intCast(len), .little);
     @memset(block[len..][0..4], 0);
 
-    // Widening the literal "q" overwrites its offset at 62. Widening its match
-    // overwrites the next token at 64. The exact copies can share this storage.
+    // A widened store of the literal q overwrites its encoded offset at index 62
+    // A widened match store overwrites the next token at index 64
+    // The exact-width copies permit this layout, so the frame can live in the output
     const output = storage[0..expected.len];
     try decompressInto(frame[0 .. 11 + len + 4], output);
     try std.testing.expectEqualStrings(expected, output);

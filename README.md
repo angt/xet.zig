@@ -61,3 +61,98 @@ The session keeps its chunk index and ordered results across flushes.
 For caller-scheduled `xet.Upload`, `flushBatch()` can return
 `error.PendingOperations`. Complete the outstanding operations from `next()`
 and retry `flushBatch()`.
+
+## Reuse data from a previous snapshot
+
+Keep the path-to-file-ID manifest in the application. If a trusted filesystem
+snapshot or change journal proves a whole file unchanged, carry its ID forward.
+For a partially changed file, append known runs from the destination's chunk
+index and feed bytes for the gaps in target file order.
+
+```zig
+var upload = xet.Upload.init(gpa, destination, .{
+    .io = io,
+    .report_references = false,
+});
+defer upload.deinit();
+
+var file: xet.Upload.File = undefined;
+try upload.beginFile(&file, file_index, .{});
+defer file.deinit();
+try file.reuse(prefix); // xet.Upload.Run
+try file.write(changed_bytes);
+try file.reuse(suffix);
+const result = try file.finish();
+
+try upload.close();
+while (upload.next()) |issued| {
+    var op = issued;
+    errdefer op.deinit();
+    if (op.work == .store) try destination.put(op.work.store);
+    op.complete();
+}
+try upload.finish();
+return result.file_hash;
+```
+
+A successful `upload.finish()` publishes the file metadata. The caller can
+then publish the returned file ID in its directory manifest.
+
+A run supplies a stored Xorb hash, the starting chunk index and a borrowed
+slice of `xet.hash.Node`. Each node supplies a chunk hash and its byte length.
+The caller guarantees the object is reachable and the nodes describe that
+range. Splices must fall on chunk boundaries of the **new** file. After an
+insertion or deletion, read through the dirty region until the chunker has
+resynchronized before reusing a suffix. Direct reuse computes the normal Xet
+file ID and segment checks and omits the optional whole-file SHA-256.
+`Client.uploadSession` files also accept `reuse`.
+
+One thread owns each `Upload` planner and its open file. Drain `upload.next()`
+during ingestion, call `upload.close()` to queue the final Xorb, then drain
+again. Keep each issued operation alive until its storage write completes.
+Call `op.complete()` on success or `op.deinit()` on failure. Use a thread-safe
+allocator when a worker can release a payload during planning or another
+worker's release. Publish with `flushBatch()` or `finish()` after draining.
+Setting `report_references = false` skips the
+notification and node copy on a dedup hit. The default delivers each reference.
+
+## Offline snapshot benchmark
+
+```sh
+zig build bench -Doptimize=ReleaseFast -- serial 1
+zig build bench -Doptimize=ReleaseFast -- threaded 1
+zig build bench -Doptimize=ReleaseFast -- uring 1
+zig build bench -Doptimize=ReleaseFast -- threaded dir /path/to/stable/tree
+```
+
+The scale multiplies the file count. The generated cases cover empty files,
+tiny unique and duplicate files, one chunk per Xorb, random and zero-filled
+8 MiB files, warm snapshots, one dirty chunk, and a 1,024-file tree with
+every hundredth file replaced. Two cases reuse a known prefix and rescan the
+edited tail in one write or in 64 KiB writes. Setup reads back the encoded
+object and shard from disk and imports real chunk placements for the warm
+cases. The benchmark checks file IDs between scan and reuse, including the
+ordered IDs for the mixed tree. In `dir` mode it walks
+regular files recursively and streams each through a reusable 1 MiB buffer.
+Supply a stable input tree. Paths, permissions and directory manifests remain
+application-owned.
+
+The three modes select the **object write** backend. All write a temporary
+append-only file on the current filesystem. `serial` uses positional writes,
+`threaded` dispatches them through `std.Io.concurrent`, and Linux `uring`
+submits positional writes to a real io_uring and drains completion events.
+Both concurrent backends hold up to eight issued objects. The ring starts
+submitting at four and collects completions in batches. The planner can keep
+ingesting while the writes are pending. The example publishes metadata
+synchronously after outstanding writes, batches every 256 files and syncs the
+output once per measured case. The temporary file is discarded after the run.
+
+CSV reports wall time, logical MiB/s, files/s, input bytes and calls, reused
+runs, external index lookups, reference events, object and shard writes, encoded
+bytes, batches, peak held object operations and source read calls (including
+EOF probes). Backend submissions count positional write jobs in serial/threaded
+mode and ring submit calls in uring mode. Allocator calls count successful
+allocations, frees, resizes and remaps. Peak bytes measure live allocations
+requested by Xet. Fixture generation, external index memory, worker stacks,
+the directory read buffer and OS page cache are outside this measurement.
+Generated cases start with resident input. `dir` includes traversal and reads.

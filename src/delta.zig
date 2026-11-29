@@ -13,7 +13,7 @@ pub const TargetChunk = struct {
     size: u32,
 };
 
-/// The handle can contain a memory slice, file range, or remote chunk reference
+/// The handle can hold a memory slice, a file range or a remote chunk reference
 pub const BaseMatch = struct {
     context: *anyopaque,
     release_fn: ?*const fn (context: *anyopaque) void = null,
@@ -24,7 +24,7 @@ pub const BaseMatch = struct {
     }
 };
 
-/// Returned matches belong to the resulting Program
+/// A successful match transfers its handle to the caller
 pub const Base = struct {
     context: *anyopaque,
     match_fn: *const fn (context: *anyopaque, target: TargetChunk) anyerror!?BaseMatch,
@@ -34,6 +34,7 @@ pub const Base = struct {
     }
 };
 
+/// Holds the target chunk by value and owns the base match until Operation.deinit
 pub const Copy = struct {
     target: TargetChunk,
     source: BaseMatch,
@@ -45,13 +46,15 @@ pub const Copy = struct {
     }
 };
 
+/// Holds its term and location by value. The expected chunks and URL bytes are borrowed.
 pub const Fetch = struct {
     offset: u64,
     expected_chunks: []const recon.ExpectedChunk,
     terms: [1]recon.Term,
     locations: [1]recon.Location,
 
-    /// Decode this operation and verify each chunk against the cursor's expected hashes.
+    /// Decodes this operation and verifies each chunk against the expected hashes
+    /// Only an emitted fetch needs a transport location
     pub fn write(
         self: *Fetch,
         allocator: std.mem.Allocator,
@@ -126,8 +129,9 @@ pub const Cursor = struct {
         match: ?module.BaseMatch,
     };
 
-    /// Target metadata must outlive the cursor and every operation it produces
-    /// A location is needed only when next emits a fetch
+    /// The cursor borrows the target plan and the expected chunks
+    /// An issued fetch can outlive the cursor. Keep its expected chunks and URL
+    /// bytes alive until the fetch is finished. Copies own their base matches.
     pub fn init(
         allocator: std.mem.Allocator,
         target: *const recon.Plan,
@@ -151,7 +155,7 @@ pub const Cursor = struct {
         self.* = undefined;
     }
 
-    /// Copy handles are independently owned; matcher errors leave the position retryable
+    /// Copy handles are independently owned and matcher errors leave the position retryable
     pub fn next(self: *Cursor) !?module.Operation {
         if (self.lookahead == null) {
             if (self.next_chunk == self.expected_chunks.len) return null;
@@ -249,7 +253,7 @@ pub const Cursor = struct {
     }
 };
 
-/// Matches are whole chunks; consecutive missing chunks become one Fetch per term
+/// Matches are whole chunks and consecutive missing chunks become one Fetch per term
 pub fn plan(
     allocator: std.mem.Allocator,
     target: *const recon.Plan,

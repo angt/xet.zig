@@ -4,7 +4,7 @@ const std = @import("std");
 const hashing = @import("hash.zig");
 const shard = @import("shard.zig");
 
-/// Release owned nodes with the allocator passed to `query`
+/// Releases owned nodes with the allocator passed to `query`
 pub const Match = struct {
     nodes: []hashing.Node,
     xorb_hash: hashing.Hash,
@@ -83,7 +83,8 @@ pub const ShardIndex = struct {
         self.* = .{};
     }
 
-    /// Takes ownership of `bytes` even on failure and returns false if expired or oversized
+    /// Consumes `bytes` even on error
+    /// Returns false when the shard is expired or oversized, so the index keeps nothing
     pub fn addOwned(self: *ShardIndex, allocator: std.mem.Allocator, bytes: []u8, now: i64) !bool {
         var owned = true;
         defer if (owned) allocator.free(bytes);
@@ -156,7 +157,7 @@ const HashContext = struct {
     }
 };
 
-/// Local metadata uses raw hashes while global shards retain their HMAC keys
+/// Local metadata uses raw hashes while global shards keep their HMAC keys
 pub const SessionIndex = struct {
     allocator: std.mem.Allocator,
     entries: std.HashMapUnmanaged(
@@ -617,7 +618,7 @@ test "global shard lookup honors HMAC keys and contiguous runs" {
     var index: ShardIndex = .{};
     defer index.deinit(allocator);
     try std.testing.expect(try index.addOwned(allocator, bytes, 0));
-    // The newer shard uses a different key for its lookup.
+    // The newer shard uses a different key for its lookup
     const other = try allocator.dupe(u8, bytes);
     @memcpy(other[footer_start + 72 ..][0..32], &hashing.data("other key"));
     try std.testing.expect(try index.addOwned(allocator, other, 0));

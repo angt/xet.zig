@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
         "Run only tests matching a filter",
     ) orelse &.{};
 
-    _ = b.addModule("xet", .{
+    const public = b.addModule("xet", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
@@ -48,4 +48,17 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run the test suite");
     test_step.dependOn(&b.addRunArtifact(unit_tests).step);
     test_step.dependOn(&b.addRunArtifact(integration_tests).step);
+
+    const bench = b.addExecutable(.{
+        .name = "snapshot-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/snapshot.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "xet", .module = public }},
+        }),
+    });
+    const run = b.addRunArtifact(bench);
+    run.addPassthruArgs();
+    b.step("bench", "Measure offline directory snapshot ingestion").dependOn(&run.step);
 }

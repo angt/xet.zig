@@ -16,7 +16,7 @@ pub const Compression = enum(u8) {
 
 pub const Chunk = chunker.Chunk;
 
-/// Target chunk metadata that a decoded stream must reproduce exactly
+/// Target chunk metadata a decoded stream must reproduce exactly
 pub const ExpectedChunk = struct {
     hash: hashing.Hash,
     size: u32,
@@ -310,7 +310,7 @@ pub const Decoded = struct {
     }
 };
 
-/// Decode a complete Xorb or a raw range of chunk-stream records
+/// Decodes a complete Xorb or a raw range of chunk-stream records
 pub fn decodeRange(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -512,7 +512,7 @@ pub fn verifyHash(allocator: std.mem.Allocator, input: []const u8, expected: has
     return verify(allocator, input);
 }
 
-/// Verifies chunks, footer metadata, and object hash
+/// Verifies chunks, footer metadata and object hash
 pub fn verify(allocator: std.mem.Allocator, input: []const u8) !void {
     const footer = try parseFooter(input);
     const info = input[footer.body_length .. input.len - 4];

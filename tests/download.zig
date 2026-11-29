@@ -192,7 +192,7 @@ test "canceled object body read preserves the cancel error" {
     defer allocator.free(@constCast(responses[1].body));
     responses[2].body = object.bytes;
     try server.start();
-    // All headers and the plan fit before this offset in the 128 KiB object.
+    // All headers and the plan fit before this offset in the 128 KiB object
     const io = support.cancelAfterReadBytes(16 * 1024);
     defer support.stopCanceling();
     var client = try xet.Client.init(allocator, io, server.origin, "");

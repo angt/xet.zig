@@ -12,7 +12,6 @@ const stream = @import("stream.zig");
 const concurrent = @import("concurrent.zig");
 const dedup = @import("dedup.zig");
 const verify = @import("verify.zig");
-const cache = @import("shard_cache.zig");
 
 const transfer_buffer_size = stream.scratch_buffer_size;
 
@@ -33,17 +32,17 @@ pub const Error = error{
 pub const Client = struct {
     pub const Session = UploadSession;
     pub const DownloadOptions = struct {
-        /// Inclusive byte range. A whole-file request additionally verifies the Xet file ID.
+        /// Inclusive byte range where a whole-file request also verifies the file ID
         range: ?stream.ByteRange = null,
         strategy: ?chunker.Strategy = null,
-        /// At most this many terms can be fetched concurrently. One streams serially.
+        /// At most this many terms can be fetched concurrently and one streams serially
         window: usize = 8,
     };
 
     allocator: std.mem.Allocator,
     endpoint: []u8,
     bearer: []u8,
-    /// Optional caller-owned private directory for dedup across upload sessions.
+    /// Optional caller-owned private directory for dedup across upload sessions
     shard_cache: ?std.Io.Dir = null,
     http_client: std.http.Client,
     /// 404/501 responses select V1 for later calls
@@ -113,7 +112,7 @@ pub const Client = struct {
         try opts.validate();
         var index = dedup.SessionIndex.init(allocator);
         errdefer index.deinit();
-        if (self.shard_cache) |dir| try cache.load(dir, self.http_client.io, self.endpoint, &index);
+        if (self.shard_cache) |dir| try loadHints(dir, self.http_client.io, self.endpoint, &index);
         return .{
             .client = self,
             .allocator = allocator,
@@ -127,7 +126,7 @@ pub const Client = struct {
         };
     }
 
-    /// Read through EOF and commit the file's Xorbs and shard before returning.
+    /// Read through EOF and commit the file's Xorbs and shard before returning
     pub fn upload(
         self: *Client,
         source: *std.Io.Reader,
@@ -140,8 +139,10 @@ pub const Client = struct {
         return session.results()[0];
     }
 
-    /// Stream file bytes into a caller-owned writer. The caller controls flushing.
-    /// For a whole file, publish staged output only after the final hash check succeeds.
+    /// Writes borrowed file bytes to the caller's writer and never flushes it
+    /// A range request has its own verification contract
+    /// A whole-file check may fail after bytes reached the sink, which owns them
+    /// The caller decides when staged output becomes visible
     pub fn download(
         self: *Client,
         id: hashing.Hash,
@@ -156,25 +157,25 @@ pub const Client = struct {
 
     pub const Output = struct { id: hashing.Hash, writer: *std.Io.Writer };
 
-    /// Download whole files in order. Files covered by a common or adjacent range can share one GET.
-    /// Each writer is borrowed and left unflushed. Output can be partial on failure.
+    /// Downloads whole files in order and may share one GET across common or adjacent ranges
+    /// Writers stay caller-owned and unflushed, so output can be partial on failure
     pub fn downloadMany(self: *Client, outputs: []const Output) !void {
         var remaining = outputs;
         while (remaining.len != 0) {
-            const count = @min(remaining.len, Batch.limit);
-            try Batch.run(self, remaining[0..count]);
+            const count = @min(remaining.len, DownloadBatch.limit);
+            try DownloadBatch.run(self, remaining[0..count]);
             remaining = remaining[count..];
         }
     }
 
-    /// Fetch up to max_batches reconstruction batches at once. Writers for different
-    /// outputs must be independent, and the client allocator must be thread-safe.
-    /// All workers have stopped when the call returns, including on failure.
+    /// Fetches up to max_batches batches at once, so writers must be independent
+    /// Also requires a thread-safe client allocator and joins every worker before
+    /// returning, including on the error path
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
         if (max_batches == 0) return error.InvalidConcurrency;
-        if (max_batches == 1 or outputs.len <= Batch.limit) return self.downloadMany(outputs);
+        if (max_batches == 1 or outputs.len <= DownloadBatch.limit) return self.downloadMany(outputs);
         const Completion = union(enum) { batch: anyerror!void };
-        const window = @min(max_batches, 1 + (outputs.len - 1) / Batch.limit);
+        const window = @min(max_batches, 1 + (outputs.len - 1) / DownloadBatch.limit);
         const slots = try self.allocator.alloc(Completion, window);
         defer self.allocator.free(slots);
         var jobs = std.Io.Select(Completion).init(self.http_client.io, slots);
@@ -183,9 +184,9 @@ pub const Client = struct {
         var pending: usize = 0;
         while (remaining.len != 0 or pending != 0) {
             while (pending < window and remaining.len != 0) {
-                const count = @min(remaining.len, Batch.limit);
+                const count = @min(remaining.len, DownloadBatch.limit);
                 const args = .{ self, remaining[0..count] };
-                jobs.concurrent(.batch, Batch.run, args) catch jobs.async(.batch, Batch.run, args);
+                jobs.concurrent(.batch, DownloadBatch.run, args) catch jobs.async(.batch, DownloadBatch.run, args);
                 remaining = remaining[count..];
                 pending += 1;
             }
@@ -212,7 +213,7 @@ pub const Client = struct {
                 sink,
                 .{
                     .window = @min(opts.window, plan.terms.len),
-                    // The packed frame headers also count against the wire limit.
+                    // The packed frame headers also count against the wire limit
                     .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
                 },
             );
@@ -260,7 +261,7 @@ pub const Client = struct {
             .shard => {
                 try self.putShard(item.data);
                 if (self.shard_cache) |dir|
-                    cache.save(dir, self.http_client.io, self.endpoint, item) catch {};
+                    saveHint(dir, self.http_client.io, self.endpoint, item) catch {};
             },
         }
     }
@@ -316,7 +317,7 @@ pub const Client = struct {
         const uri = try std.Uri.parse(target);
         var req = try self.http_client.request(method, uri, .{
             .extra_headers = if (range != null) &headers else &.{},
-            // Signed object URLs come from the recon response.
+            // Signed object URLs come from the recon response
             .redirect_behavior = .unhandled,
             .headers = .{
                 .authorization = if (authenticated) .{ .override = self.bearer } else .omit,
@@ -433,9 +434,9 @@ pub const Client = struct {
     }
 };
 
-/// The URI stays below 4 KiB. A shared GET keeps the same signed URL and Xorb.
-/// Every file is checked against its own trusted root.
-const Batch = struct {
+/// Keeps the URI below 4 KiB and checks every file against its own trusted root
+/// A shared GET keeps one signed URL and one Xorb for eligible files
+const DownloadBatch = struct {
     const limit = 8;
     const max_bytes = 8 * 1024 * 1024;
 
@@ -560,7 +561,7 @@ const Batch = struct {
             hashing.eql(a.hash, b.hash) and std.mem.eql(u8, a.url, b.url);
     }
 
-    /// The same authorized response covers these files in forward chunk order.
+    /// The same authorized response covers these files in forward chunk order
     fn readShared(
         client: *Client,
         loc: recon.Location,
@@ -623,7 +624,7 @@ const Batch = struct {
             else => return err,
         };
         defer ResponseStream.close(reader);
-        // Bound each decode to its authorized interval even when a peer returns malformed frames.
+        // Bound each decode to its authorized interval even for malformed frames
         for (outputs, plans, locations) |output, plan, entry| {
             const loc = entry.?;
             var buffer: [4096]u8 = undefined;
@@ -661,29 +662,42 @@ pub const UploadFile = struct {
         self.* = undefined;
     }
 
-    /// Borrows input for this call only, and a failed write is terminal
-    pub fn write(self: *UploadFile, input: []const u8) !void {
+    fn requireActive(self: *const UploadFile) !void {
         switch (self.state) {
             .active => {},
             .finished => return error.AlreadyFinished,
             .failed => return error.WriteFailed,
         }
-        self.publisher.write(input) catch |err| {
-            self.state = .failed;
-            self.publisher.abort();
-            self.session.global.rollback();
-            self.release();
-            return err;
-        };
+    }
+
+    fn fail(self: *UploadFile) void {
+        self.state = .failed;
+        self.publisher.abort();
+        self.session.global.rollback();
+        self.release();
+    }
+
+    /// Borrows input for this call only and a failed write is terminal
+    pub fn write(self: *UploadFile, input: []const u8) !void {
+        try self.requireActive();
+        errdefer self.fail();
+        try self.publisher.write(input);
+    }
+
+    /// Same trusted destination and chunk-boundary contract as Upload.File.reuse
+    /// The caller proves the destination can retrieve the Xorb, that the nodes
+    /// match its contiguous stored range, and that the splice boundaries are
+    /// valid in the target file, including its endpoints
+    /// An append failure on this active file aborts it like a failed write
+    pub fn reuse(self: *UploadFile, run: storage.ReferenceOperation) !void {
+        try self.requireActive();
+        errdefer self.fail();
+        try self.publisher.reuse(run.xorb_hash, run.chunk_index_start, run.nodes);
     }
 
     /// Queues the file plan for the next flushBatch or finish
     pub fn finish(self: *UploadFile) !storage.PublishResult {
-        switch (self.state) {
-            .active => {},
-            .finished => return error.AlreadyFinished,
-            .failed => return error.WriteFailed,
-        }
+        try self.requireActive();
         self.state = .finished;
         errdefer self.state = .failed;
         // The claim holds until the plan is accepted, so a callback cannot finish the session
@@ -711,9 +725,9 @@ pub const UploadSession = struct {
     client: *Client,
     allocator: std.mem.Allocator,
     opts: storage.PackOptions,
-    /// Probe the first chunk per file or per session in addition to the usual hash sample.
+    /// Probes the first chunk per file or per session in addition to the hash sample
     first_chunk_probe: enum { per_file, per_session } = .per_file,
-    /// Maximum in-flight Xorbs. Set before the first file. One uploads synchronously.
+    /// Maximum in-flight Xorbs, set before the first file, one uploads synchronously
     upload_window: usize = 2,
     read_buffer: []u8 = &.{},
     global: GlobalDedup,
@@ -725,7 +739,7 @@ pub const UploadSession = struct {
     finished: bool = false,
     pending: ?concurrent.UploadStore = null,
 
-    /// Overlap larger Xorb posts with ingestion and keep the upload queue bounded.
+    /// Overlaps larger Xorb posts with ingestion and keeps the upload queue bounded
     fn putData(raw: *anyopaque, item: storage.Object) !void {
         const self: *UploadSession = @ptrCast(@alignCast(raw));
         if (self.pending == null) {
@@ -776,11 +790,11 @@ pub const UploadSession = struct {
         return file;
     }
 
-    /// Append one file in input order. Metadata is published by flushBatch or finish.
+    /// Appends one whole file in input order and leaves its metadata to finish or flushBatch
     pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !void {
         var file = try self.beginFile();
         defer file.deinit();
-        // Fixed and buffered readers lend their initial data without a copy.
+        // Fixed and buffered readers lend their initial data without a copy
         const buffered = source.buffered();
         if (buffered.len != 0) {
             try file.write(buffered);
@@ -815,8 +829,8 @@ pub const UploadSession = struct {
         try self.packing.publish();
     }
 
-    /// Publish completed files now and release their plans. The session keeps its
-    /// chunk index and ordered results. A later batch can repeat a file record.
+    /// Publishes completed file plans now and keeps the dedup index for later batches
+    /// A successful batch releases its plans while later batches may repeat a file
     pub fn flushBatch(self: *UploadSession) !void {
         try self.beginPublication();
         try self.publishBatch();
@@ -832,7 +846,8 @@ pub const UploadSession = struct {
         self.published = owned;
     }
 
-    /// Results remain owned by the session and follow file finalization order
+    /// Ordered results become readable only after a successful finish
+    /// The session keeps them, so they follow file finalization order
     pub fn results(self: *const UploadSession) []const storage.PublishResult {
         return self.published;
     }
@@ -1021,15 +1036,13 @@ fn responsePrefix(
     return .{
         .remaining = requested_length,
         .skip = switch (response.head.status) {
-            // Some CAS V1 servers return the requested slice with status 200.
-            // An exact-length body is accepted here only for a checked file ID.
+            // Some CAS V1 servers return the requested slice with status 200
             .ok => if (verify_file and response.head.content_length == requested_length) 0 else requested.start,
             .partial_content => skip: {
                 if (try contentRange(response)) |actual| {
                     if (actual.start != requested.start or actual.end != requested.end) return error.InvalidResponse;
                 } else {
-                    // The upstream local CAS omits Content-Range on V2. An exact-length
-                    // response is sufficient only when the final file ID is checked.
+                    // V2 may omit Content-Range, so an exact-length body needs a checked ID
                     const len = response.head.content_length orelse return error.InvalidResponse;
                     if (!verify_file or len != requested_length) return error.InvalidResponse;
                 }
@@ -1080,7 +1093,7 @@ const ResponseStream = struct {
 
     fn readError(reader: *std.Io.Reader) ?anyerror {
         const limited: *std.Io.Reader.Limited = @fieldParentPtr("interface", reader);
-        const self: *ResponseStream = @fieldParentPtr("limited", limited);
+        const self: *ResponseStream = @alignCast(@fieldParentPtr("limited", limited));
         return self.bodyError();
     }
 
@@ -1090,7 +1103,7 @@ const ResponseStream = struct {
 
     fn close(reader: *std.Io.Reader) void {
         const limited: *std.Io.Reader.Limited = @fieldParentPtr("interface", reader);
-        const self: *ResponseStream = @fieldParentPtr("limited", limited);
+        const self: *ResponseStream = @alignCast(@fieldParentPtr("limited", limited));
         self.allocator.free(self.large_buffer);
         self.request.deinit();
         self.allocator.destroy(self);
@@ -1101,7 +1114,7 @@ fn bodyFailure(response: *const std.http.Client.Response, fallback: anyerror) an
     return readFailure(response.request, response.bodyErr() orelse fallback);
 }
 
-/// A reader reports `ReadFailed`, so recover the error it stands for
+/// Recovers the error behind a reader's `ReadFailed` report
 fn readFailure(request: *std.http.Client.Request, fallback: anyerror) anyerror {
     const connection = request.connection orelse return fallback;
     // A cancel request is delivered only once, so later reads would succeed
@@ -1287,6 +1300,65 @@ fn parsePlan(
     return plan;
 }
 
+/// Four origin-scoped hint slots kept beside the caller's private directory
+const hint_slots = 4;
+
+fn hintName(origin: [64]u8, slot: usize) [70]u8 {
+    return (origin ++ "-" ++ [1]u8{'0' + @as(u8, @intCast(slot))} ++ ".mdb").*;
+}
+
+/// Loads every usable origin-scoped hint, propagating cancellation and allocation failure
+fn loadHints(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, index: *dedup.SessionIndex) !void {
+    const origin = hashing.toHex(hashing.data(endpoint));
+    const now = @divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s);
+    for (0..hint_slots) |slot| {
+        readHint(dir, io, &hintName(origin, slot), index, @intCast(now)) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => continue,
+        };
+    }
+}
+
+/// Skips a hint whose size, digest or expiry makes it unusable
+fn readHint(
+    dir: std.Io.Dir,
+    io: std.Io,
+    path: []const u8,
+    index: *dedup.SessionIndex,
+    now: i64,
+) !void {
+    const file = try dir.openFile(io, path, .{});
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    var digest: hashing.Hash = undefined;
+    reader.interface.readSliceAll(&digest) catch |err| return reader.err orelse err;
+    const bytes = reader.interface.allocRemaining(
+        index.allocator,
+        .limited(storage.max_shard_size),
+    ) catch |err|
+        return reader.err orelse err;
+    if (!hashing.eql(digest, hashing.data(bytes))) {
+        index.allocator.free(bytes);
+        return;
+    }
+    _ = try index.addGlobalOwned(bytes, now);
+}
+
+/// Atomically replaces one slot with the digest and MDB bytes, skipping empty Xorbs
+fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Object) !void {
+    if (item.data.len > storage.max_shard_size) return;
+    const reader = try shard.Reader.init(item.data);
+    if (reader.footer.xorb_count == 0) return;
+    const origin = hashing.toHex(hashing.data(endpoint));
+    const path = hintName(origin, item.hash[0] % hint_slots);
+    var tmp = try dir.createFileAtomic(io, &path, .{ .replace = true });
+    defer tmp.deinit(io);
+    try tmp.file.writeStreamingAll(io, &item.hash);
+    try tmp.file.writeStreamingAll(io, item.data);
+    try tmp.replace(io);
+}
+
 test "parsePlan releases terms locations and URLs after final validation failure" {
     const allocator = std.testing.allocator;
     const hash = "cfc5d07f6f03c29bbf424132963fe08d19a37d5757aaf520bf08119f05cd56d6";
@@ -1329,6 +1401,27 @@ test "parsePlan releases terms locations and URLs after final validation failure
         null,
         1,
     ));
+}
+
+test "HTTP upload files can reuse a run and release the claim on invalid input" {
+    const a = std.testing.allocator;
+    var client = try Client.init(a, std.testing.io, "http://localhost", "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    const nodes = [_]hashing.Node{.{ .hash = hashing.data("abc"), .size = 3 }};
+    const run: storage.ReferenceOperation = .{ .xorb_hash = hashing.data("object"), .chunk_index_start = 1, .nodes = &nodes };
+    var bad = try session.beginFile();
+    defer bad.deinit();
+    var invalid = run;
+    invalid.nodes = &.{};
+    try std.testing.expectError(error.InvalidDedupMatch, bad.reuse(invalid));
+    var file = try session.beginFile();
+    defer file.deinit();
+    try std.testing.expectError(error.WriteFailed, bad.reuse(run));
+    try file.reuse(run);
+    try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
+    try std.testing.expectError(error.AlreadyFinished, file.reuse(run));
 }
 
 test "an invalid upload window leaves the session available for a file" {
@@ -1526,4 +1619,36 @@ test "CAS recon plan rejects malformed JSON" {
         null,
         1,
     ));
+}
+
+test "cached shards are scoped to an origin and corrupt hints are skipped" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const chunk = hashing.data("a");
+    const bytes = try shard.serialize(allocator, &.{}, &.{.{
+        .hash = chunk,
+        .raw_size = 1,
+        .serialized_size = 9,
+        .chunks = &.{.{ .hash = chunk, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+    }});
+    defer allocator.free(bytes);
+    const shard_object: storage.Object = .{
+        .kind = .shard,
+        .hash = hashing.data(bytes),
+        .data = bytes,
+        .raw_size = 1,
+    };
+    try saveHint(tmp.dir, io, "cas-a", shard_object);
+    var index = dedup.SessionIndex.init(allocator);
+    defer index.deinit();
+    try loadHints(tmp.dir, io, "cas-b", &index);
+    try std.testing.expect(index.global.shards.items.len == 0);
+    try loadHints(tmp.dir, io, "cas-a", &index);
+    try std.testing.expectEqual(@as(usize, 1), index.global.shards.items.len);
+    const path = hintName(hashing.toHex(hashing.data("cas-a")), shard_object.hash[0] % hint_slots);
+    try tmp.dir.writeFile(io, .{ .sub_path = &path, .data = &hashing.zero });
+    try loadHints(tmp.dir, io, "cas-a", &index);
+    try std.testing.expectEqual(@as(usize, 1), index.global.shards.items.len);
 }
