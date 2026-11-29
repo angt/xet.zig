@@ -2000,6 +2000,112 @@ fn fetchWith(
     );
 }
 
+test "one download index produces independent owned file plans" {
+    const a = std.testing.allocator;
+    var alpha = blk: {
+        var objects = support.MemoryStore{ .allocator = a };
+        defer objects.deinit();
+        var upload = xet.upload.Session.init(a, objects.store(), .{});
+        defer upload.deinit();
+        const first = try upload.addFile(0, "alpha", .{});
+        const second = try upload.addFile(1, "beta", .{});
+        try uploadAll(&upload, &objects);
+        try upload.finish();
+        const bytes = objects.objects.items[objects.objects.items.len - 1].data;
+        const index = try xet.delta.Cursor.Index.init(bytes);
+        try std.testing.expectError(error.NotFound, index.plan(a, xet.hash.zero));
+        var beta = try index.plan(a, second.file_hash);
+        defer beta.deinit(a);
+        try std.testing.expectEqual(xet.hash.data("beta"), beta.chunks[0].hash);
+        const Check = struct {
+            fn run(alloc: std.mem.Allocator, view: xet.delta.Cursor.Index, hash: xet.Hash) !void {
+                var result = try view.plan(alloc, hash);
+                defer result.deinit(alloc);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Check.run, .{ index, first.file_hash });
+        break :blk try index.plan(a, first.file_hash);
+    };
+    defer alpha.deinit(a);
+    try std.testing.expectEqual(xet.hash.data("alpha"), alpha.chunks[0].hash);
+    try std.testing.expectEqual(@as(u32, 5), alpha.plan.terms[0].unpacked_length);
+    try std.testing.expectEqual(alpha.plan.terms[0].hash, alpha.plan.locations[0].hash);
+}
+
+test "frame locations resolve only missing runs and allow retry or late binding" {
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init(a, &.{ "aa", "bb", "cc" });
+    defer fixture.deinit(a);
+    const D = xet.delta.Cursor;
+    const Cache = struct {
+        frames: D.Frames,
+        available: bool = true,
+        calls: usize = 0,
+
+        fn locate(raw: *anyopaque, term: D.Term) !?D.Location {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls == 1) return error.Busy;
+            if (!self.available or !xet.hash.eql(term.hash, self.frames.hash)) return null;
+            return .{
+                .hash = self.frames.hash,
+                .range = term.range,
+                .url = "memory://frames",
+                .byte_range = try self.frames.range(term.range.start, term.range.end),
+            };
+        }
+    };
+    const obj = fixture.object;
+    const footer = obj.bytes[obj.body_length..];
+    var cache: Cache = .{ .frames = try D.Frames.initTail(footer, obj.bytes.len) };
+    try std.testing.expectError(error.InvalidXorb, D.Frames.initTail(footer[1..], obj.bytes.len));
+    try std.testing.expectError(error.InvalidXorb, D.Frames.initTail(footer, obj.bytes.len + 1));
+    try std.testing.expectError(error.InvalidRange, cache.frames.range(1, 1));
+    try std.testing.expectError(error.InvalidRange, cache.frames.range(0, 4));
+    try std.testing.expectEqual(xet.stream.ByteRange{ .start = 0, .end = 29 }, try cache.frames.range(0, 3));
+
+    const Mode = enum { early, late, miss };
+    for ([_]Mode{ .early, .late, .miss }) |mode| {
+        cache.available = mode != .miss;
+        var base: MemoryBase = .{ .bytes = "aaXXcc" };
+        var cursor = try D.init(a, &fixture.manifest.plan, fixture.manifest.chunks, .{ .context = &base, .match_fn = MemoryBase.match });
+        defer cursor.deinit();
+        if (mode != .late) cursor.resolver = .{ .context = &cache, .locate_fn = Cache.locate };
+        var first = (try cursor.next()).?;
+        defer first.deinit();
+        try std.testing.expect(first == .copy);
+        if (mode == .early) {
+            try std.testing.expectEqual(@as(usize, 0), cache.calls);
+            try std.testing.expectError(error.Busy, cursor.next());
+        }
+        var op = (try cursor.next()).?;
+        defer op.deinit();
+        try std.testing.expect(op == .fetch);
+        const f = &op.fetch;
+        if (mode == .late) {
+            const exact = (try Cache.locate(&cache, f.terms[0])).?;
+            var wrong = exact;
+            wrong.hash = xet.hash.zero;
+            try std.testing.expectError(error.MissingLocation, f.useLocation(wrong));
+            try f.useLocation(exact);
+        }
+        const expected_range: xet.stream.ByteRange = if (mode == .miss)
+            .{ .start = 0, .end = 29 }
+        else
+            .{ .start = 10, .end = 19 };
+        try std.testing.expectEqual(expected_range, f.locations[0].byte_range.?);
+        var transport: RangeOpener = .{ .bytes = obj.bytes };
+        var storage: [2]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&storage);
+        try std.testing.expectEqual(@as(u64, 2), try f.write(a, transport.opener(), &sink));
+        try std.testing.expectEqualStrings("bb", sink.buffered());
+        var last = (try cursor.next()).?;
+        defer last.deinit();
+        try std.testing.expect(last == .copy);
+        try std.testing.expect(try cursor.next() == null);
+    }
+}
+
 test "download cursor narrows the term before selecting a transport location" {
     const allocator = std.testing.allocator;
     const chunks = [_]xet.xorb.Chunk{

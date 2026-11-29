@@ -53,6 +53,13 @@ pub const Fetch = struct {
     terms: [1]recon.Term,
     locations: [1]recon.Location,
 
+    /// A worker can refine an issued fetch after an asynchronous metadata lookup.
+    /// The location must cover this term and its URL must outlive the read.
+    pub fn useLocation(self: *Fetch, location: recon.Location) !void {
+        try recon.checkLocation(&.{location}, self.terms[0]);
+        self.locations[0] = location;
+    }
+
     /// Decodes this operation and verifies each chunk against the expected hashes
     /// Only an emitted fetch needs a transport location
     pub fn write(
@@ -111,11 +118,21 @@ pub const Cursor = struct {
     pub const Location = recon.Location;
     pub const Opener = recon.Opener;
     pub const Request = recon.Request;
+    pub const Index = recon.Index;
+    pub const Frames = @import("xorb.zig").Frames;
     pub const fromShard = recon.planFromShard;
+
+    /// Called for missing runs only. Return null to use the plan's locations.
+    /// A returned URL must remain valid until the issued fetch finishes.
+    pub const Resolver = struct {
+        context: *anyopaque,
+        locate_fn: *const fn (context: *anyopaque, term: Term) anyerror!?Location,
+    };
 
     target: *const recon.Plan,
     expected_chunks: []const recon.ExpectedChunk,
     base: ?module.Base,
+    resolver: ?Resolver = null,
     size: u64,
     next_chunk: usize = 0,
     file_offset: u64 = 0,
@@ -202,7 +219,7 @@ pub const Cursor = struct {
                 .end = start_range + @as(u32, @intCast(end - first)),
             },
         };
-        const location = try self.locator.find(term) orelse return error.MissingLocation;
+        const location = try self.locate(term);
         self.next_chunk = end;
         self.file_offset = offset;
         self.lookahead = pending;
@@ -212,6 +229,16 @@ pub const Cursor = struct {
             .terms = .{term},
             .locations = .{location},
         } };
+    }
+
+    fn locate(self: *Cursor, term: Term) !Location {
+        if (self.resolver) |resolver| {
+            if (try resolver.locate_fn(resolver.context, term)) |location| {
+                try recon.checkLocation(&.{location}, term);
+                return location;
+            }
+        }
+        return try self.locator.find(term) orelse error.MissingLocation;
     }
 
     const TermAt = struct {

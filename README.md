@@ -116,6 +116,53 @@ worker's release. Publish with `flushBatch()` or `finish()` after draining.
 Setting `report_references = false` skips the
 notification and node copy on a dedup hit. The default delivers each reference.
 
+## Restore files from a snapshot
+
+Open one index for each shard containing the file and its Xorb metadata.
+The index borrows the immutable shard bytes and can be shared by workers.
+Each plan owns its allocations and can outlive the index.
+
+```zig
+const index = try xet.Download.Index.init(shard_bytes);
+for (file_ids) |id| {
+    var target = try index.plan(gpa, id);
+    defer target.deinit(gpa);
+    var cursor = try xet.Download.init(gpa, &target.plan, target.chunks, base);
+    defer cursor.deinit();
+    // Dispatch operations from cursor.next() to the storage backend.
+}
+```
+
+To read only the missing frames, set `cursor.resolver` to a backend that maps
+a term to a transport location. The callback runs synchronously on the planner
+for each missing run. Returning `null` selects the existing plan location.
+The backend supplies a URL valid for the chosen byte range. For example, a
+backend holding a parsed frame table for one object can use this callback.
+
+```zig
+const Stored = struct {
+    frames: xet.Download.Frames,
+    url: []const u8,
+
+    fn locate(ctx: *anyopaque, term: xet.Download.Term) !?xet.Download.Location {
+        const self: *const @This() = @ptrCast(@alignCast(ctx));
+        if (!xet.hash.eql(self.frames.hash, term.hash)) return null;
+        return .{
+            .hash = term.hash,
+            .range = term.range,
+            .url = self.url,
+            .byte_range = try self.frames.range(term.range.start, term.range.end),
+        };
+    }
+};
+```
+
+Use `Frames.init(object_bytes)` when storing a complete object, or
+`Frames.initTail(footer_with_trailer, object_size)` with a cached V1 footer.
+Keep the footer bytes immutable for the lifetime of the table. For asynchronous
+metadata I/O, a worker can call `fetch.useLocation(location)` after lookup and
+before `fetch.write()`. The latter verifies every decoded chunk.
+
 ## Offline snapshot benchmark
 
 ```sh

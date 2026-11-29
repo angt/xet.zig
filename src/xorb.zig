@@ -264,40 +264,63 @@ pub fn serialize(
     return serializer.finish(allocator);
 }
 
-const Footer = struct {
+/// Borrowed view of the encoded chunk ends in a V1 footer. Chunk indices are
+/// half-open, and range() returns inclusive object-relative byte offsets.
+pub const Frames = struct {
+    hash: hashing.Hash,
     body_length: usize,
     chunk_count: usize,
-    hash: hashing.Hash,
+    ends: []const u8,
+
+    pub fn init(object: []const u8) !Frames {
+        return initTail(object, object.len);
+    }
+
+    /// The supplied suffix must include the complete footer and its four-byte trailer.
+    /// Keep the suffix alive and immutable while using the table.
+    pub fn initTail(input: []const u8, object_size: u64) !Frames {
+        if (input.len > object_size or input.len < 4 + 60) return error.InvalidXorb;
+        const info_length = std.mem.readInt(u32, input[input.len - 4 ..][0..4], .little);
+        if (info_length < 60 or info_length > input.len - 4) return error.InvalidXorb;
+        const body_length = std.math.cast(usize, object_size - 4 - info_length) orelse return error.InvalidXorb;
+        const info = input[input.len - 4 - info_length .. input.len - 4];
+        if (!std.mem.eql(u8, info[0..7], "XETBLOB")) return error.InvalidXorb;
+        if (info[7] != 1) return error.UnsupportedVersion;
+        if (!std.mem.eql(u8, info[40..47], "XBLBHSH") or info[47] != 0)
+            return error.InvalidXorb;
+        const count = std.mem.readInt(u32, info[48..52], .little);
+        if (info_length != 92 + 40 * @as(u64, count)) return error.InvalidXorb;
+        const hash = info[8..40].*;
+        const boundary_start = 52 + 32 * count;
+        if (!std.mem.eql(u8, info[boundary_start..][0..7], "XBLBBND") or
+            info[boundary_start + 7] != 1) return error.InvalidXorb;
+        const boundary_count = std.mem.readInt(u32, info[boundary_start + 8 ..][0..4], .little);
+        if (boundary_count != count) return error.InvalidXorb;
+        const boundaries = info[boundary_start + 12 ..][0 .. 4 * count];
+        var previous: u32 = 0;
+        for (0..count) |i| {
+            const end = std.mem.readInt(u32, boundaries[i * 4 ..][0..4], .little);
+            if (end <= previous or end > body_length) return error.InvalidXorb;
+            previous = end;
+        }
+        if (previous != body_length) return error.InvalidXorb;
+        return .{ .body_length = body_length, .chunk_count = count, .hash = hash, .ends = boundaries };
+    }
+
+    pub fn range(self: Frames, first: u32, end: u32) !stream.ByteRange {
+        if (first >= end or end > self.chunk_count) return error.InvalidRange;
+        return .{
+            .start = if (first == 0) 0 else self.endOffset(first - 1),
+            .end = self.endOffset(end - 1) - 1,
+        };
+    }
+
+    fn endOffset(self: Frames, chunk: usize) u32 {
+        return std.mem.readInt(u32, self.ends[chunk * 4 ..][0..4], .little);
+    }
 };
 
-pub fn parseFooter(input: []const u8) !Footer {
-    if (input.len < 4 + 60) return error.InvalidXorb;
-    const info_length = std.mem.readInt(u32, input[input.len - 4 ..][0..4], .little);
-    if (info_length < 60 or info_length > input.len - 4) return error.InvalidXorb;
-    const start = input.len - 4 - info_length;
-    const info = input[start .. input.len - 4];
-    if (!std.mem.eql(u8, info[0..7], "XETBLOB")) return error.InvalidXorb;
-    if (info[7] != 1) return error.UnsupportedVersion;
-    if (!std.mem.eql(u8, info[40..47], "XBLBHSH") or info[47] != 0)
-        return error.InvalidXorb;
-    const count = std.mem.readInt(u32, info[48..52], .little);
-    if (info_length != 92 + 40 * @as(u64, count)) return error.InvalidXorb;
-    const hash = info[8..40].*;
-    const boundary_start = 52 + 32 * count;
-    if (!std.mem.eql(u8, info[boundary_start..][0..7], "XBLBBND") or
-        info[boundary_start + 7] != 1) return error.InvalidXorb;
-    const boundary_count = std.mem.readInt(u32, info[boundary_start + 8 ..][0..4], .little);
-    if (boundary_count != count) return error.InvalidXorb;
-    const boundaries = info[boundary_start + 12 ..][0 .. 4 * count];
-    var previous: u32 = 0;
-    for (0..count) |i| {
-        const end = std.mem.readInt(u32, boundaries[i * 4 ..][0..4], .little);
-        if (end <= previous or end > start) return error.InvalidXorb;
-        previous = end;
-    }
-    if (previous != start) return error.InvalidXorb;
-    return .{ .body_length = start, .chunk_count = count, .hash = hash };
-}
+pub const parseFooter = Frames.init;
 
 pub const Decoded = struct {
     bytes: []u8,
@@ -575,6 +598,27 @@ pub fn verify(allocator: std.mem.Allocator, input: []const u8) !void {
     if (position != footer.body_length) return error.InvalidXorb;
     const actual = try hashing.xorb(allocator, nodes.items);
     if (!hashing.eql(actual, footer.hash)) return error.HashMismatch;
+}
+
+test "footer ranges select encoded frames after compression" {
+    const a = std.testing.allocator;
+    const repeated: [4096]u8 = @splat('z');
+    const chunks = [_]Chunk{
+        .{ .data = &repeated, .hash = hashing.data(&repeated) },
+        .{ .data = "tail", .hash = hashing.data("tail") },
+    };
+    for ([_]Compression{ .lz4, .bg4_lz4 }) |codec| {
+        var object = try serialize(a, &chunks, codec);
+        defer object.deinit(a);
+        const frames = try Frames.init(object.bytes);
+        const first = try frames.range(0, 1);
+        const last = try frames.range(1, 2);
+        try std.testing.expect(first.end + 1 == last.start and last.start < repeated.len);
+        try std.testing.expectEqual(@as(u64, object.body_length), last.end + 1);
+        var decoded = try decodeRange(a, object.bytes[@intCast(last.start)..][0..@intCast(last.end + 1 - last.start)], 0, 1);
+        defer decoded.deinit(a);
+        try std.testing.expectEqualStrings("tail", decoded.bytes);
+    }
 }
 
 test "serialize releases direct compression scratch after allocation failures" {

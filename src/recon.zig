@@ -405,6 +405,90 @@ pub const ShardPlan = struct {
     }
 };
 
+/// An immutable view of one MDB shard. Keep its bytes alive and unchanged while
+/// using the index. Independent callers can build plans concurrently.
+pub const Index = struct {
+    reader: shard.Reader,
+
+    pub fn init(bytes: []const u8) !Index {
+        return .{ .reader = try shard.Reader.init(bytes) };
+    }
+
+    /// The returned plan owns its storage and can outlive the index.
+    /// The shard must contain metadata for every Xorb the file references.
+    pub fn plan(self: Index, allocator: std.mem.Allocator, file_hash: hashing.Hash) !ShardPlan {
+        const info = (try self.reader.findFile(file_hash)) orelse return error.NotFound;
+        const terms = try allocator.alloc(Term, info.count);
+        errdefer allocator.free(terms);
+        const locations = try allocator.alloc(Location, info.count);
+        errdefer allocator.free(locations);
+        var out: PlanBuffers = .{ .terms = terms, .locations = locations };
+        defer out.chunks.deinit(allocator);
+        const size = try scanFile(allocator, info, &out);
+        return .{
+            .size = size,
+            .plan = .{ .terms = terms, .locations = locations, .file_hash = file_hash },
+            .chunks = try out.chunks.toOwnedSlice(allocator),
+        };
+    }
+};
+
+const PlanBuffers = struct {
+    terms: []Term,
+    locations: []Location,
+    chunks: std.ArrayList(ExpectedChunk) = .empty,
+};
+
+/// Checks each stored chunk once and optionally retains the reconstruction metadata.
+fn scanFile(allocator: std.mem.Allocator, info: shard.FileInfo, output: ?*PlanBuffers) !u64 {
+    var nodes: hashing.Aggregator = .{};
+    var size: u64 = 0;
+    const checked = info.flags & shard.verification_flag != 0;
+    for (0..info.count) |i| {
+        const segment = try info.segment(@intCast(i));
+        const object = (try info.reader.findXorb(segment.xorb_hash)) orelse return error.NotFound;
+        const start = segment.chunk_index_start;
+        const end = segment.chunk_index_end;
+        if (start >= end or end > object.count) return error.InvalidRange;
+        if (object.raw_size == 0) return error.InvalidShard;
+        if (output) |out| {
+            out.terms[i] = .{
+                .hash = object.hash,
+                .unpacked_length = segment.unpacked_segment_bytes,
+                .range = .{ .start = start, .end = end },
+            };
+            out.locations[i] = .{
+                .hash = object.hash,
+                .range = .{ .start = 0, .end = object.count },
+                .url = "",
+                .byte_range = if (object.serialized_size == 0) null else .{ .start = 0, .end = object.serialized_size - 1 },
+            };
+            const needed = std.math.add(usize, out.chunks.items.len, end - start) catch return error.InvalidShard;
+            try out.chunks.ensureTotalCapacity(allocator, needed);
+        }
+        var check = if (checked) std.crypto.hash.Blake3.init(.{ .key = constants.verification_key }) else undefined;
+        var unpacked: u64 = 0;
+        for (start..end) |j| {
+            const chunk = try object.chunk(@intCast(j));
+            const len = chunk.unpacked_segment_bytes;
+            if (len == 0 or len > constants.max_chunk_size) return error.InvalidChunkSize;
+            unpacked += len;
+            try nodes.add(.{ .hash = chunk.hash, .size = len });
+            if (checked) check.update(&chunk.hash);
+            if (output) |out| out.chunks.appendAssumeCapacity(.{ .hash = chunk.hash, .size = len });
+        }
+        if (unpacked != segment.unpacked_segment_bytes or unpacked > object.raw_size) return error.SizeMismatch;
+        if (checked) {
+            var digest: hashing.Hash = undefined;
+            check.final(&digest);
+            if (!hashing.eql(try info.verification(@intCast(i)), digest)) return error.HashMismatch;
+        }
+        size = std.math.add(u64, size, unpacked) catch return error.InvalidSize;
+    }
+    if (!hashing.eql(info.hash, try nodes.fileHash())) return error.HashMismatch;
+    return size;
+}
+
 /// A null file hash requires exactly one file in the shard
 pub fn validateShardFile(
     allocator: std.mem.Allocator,
@@ -417,39 +501,7 @@ pub fn validateShardFile(
         (try reader.findFile(expected)) orelse return error.NotFound
     else
         try reader.fileAt(0);
-    var nodes: std.ArrayList(hashing.Node) = .empty;
-    defer nodes.deinit(allocator);
-    for (0..info.count) |index| {
-        const segment = try info.segment(@intCast(index));
-        const object = (try reader.findXorb(segment.xorb_hash)) orelse return error.NotFound;
-        if (segment.chunk_index_start >= segment.chunk_index_end or
-            segment.chunk_index_end > object.count) return error.InvalidRange;
-        if (object.raw_size == 0) return error.InvalidShard;
-        const segment_start = nodes.items.len;
-        var unpacked: u64 = 0;
-        for (segment.chunk_index_start..segment.chunk_index_end) |chunk_index| {
-            const chunk = try object.chunk(@intCast(chunk_index));
-            if (chunk.unpacked_segment_bytes == 0 or
-                chunk.unpacked_segment_bytes > constants.max_chunk_size)
-                return error.InvalidChunkSize;
-            try nodes.append(allocator, .{
-                .hash = chunk.hash,
-                .size = chunk.unpacked_segment_bytes,
-            });
-            unpacked += chunk.unpacked_segment_bytes;
-        }
-        if (unpacked != segment.unpacked_segment_bytes or unpacked > object.raw_size) return error.SizeMismatch;
-        if (info.flags & shard.verification_flag != 0) {
-            if (!hashing.eql(
-                try info.verification(@intCast(index)),
-                hashing.verificationNodes(nodes.items[segment_start..]),
-            )) return error.HashMismatch;
-        }
-    }
-    if (!hashing.eql(
-        info.hash,
-        try hashing.file(allocator, nodes.items),
-    )) return error.HashMismatch;
+    _ = try scanFile(allocator, info, null);
     return info.hash;
 }
 
@@ -459,61 +511,8 @@ pub fn planFromShard(
     bytes: []const u8,
     file_hash: hashing.Hash,
 ) !ShardPlan {
-    _ = try validateShardFile(allocator, bytes, file_hash);
-    const reader = try shard.Reader.init(bytes);
-    const info = (try reader.findFile(file_hash)) orelse return error.NotFound;
-    const terms = try allocator.alloc(Term, info.count);
-    defer allocator.free(terms);
-    const locations = try allocator.alloc(Location, info.count);
-    defer allocator.free(locations);
-
-    var chunk_count: usize = 0;
-    for (0..info.count) |index| {
-        const segment = try info.segment(@intCast(index));
-        chunk_count = std.math.add(
-            usize,
-            segment.chunk_index_end - segment.chunk_index_start,
-            chunk_count,
-        ) catch
-            return error.InvalidShard;
-    }
-    const chunks = try allocator.alloc(ExpectedChunk, chunk_count);
-    errdefer allocator.free(chunks);
-    var next_chunk: usize = 0;
-    var size: u64 = 0;
-    for (0..info.count) |index| {
-        const segment = try info.segment(@intCast(index));
-        terms[index] = .{
-            .hash = segment.xorb_hash,
-            .unpacked_length = segment.unpacked_segment_bytes,
-            .range = .{ .start = segment.chunk_index_start, .end = segment.chunk_index_end },
-        };
-        const object = (try reader.findXorb(segment.xorb_hash)) orelse return error.NotFound;
-        locations[index] = .{
-            .hash = segment.xorb_hash,
-            .range = .{ .start = 0, .end = object.count },
-            .url = "",
-            .byte_range = if (object.serialized_size == 0)
-                null
-            else
-                .{ .start = 0, .end = object.serialized_size - 1 },
-        };
-        for (segment.chunk_index_start..segment.chunk_index_end) |chunk_index| {
-            const chunk = try object.chunk(@intCast(chunk_index));
-            chunks[next_chunk] = .{ .hash = chunk.hash, .size = chunk.unpacked_segment_bytes };
-            next_chunk += 1;
-        }
-        size = std.math.add(
-            u64,
-            size,
-            segment.unpacked_segment_bytes,
-        ) catch return error.InvalidSize;
-    }
-    var plan = try Plan.init(allocator, terms, locations);
-    errdefer plan.deinit(allocator);
-    plan.file_hash = file_hash;
-    try plan.validate();
-    return .{ .size = size, .plan = plan, .chunks = chunks };
+    const index = try Index.init(bytes);
+    return index.plan(allocator, file_hash);
 }
 
 /// Rejects a wrong file root before opening any source
@@ -605,7 +604,7 @@ pub fn hasLocation(locations: []const Location, term: Term) bool {
     return false;
 }
 
-fn checkLocation(locations: []const Location, term: Term) !void {
+pub fn checkLocation(locations: []const Location, term: Term) !void {
     var covered = false;
     for (locations) |location| {
         if (!covers(location, term)) continue;
