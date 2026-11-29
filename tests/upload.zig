@@ -145,7 +145,7 @@ test "HTTP upload byte counts match transmitted xorb and shard bodies" {
 fn captureUpload(
     allocator: std.mem.Allocator,
     data: []const u8,
-    streaming: bool,
+    mode: enum { whole, streaming, prepared },
 ) !struct { result: xet.store.PublishResult, shard: []u8 } {
     const responses = [_]support.HttpResponse{};
     var server = try support.Loopback.init(allocator, std.testing.io, &responses);
@@ -155,7 +155,7 @@ fn captureUpload(
     defer client.deinit();
     var session = try client.uploadSession(allocator, .{ .compression = .none });
     defer session.deinit();
-    if (streaming) {
+    if (mode == .streaming) {
         var file = try session.beginFile();
         defer file.deinit();
         const splits = [_]usize{ 1, 3, 4093, 17, 65_535, 2 };
@@ -167,6 +167,10 @@ fn captureUpload(
             offset = end;
         }
         _ = try file.finish();
+    } else if (mode == .prepared) {
+        const chunks = try xet.chunker.chunkBuffer(allocator, data);
+        defer allocator.free(chunks);
+        _ = try session.addChunks(chunks);
     } else {
         try support.addBytes(&session, data);
     }
@@ -220,11 +224,15 @@ test "UploadSession incremental writes match whole-buffer file and recon metadat
     const allocator = std.testing.allocator;
     const data = try support.deterministicData(allocator);
     defer allocator.free(data);
-    const whole = try captureUpload(allocator, data, false);
+    const whole = try captureUpload(allocator, data, .whole);
     defer allocator.free(whole.shard);
-    const incremental = try captureUpload(allocator, data, true);
+    const incremental = try captureUpload(allocator, data, .streaming);
     defer allocator.free(incremental.shard);
 
+    const prepared = try captureUpload(allocator, data, .prepared);
+    defer allocator.free(prepared.shard);
+    try std.testing.expectEqual(whole.result, prepared.result);
+    try std.testing.expectEqualSlices(u8, whole.shard, prepared.shard);
     try std.testing.expectEqual(whole.result, incremental.result);
     try std.testing.expectEqualSlices(u8, whole.shard, incremental.shard);
     const reader = try xet.shard.Reader.init(incremental.shard);

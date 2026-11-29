@@ -4,6 +4,7 @@
 const std = @import("std");
 const module = @This();
 const builtin = @import("builtin");
+const chunker = @import("chunker.zig");
 const dedup = @import("dedup.zig");
 const hashing = @import("hash.zig");
 const shard = @import("shard.zig");
@@ -205,6 +206,22 @@ pub const Session = struct {
         try self.beginFile(&file, file_id, opts);
         defer file.deinit();
         if (input.len != 0) try file.publisher.writeLast(input);
+        return file.finish();
+    }
+
+    /// Adds one complete file chunked by the caller, preserving session packing and deduplication.
+    /// Each hash must match its bytes. The chunks must follow the configured file boundaries.
+    /// The caller may release the slices on return. An empty slice adds an empty file.
+    pub fn addChunks(
+        self: *Session,
+        file_id: FileId,
+        chunks: []const chunker.Chunk,
+        opts: storage.PackOptions,
+    ) !storage.PublishResult {
+        var file: module.File = undefined;
+        try self.beginFile(&file, file_id, opts);
+        defer file.deinit();
+        try file.publisher.writePrepared(chunks);
         return file.finish();
     }
 
@@ -509,4 +526,20 @@ test "finish refuses to publish when a worker fails while it drains" {
     try std.testing.expectError(error.OperationFailed, session.finish());
     try std.testing.expect(hook.fired);
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
+}
+
+test "invalid prepared chunks release the file and an empty manifest is valid" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var session = Session.init(a, destination.store(), .{});
+    defer session.deinit();
+    try std.testing.expectError(error.InvalidChunkSize, session.addChunks(0, &.{
+        .{ .hash = hashing.data("abc"), .data = "abc" },
+        .{ .hash = hashing.data(""), .data = "" },
+    }, .{}));
+    const empty = try session.addChunks(1, &.{}, .{});
+    const streamed = try session.addFile(2, "", .{});
+    try std.testing.expectEqual(streamed, empty);
 }

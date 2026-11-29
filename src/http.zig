@@ -186,6 +186,8 @@ pub const Client = struct {
         writer: *std.Io.Writer,
         /// Optional per-output chunk list with the same contract as DownloadOptions.chunks
         chunks: ?*std.ArrayList(hashing.Node) = null,
+        /// Optional size hint used only for scheduling concurrent whole-file downloads
+        size: ?u64 = null,
     };
 
     /// Downloads whole files in order
@@ -201,12 +203,19 @@ pub const Client = struct {
     }
 
     /// Downloads whole files with up to `max_batches` batches at once
+    /// Size hints let large files run independently while consecutive equal IDs share a batch
     /// The writers and chunk lists must be independent and the client allocator thread-safe
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
         if (max_batches == 0) return error.InvalidConcurrency;
-        if (max_batches == 1 or outputs.len <= DownloadBatch.limit) return self.downloadMany(outputs);
+        if (max_batches == 1 or DownloadBatch.nextBatchSize(outputs) == outputs.len)
+            return self.downloadMany(outputs);
         const Completion = union(enum) { batch: anyerror!void };
-        const window = @min(max_batches, 1 + (outputs.len - 1) / DownloadBatch.limit);
+        var batches: usize = 0;
+        var uncounted = outputs;
+        while (uncounted.len != 0 and batches < max_batches) : (batches += 1) {
+            uncounted = uncounted[DownloadBatch.nextBatchSize(uncounted)..];
+        }
+        const window = batches;
         const slots = try self.allocator.alloc(Completion, window);
         defer self.allocator.free(slots);
         var jobs = std.Io.Select(Completion).init(self.http_client.io, slots);
@@ -215,7 +224,7 @@ pub const Client = struct {
         var pending: usize = 0;
         while (remaining.len != 0 or pending != 0) {
             while (pending < window and remaining.len != 0) {
-                const count = @min(remaining.len, DownloadBatch.limit);
+                const count = DownloadBatch.nextBatchSize(remaining);
                 const args = .{ self, remaining[0..count] };
                 jobs.concurrent(.batch, DownloadBatch.run, args) catch jobs.async(.batch, DownloadBatch.run, args);
                 remaining = remaining[count..];
@@ -473,6 +482,19 @@ pub const Client = struct {
 const DownloadBatch = struct {
     const limit = 8;
     const max_bytes = 8 * 1024 * 1024;
+
+    fn nextBatchSize(outputs: []const Client.Output) usize {
+        const batch = outputs[0..@min(outputs.len, limit)];
+        for (batch, 0..) |output, i| {
+            if ((output.size orelse 0) >= verify.parallel_threshold) {
+                if (i != 0) return i;
+                var n: usize = 1;
+                while (n < batch.len and hashing.eql(output.id, batch[n].id)) n += 1;
+                return n;
+            }
+        }
+        return batch.len;
+    }
 
     fn run(client: *Client, outputs: []const Client.Output) !void {
         if (outputs.len == 1) {
@@ -859,6 +881,16 @@ pub const UploadSession = struct {
         var file: UploadFile = .{ .session = self, .publisher = undefined, .id = id };
         try self.packing.beginInto(&file.publisher, opts, null);
         return file;
+    }
+
+    /// Adds one complete file chunked by the caller, preserving session packing and deduplication.
+    /// Each hash must match its bytes. The chunks must follow the configured file boundaries.
+    /// The caller may release the slices on return. An empty slice adds an empty file.
+    pub fn addChunks(self: *UploadSession, chunks: []const chunker.Chunk) !storage.PublishResult {
+        var file = try self.beginFile();
+        defer file.deinit();
+        try file.publisher.writePrepared(chunks);
+        return file.finish();
     }
 
     /// Adds a whole file from a reader
@@ -1719,4 +1751,15 @@ test "cached shards are scoped to an origin and corrupt hints are skipped" {
     try tmp.dir.writeFile(io, .{ .sub_path = &path, .data = &hashing.zero });
     try loadHints(tmp.dir, io, "cas-a", &index);
     try std.testing.expectEqual(@as(usize, 1), index.global.shards.items.len);
+}
+
+test "size hints keep small outputs batched and duplicate large files together" {
+    const small: Client.Output = .{ .id = hashing.data("small"), .writer = undefined };
+    const a: Client.Output = .{ .id = hashing.data("a"), .writer = undefined, .size = verify.parallel_threshold };
+    const b: Client.Output = .{ .id = hashing.data("b"), .writer = undefined, .size = verify.parallel_threshold };
+    try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ small, small, a }));
+    try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ a, a, b }));
+    try std.testing.expectEqual(@as(usize, 1), DownloadBatch.nextBatchSize(&.{ a, b }));
+    const many: [DownloadBatch.limit + 1]Client.Output = @splat(small);
+    try std.testing.expectEqual(DownloadBatch.limit, DownloadBatch.nextBatchSize(&many));
 }

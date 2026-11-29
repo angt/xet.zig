@@ -1211,6 +1211,26 @@ pub const Publisher = struct {
         return self.writeInput(input, self.opts.strategy == null);
     }
 
+    /// Accepts trusted, complete chunks of one file, borrowing their bytes only during this call.
+    /// The caller guarantees matching hashes and boundaries for the chosen chunking strategy.
+    /// A preceding byte-stream write must end on a chunk boundary.
+    pub fn writePrepared(self: *Publisher, chunks: []const chunker.Chunk) !void {
+        if (self.failed) return error.WriteFailed;
+        if (self.finished) return error.AlreadyFinished;
+        if (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending) return error.InvalidChunkBoundary;
+        self.enter();
+        defer self.leave();
+        errdefer self.abort();
+        for (chunks) |chunk| {
+            if (chunk.data.len == 0 or chunk.data.len > constants.max_chunk_size) return error.InvalidChunkSize;
+            if (self.has_complete_sha256) self.file_sha256.update(chunk.data);
+            try self.queueChunk(chunk, true);
+            try self.requireLive();
+        }
+        try self.processPending();
+        try self.requireLive();
+    }
+
     fn writeInput(self: *Publisher, input: []const u8, final: bool) !void {
         if (self.failed) return error.WriteFailed;
         if (self.finished) return error.AlreadyFinished;
@@ -2262,6 +2282,24 @@ fn checkReusePendingOverflow(
         const chunk = publisher.pending_chunks[(pending_head_before + index) % dedup_window];
         try std.testing.expectEqualSlices(u8, expected, chunk.data);
     }
+}
+
+test "prepared chunks cannot overtake a partial stream write" {
+    const a = std.testing.allocator;
+    var destination = @import("test_support").MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var publisher = try Publisher.init(a, destination.store(), .{});
+    defer publisher.deinit();
+    try publisher.write("ab");
+    try std.testing.expectError(error.InvalidChunkBoundary, publisher.writePrepared(&.{
+        .{ .data = "cd", .hash = hashing.data("cd") },
+    }));
+    try publisher.write("cd");
+    const actual = try publisher.finish();
+    var whole = try Publisher.init(a, destination.store(), .{});
+    defer whole.deinit();
+    try whole.writeLast("abcd");
+    try std.testing.expectEqual(try whole.finish(), actual);
 }
 
 test "reuse preflight preserves a short buffered tail" {
