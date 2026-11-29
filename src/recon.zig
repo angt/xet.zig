@@ -582,14 +582,15 @@ const ChunkVerifier = struct {
             if (self.pending.items.len > expected.size) return error.SizeMismatch;
             const needed = expected.size - self.pending.items.len;
             const count = @min(needed, remaining.len);
-            try self.pending.appendSlice(self.allocator, remaining[0..count]);
+            const part = remaining[0..count];
             remaining = remaining[count..];
-            if (self.pending.items.len != expected.size) continue;
-            if (!hashing.eql(
-                hashing.data(self.pending.items),
-                expected.hash,
-            )) return error.HashMismatch;
-            if (self.output) |sink| try sink.writeAll(self.pending.items);
+            const chunk = if (count == expected.size) part else buffered: {
+                try self.pending.appendSlice(self.allocator, part);
+                if (self.pending.items.len != expected.size) continue;
+                break :buffered self.pending.items;
+            };
+            if (!hashing.eql(hashing.data(chunk), expected.hash)) return error.HashMismatch;
+            if (self.output) |sink| try sink.writeAll(chunk);
             self.pending.clearRetainingCapacity();
             self.index += 1;
         }
@@ -2010,8 +2011,8 @@ test "range writer consumes every splat repetition once" {
     try std.testing.expectEqualStrings("bcdabcdab", output.buffered());
 }
 
-test "chunk verifier consumes every splat repetition once" {
-    const allocator = std.testing.allocator;
+test "chunk verifier consumes complete splat chunks without staging" {
+    const allocator = std.testing.failing_allocator;
     const expected = [_]ExpectedChunk{
         .{ .hash = hashing.data("abc"), .size = 3 },
         .{ .hash = hashing.data("abc"), .size = 3 },

@@ -10,7 +10,7 @@ const storage = @import("store.zig");
 const stream = @import("stream.zig");
 const xorb = @import("xorb.zig");
 
-const UploadCompletion = union(enum) { result: ?*UploadTask };
+const UploadCompletion = union(enum) { result: *UploadTask };
 const TermCompletion = union(enum) { result: ?*TermTask };
 
 /// Copies up to `window` in-flight Xorbs and requires a thread-safe allocator and store
@@ -18,7 +18,9 @@ pub const UploadStore = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     downstream: storage.Store,
-    tasks: []UploadCompletion,
+    completions: []UploadCompletion,
+    pool: []UploadTask,
+    free_head: ?*UploadTask = null,
     select: std.Io.Select(UploadCompletion),
     in_flight: usize = 0,
     first_error: ?anyerror = null,
@@ -30,22 +32,30 @@ pub const UploadStore = struct {
         window: usize,
     ) !UploadStore {
         if (window == 0) return error.InvalidConcurrency;
-        const tasks = try allocator.alloc(UploadCompletion, window);
-        @memset(tasks, .{ .result = null });
+        const completions = try allocator.alloc(UploadCompletion, window);
+        errdefer allocator.free(completions);
+        const pool = try allocator.alloc(UploadTask, window);
+        var free_head: ?*UploadTask = null;
+        for (pool) |*task| {
+            task.* = .{ .next_free = free_head };
+            free_head = task;
+        }
         return .{
             .allocator = allocator,
             .io = io,
             .downstream = downstream,
-            .tasks = tasks,
-            .select = .init(io, tasks),
+            .completions = completions,
+            .pool = pool,
+            .free_head = free_head,
+            .select = .init(io, completions),
         };
     }
 
     pub fn deinit(self: *UploadStore) void {
-        while (self.select.cancel()) |completed| {
-            if (completed.result) |task| task.deinit(self.allocator);
-        }
-        self.allocator.free(self.tasks);
+        self.select.cancelDiscard();
+        for (self.pool) |*task| task.releaseBuffer(self.allocator);
+        self.allocator.free(self.pool);
+        self.allocator.free(self.completions);
     }
 
     pub fn store(self: *UploadStore) storage.Store {
@@ -59,60 +69,62 @@ pub const UploadStore = struct {
             return self.downstream.put(object);
         }
         if (self.first_error) |err| return err;
-        if (self.in_flight == self.tasks.len) {
+        if (self.in_flight == self.pool.len) {
             try self.awaitOne();
             if (self.first_error) |err| return err;
         }
-        const task = try self.allocator.create(UploadTask);
-        errdefer self.allocator.destroy(task);
-        task.* = .{
-            .parent = self,
-            .data = try self.allocator.dupe(u8, object.data),
-            .hash = object.hash,
-            .raw_size = object.raw_size,
-        };
+        const task = self.free_head.?;
+        var staged = object;
+        staged.data = try task.copyData(self.allocator, object.data);
+        self.free_head = task.next_free;
         self.in_flight += 1;
-        self.select.concurrent(.result, upload, .{task}) catch |err| switch (err) {
-            error.ConcurrencyUnavailable => self.select.async(.result, upload, .{task}),
+        self.select.concurrent(.result, upload, .{ self.downstream, task, staged }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => self.select.async(.result, upload, .{ self.downstream, task, staged }),
         };
     }
 
-    fn upload(task: *UploadTask) ?*UploadTask {
-        const self = task.parent;
-        self.downstream.put(.{
-            .kind = .xorb,
-            .hash = task.hash,
-            .data = task.data,
-            .raw_size = task.raw_size,
-        }) catch |err| {
-            task.err = err;
-        };
+    fn upload(downstream: storage.Store, task: *UploadTask, object: storage.Object) *UploadTask {
+        task.err = if (downstream.put(object)) null else |err| err;
         return task;
     }
 
     fn awaitOne(self: *UploadStore) !void {
-        const task = (try self.select.await()).result.?;
+        const task = (try self.select.await()).result;
         if (self.first_error == null) self.first_error = task.err;
-        task.deinit(self.allocator);
+        task.next_free = self.free_head;
+        self.free_head = task;
         self.in_flight -= 1;
     }
 
     pub fn finish(self: *UploadStore) !void {
         while (self.in_flight != 0) try self.awaitOne();
+        for (self.pool) |*task| task.releaseBuffer(self.allocator);
         if (self.first_error) |err| return err;
     }
 };
 
 const UploadTask = struct {
-    parent: *UploadStore,
-    data: []u8,
-    hash: hashing.Hash,
-    raw_size: u64,
+    buffer: []u8 = &.{},
+    next_free: ?*UploadTask,
     err: ?anyerror = null,
 
-    fn deinit(self: *UploadTask, allocator: std.mem.Allocator) void {
-        allocator.free(self.data);
-        allocator.destroy(self);
+    fn copyData(self: *UploadTask, allocator: std.mem.Allocator, bytes: []const u8) ![]const u8 {
+        if (self.buffer.len < bytes.len) {
+            if (allocator.resize(self.buffer, bytes.len)) {
+                self.buffer.len = bytes.len;
+            } else {
+                self.releaseBuffer(allocator);
+                self.buffer = try allocator.alloc(u8, bytes.len);
+            }
+        }
+        const dst = self.buffer[0..bytes.len];
+        @memcpy(dst, bytes);
+        return dst;
+    }
+
+    fn releaseBuffer(self: *UploadTask, allocator: std.mem.Allocator) void {
+        allocator.free(self.buffer);
+        self.buffer = &.{};
     }
 };
 
@@ -1518,6 +1530,39 @@ test "whole empty files still verify their file hash" {
     ));
     try std.testing.expectEqual(@as(usize, 0), source.opens.load(.monotonic));
     try std.testing.expectEqualStrings("", source.output.items);
+}
+
+test "upload slots survive allocation failure and release staging at finish" {
+    const Receiver = struct {
+        count: usize = 0,
+
+        fn put(raw: *anyopaque, item: storage.Object) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (!std.mem.eql(u8, item.data, "xorb")) return error.BadPayload;
+            self.count += 1;
+        }
+    };
+    var receiver = Receiver{};
+    var tracked = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var uploader = try UploadStore.init(tracked.allocator(), std.testing.io, .{
+        .context = &receiver,
+        .put_fn = Receiver.put,
+    }, 1);
+    defer uploader.deinit();
+    const metadata_bytes = tracked.allocated_bytes;
+    const item = storage.Object{ .kind = .xorb, .hash = hashing.zero, .data = "xorb", .raw_size = 4 };
+    for (0..2) |_| {
+        tracked.fail_index = tracked.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, uploader.store().put(item));
+        tracked.fail_index = std.math.maxInt(usize);
+        try uploader.store().put(item);
+        // The second object of the same size can reuse the completed slot.
+        tracked.fail_index = tracked.alloc_index;
+        try uploader.store().put(item);
+        try uploader.finish();
+        try std.testing.expectEqual(metadata_bytes, tracked.allocated_bytes - tracked.freed_bytes);
+    }
+    try std.testing.expectEqual(@as(usize, 4), receiver.count);
 }
 
 test "upload errors drain outstanding tasks before finish returns" {

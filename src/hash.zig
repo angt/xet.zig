@@ -94,14 +94,18 @@ fn nextCut(nodes: []const Node) usize {
 fn merge(nodes: []const Node) Node {
     std.debug.assert(nodes.len <= 9);
     var buffer: [9 * 88]u8 = undefined;
-    var stream = std.Io.Writer.fixed(&buffer);
+    var pos: usize = 0;
     var total: u64 = 0;
     for (nodes) |node| {
-        const hex = toHex(node.hash);
-        stream.print("{s} : {d}\n", .{ hex, node.size }) catch unreachable;
+        buffer[pos..][0..64].* = toHex(node.hash);
+        buffer[pos + 64 ..][0..3].* = " : ".*;
+        pos += 67;
+        pos += std.fmt.printInt(buffer[pos..], node.size, 10, .lower, .{});
+        buffer[pos] = '\n';
+        pos += 1;
         total += node.size;
     }
-    return .{ .hash = internal(stream.buffered()), .size = total };
+    return .{ .hash = internal(buffer[0..pos]), .size = total };
 }
 
 /// Aggregate chunk nodes using Xet's content-defined Merkle tree
@@ -248,6 +252,14 @@ test "verification hashes nodes without converting them" {
     };
     const hashes = [_]Hash{ nodes[0].hash, nodes[1].hash };
     try std.testing.expectEqual(verification(&hashes), verificationNodes(&nodes));
+}
+
+test "Merkle nodes serialize zero and full-width sizes" {
+    const h = data("chunk");
+    const nodes = [_]Node{ .{ .hash = h, .size = 0 }, .{ .hash = h, .size = std.math.maxInt(u64) } };
+    var buf: [2 * 88]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "{s} : 0\n{s} : 18446744073709551615\n", .{ toHex(h), toHex(h) });
+    try std.testing.expectEqual(internal(text), merge(&nodes).hash);
 }
 
 test "Rust Merkle reference vectors" {

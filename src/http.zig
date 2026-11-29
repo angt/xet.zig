@@ -713,6 +713,8 @@ pub const UploadSession = struct {
     opts: storage.PackOptions,
     /// Probe the first chunk per file or per session in addition to the usual hash sample.
     first_chunk_probe: enum { per_file, per_session } = .per_file,
+    /// Maximum in-flight Xorbs. Set before the first file. One uploads synchronously.
+    upload_window: usize = 2,
     read_buffer: []u8 = &.{},
     global: GlobalDedup,
     packing: storage.Packing,
@@ -727,12 +729,12 @@ pub const UploadSession = struct {
     fn putData(raw: *anyopaque, item: storage.Object) !void {
         const self: *UploadSession = @ptrCast(@alignCast(raw));
         if (self.pending == null) {
-            if (item.data.len < 4 * 1024 * 1024) return self.client.store().put(item);
+            if (self.upload_window == 1 or item.data.len < 4 * 1024 * 1024) return self.client.store().put(item);
             self.pending = try concurrent.UploadStore.init(
                 self.allocator,
                 self.client.http_client.io,
                 self.client.store(),
-                2,
+                self.upload_window,
             );
         }
         try self.pending.?.store().put(item);
@@ -755,6 +757,7 @@ pub const UploadSession = struct {
         if (self.active_file_id != null) return error.FileAlreadyActive;
         const id = self.next_file_id;
         self.next_file_id +%= 1;
+        if (self.upload_window == 0) return error.InvalidConcurrency;
         // The claim precedes the publisher, since a strategy reset can re-enter this session
         self.active_file_id = id;
         errdefer self.active_file_id = null;
@@ -1326,6 +1329,19 @@ test "parsePlan releases terms locations and URLs after final validation failure
         null,
         1,
     ));
+}
+
+test "an invalid upload window leaves the session available for a file" {
+    const a = std.testing.allocator;
+    var client = try Client.init(a, std.testing.io, "http://localhost", "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    session.upload_window = 0;
+    try std.testing.expectError(error.InvalidConcurrency, session.beginFile());
+    session.upload_window = 1;
+    var file = try session.beginFile();
+    defer file.deinit();
 }
 
 const empty_plan_json =

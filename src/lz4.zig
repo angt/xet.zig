@@ -83,7 +83,6 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
     var out_pos: usize = 0;
     var anchor: usize = 0;
     var pos: usize = 0;
-    var search: usize = 0;
     while (pos + match_end_padding <= input.len) {
         const word = std.mem.readInt(u32, input[pos..][0..4], .little);
         const slot: usize = @intCast((word *% 2654435761) >> 19);
@@ -98,7 +97,7 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
             input[prev..][0..4],
             .little,
         ) != word) {
-            pos += 1 + ((pos - search) >> 6);
+            pos += 1 + ((pos - anchor) >> 6);
             continue;
         }
         while (pos > anchor and prev != 0 and input[prev - 1] == input[pos - 1]) {
@@ -124,7 +123,6 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
         })) return null;
         pos += len;
         anchor = pos;
-        search = pos;
     }
     if (!writeSeq(dst, &out_pos, input[anchor..], null)) return null;
     return out_pos;
@@ -135,6 +133,7 @@ fn decodeBlock(
     dst: []u8,
     dst_pos: *usize,
     history: usize,
+    separate_buffers: bool,
 ) !void {
     var pos: usize = 0;
     var out = dst_pos.*;
@@ -144,7 +143,25 @@ fn decodeBlock(
         const token = src[pos];
         pos += 1;
 
-        const lit_len = try readLen(src, &pos, token >> 4);
+        const literal_code: usize = token >> 4;
+        const match_code: usize = token & 0x0f;
+        // Up to 14 literals and their two-byte offset fit in 16 input bytes.
+        // Two 16-byte stores cover the literals and a match of at most 16 bytes.
+        if (separate_buffers and literal_code < 15 and match_code <= 12 and
+            src.len - pos >= 16 and dst.len - out >= 32)
+        {
+            const match_start = out + literal_code;
+            const offset = std.mem.readInt(u16, src[pos + literal_code ..][0..2], .little);
+            if (offset >= 16 and offset <= match_start - history) {
+                @memcpy(dst[out..][0..16], src[pos..][0..16]);
+                @memcpy(dst[match_start..][0..16], dst[match_start - offset ..][0..16]);
+                pos += literal_code + 2;
+                out = match_start + match_code + 4;
+                continue;
+            }
+        }
+
+        const lit_len = try readLen(src, &pos, literal_code);
         const too_long = lit_len > src.len - pos or
             lit_len > dst.len - out;
         if (too_long) {
@@ -154,7 +171,7 @@ fn decodeBlock(
         pos += lit_len;
         out += lit_len;
         if (pos == src.len) {
-            if (token & 0x0f != 0) return error.InvalidFrame;
+            if (match_code != 0) return error.InvalidFrame;
             return;
         }
         if (src.len - pos < 2) return error.InvalidFrame;
@@ -162,7 +179,7 @@ fn decodeBlock(
         const offset = std.mem.readInt(u16, src[pos..][0..2], .little);
         pos += 2;
         if (offset == 0 or offset > out - history) return error.InvalidFrame;
-        const short_len = try readLen(src, &pos, token & 0x0f);
+        const short_len = try readLen(src, &pos, match_code);
         const match_len = std.math.add(usize, short_len, 4) catch
             return error.InvalidFrame;
         if (match_len > dst.len - out) return error.InvalidFrame;
@@ -220,6 +237,14 @@ pub fn decompressInto(input: []const u8, output: []u8) Error!void {
         if (declared_size != expected_size) return error.InvalidSize;
     }
 
+    // A widened store could overwrite an unread token when the caller shares storage.
+    const src_addr = @intFromPtr(input.ptr);
+    const dst_addr = @intFromPtr(output.ptr);
+    const separate_buffers = if (src_addr <= dst_addr)
+        dst_addr - src_addr >= input.len
+    else
+        src_addr - dst_addr >= output.len;
+
     var output_position: usize = 0;
     var position: usize = 4 + descriptor_length + 1;
     const independent = flags & 0x20 != 0;
@@ -248,7 +273,7 @@ pub fn decompressInto(input: []const u8, output: []u8) Error!void {
             @memcpy(output[output_position..][0..size], block);
             output_position += size;
         } else {
-            try decodeBlock(block, output, &output_position, history_start);
+            try decodeBlock(block, output, &output_position, history_start, separate_buffers);
         }
     }
 
@@ -354,6 +379,43 @@ pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return output.toOwnedSlice(allocator);
 }
 
+test "encoder catches a repeated byte immediately after a match" {
+    const input = "abcz_abczzzzzzzz12345";
+    var scratch: Scratch = .{};
+    var encoded: [input.len]u8 = undefined;
+    const n = encodeBlock(&scratch, input, &encoded) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(n <= 17);
+    var decoded: [input.len]u8 = undefined;
+    var out: usize = 0;
+    try decodeBlock(encoded[0..n], &decoded, &out, 0, true);
+    try std.testing.expectEqualStrings(input, decoded[0..out]);
+}
+
+test "short copies preserve unread tokens in shared decode storage" {
+    const prefix = "abcdefghijklmnop";
+    const digits = "0123456789ab";
+    const tail = "hello world";
+    const expected = prefix ++ prefix ++ prefix ++ "qbcde" ++ digits ++ "bbbb" ++ tail;
+
+    var storage: [95]u8 = undefined;
+    const frame = storage[28..];
+    @memcpy(frame[0..7], "\x04\x22\x4d\x18\x60\x40\x82"); // Independent 64 KiB blocks.
+    const block = frame[11..];
+    var len: usize = 0;
+    try std.testing.expect(writeSeq(block, &len, prefix, .{ .offset = 16, .len = 32 }));
+    try std.testing.expect(writeSeq(block, &len, "q", .{ .offset = 16, .len = 4 }));
+    try std.testing.expect(writeSeq(block, &len, digits, .{ .offset = 1, .len = 4 }));
+    try std.testing.expect(writeSeq(block, &len, tail, null));
+    std.mem.writeInt(u32, frame[7..11], @intCast(len), .little);
+    @memset(block[len..][0..4], 0);
+
+    // Widening the literal "q" overwrites its offset at 62. Widening its match
+    // overwrites the next token at 64. The exact copies can share this storage.
+    const output = storage[0..expected.len];
+    try decompressInto(frame[0 .. 11 + len + 4], output);
+    try std.testing.expectEqualStrings(expected, output);
+}
+
 test "block decoder handles non-overlapping and repeating matches" {
     const allocator = std.testing.allocator;
     var prefix: [128]u8 = undefined;
@@ -375,9 +437,15 @@ test "block decoder handles non-overlapping and repeating matches" {
             const decoded = try allocator.alloc(u8, expected.len);
             defer allocator.free(decoded);
             var decoded_length: usize = 0;
-            try decodeBlock(encoded_buf[0..encoded_len], decoded, &decoded_length, 0);
+            try decodeBlock(encoded_buf[0..encoded_len], decoded, &decoded_length, 0, true);
             try std.testing.expectEqual(decoded.len, decoded_length);
             try std.testing.expectEqualSlices(u8, expected, decoded);
+
+            const padded = try allocator.alloc(u8, expected.len + 16);
+            defer allocator.free(padded);
+            decoded_length = 0;
+            try decodeBlock(encoded_buf[0..encoded_len], padded, &decoded_length, 0, true);
+            try std.testing.expectEqualSlices(u8, expected, padded[0..decoded_length]);
         }
     }
 }

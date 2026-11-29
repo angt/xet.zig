@@ -123,9 +123,16 @@ pub const ShardIndex = struct {
         if (hashes.len <= minimum) return null;
         var best: ?Located = null;
         var count = minimum;
+        var last_key: hashing.Hash = hashing.zero;
+        var last_target: hashing.Hash = hashes[0];
         var it = std.mem.reverseIterator(self.shards.items);
         while (it.next()) |item| {
-            const candidate = findInShard(item, hashes) orelse continue;
+            const key = item.reader.footer.chunk_hash_key;
+            if (!hashing.eql(key, last_key)) {
+                last_key = key;
+                last_target = keyed(key, hashes[0]);
+            }
+            const candidate = findInShard(item, hashes, last_target) orelse continue;
             if (candidate.count <= count) continue;
             best = candidate;
             count = candidate.count;
@@ -139,10 +146,25 @@ pub fn eligible(chunk_hash: hashing.Hash) bool {
     return std.mem.readInt(u64, chunk_hash[24..32], .little) % 1024 == 0;
 }
 
+const HashContext = struct {
+    pub fn hash(_: @This(), key: hashing.Hash) u64 {
+        return hashing.truncated(key);
+    }
+
+    pub fn eql(_: @This(), a: hashing.Hash, b: hashing.Hash) bool {
+        return hashing.eql(a, b);
+    }
+};
+
 /// Local metadata uses raw hashes while global shards retain their HMAC keys
 pub const SessionIndex = struct {
     allocator: std.mem.Allocator,
-    entries: std.AutoHashMapUnmanaged(hashing.Hash, *const Chunk) = .empty,
+    entries: std.HashMapUnmanaged(
+        hashing.Hash,
+        *const Chunk,
+        HashContext,
+        std.hash_map.default_max_load_percentage,
+    ) = .empty,
     xorbs: std.ArrayList(Xorb) = .empty,
     global: ShardIndex = .{},
 
@@ -282,9 +304,8 @@ const Located = struct {
     }
 };
 
-fn findInShard(item: ShardIndex.Shard, hashes: []const hashing.Hash) ?Located {
+fn findInShard(item: ShardIndex.Shard, hashes: []const hashing.Hash, target: hashing.Hash) ?Located {
     const reader = item.reader;
-    const target = keyed(reader.footer.chunk_hash_key, hashes[0]);
     if (item.lookup.len != 0 or reader.footer.chunk_lookup_offset != reader.footer.footer_offset) {
         var best: ?Located = null;
         var lookup = if (item.lookup.len != 0)
@@ -430,6 +451,18 @@ fn expectSessionChunk(
     try std.testing.expectEqual(hashing.data(xorb_name), match.xorb_hash);
     try std.testing.expectEqual(@as(usize, 1), match.nodes.len);
     try std.testing.expectEqual(size, match.nodes[0].size);
+}
+
+test "session index distinguishes chunks with the same hash prefix" {
+    var session = SessionIndex.init(std.testing.allocator);
+    defer session.deinit();
+    const a = hashing.data("a");
+    var b = a;
+    b[31] ^= 1;
+    try addSessionXorb(&session, "first", &.{.{ .hash = a, .byte_range_start = 0, .unpacked_segment_bytes = 1 }});
+    try addSessionXorb(&session, "second", &.{.{ .hash = b, .byte_range_start = 0, .unpacked_segment_bytes = 1 }});
+    try expectSessionChunk(&session, a, "first", 1);
+    try expectSessionChunk(&session, b, "second", 1);
 }
 
 test "session picks the longest occurrence within and across Xorbs and cached shards" {
@@ -584,6 +617,10 @@ test "global shard lookup honors HMAC keys and contiguous runs" {
     var index: ShardIndex = .{};
     defer index.deinit(allocator);
     try std.testing.expect(try index.addOwned(allocator, bytes, 0));
+    // The newer shard uses a different key for its lookup.
+    const other = try allocator.dupe(u8, bytes);
+    @memcpy(other[footer_start + 72 ..][0..32], &hashing.data("other key"));
+    try std.testing.expect(try index.addOwned(allocator, other, 0));
     var match = (try index.find(allocator, &chunk_hashes)).?;
     defer match.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), match.nodes.len);

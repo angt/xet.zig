@@ -18,16 +18,16 @@ const Candidates = struct {
         for (input[start -| 64..start]) |b| hash = hash *% 2 +% constants.gear_table[b];
         var i = start;
         while (i < end) {
-            const group_end = @min(i + 32, end);
             const byte = input[i];
-            // For a uniform run the rolling state stabilizes at -Gear[byte].
-            if (group_end - i == 32 and hash == 0 -% constants.gear_table[byte] and hash & constants.gear_mask != 0) {
-                const run: @Vector(32, u8) = input[i..][0..32].*;
-                if (@reduce(.And, run == @as(@Vector(32, u8), @splat(byte)))) {
-                    i = group_end;
-                    continue;
+            // Once stable, a uniform run with no cut can be skipped a vector at a time.
+            if (hash == 0 -% constants.gear_table[byte] and hash & constants.gear_mask != 0) {
+                const repeated: @Vector(32, u8) = @splat(byte);
+                while (end - i >= 32) : (i += 32) {
+                    const run: @Vector(32, u8) = input[i..][0..32].*;
+                    if (!@reduce(.And, run == repeated)) break;
                 }
             }
+            const group_end = @min(i + 32, end);
             while (i < group_end) : (i += 1) {
                 hash = hash *% 2 +% constants.gear_table[input[i]];
                 if (hash & constants.gear_mask == 0) {
