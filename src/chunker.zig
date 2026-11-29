@@ -202,6 +202,13 @@ pub const Chunker = struct {
     }
 };
 
+/// Returns whether these bytes end at the first canonical chunk boundary.
+pub fn isCompleteChunk(input: []const u8) bool {
+    if (input.len < constants.min_chunk_size or input.len > constants.max_chunk_size) return false;
+    var current = Chunker.init();
+    return current.findDefault(input) == input.len;
+}
+
 /// Splits a complete buffer into chunks
 /// The returned slices borrow `input`
 pub fn chunkBuffer(allocator: std.mem.Allocator, input: []const u8) ![]Chunk {

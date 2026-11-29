@@ -8,6 +8,9 @@ const chunker = @import("chunker.zig");
 /// Input size above which chunk hashing runs on several cores
 pub const parallel_threshold = 4 * 1024 * 1024;
 
+/// Number of decoded frames verified in one group
+pub const frame_group = 16;
+
 /// Recomputes a complete file identity and optionally forwards the bytes
 /// Write bytes with `update` or through the embedded writer, then call `finish`
 pub const Verifier = struct {
@@ -96,6 +99,43 @@ pub const Verifier = struct {
         var it = chunker.Iterator{ .input = input, .io = io };
         while (try it.next(&self.chunker, self.allocator)) |chunk|
             try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+    }
+
+    fn hashFrames(input: []const u8, ends: []const u64, start: usize, nodes: []hashing.Node) void {
+        var begin: usize = if (start == 0) 0 else @intCast(ends[start - 1]);
+        for (nodes, ends[start..][0..nodes.len]) |*node, end| {
+            const frame = input[begin..@intCast(end)];
+            if (!chunker.isCompleteChunk(frame)) {
+                node.size = 0;
+                return;
+            }
+            node.* = .{ .hash = hashing.data(frame), .size = frame.len };
+            begin = @intCast(end);
+        }
+    }
+
+    /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
+    pub fn updateFrames(self: *Verifier, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
+        if (ends.len > frame_group or self.chunker.strategy != null or !chunker.canBatch(input.len) or
+            (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending))
+            return self.updateBatch(io, input);
+        var nodes: [frame_group]hashing.Node = undefined;
+        const frames = nodes[0..ends.len];
+        var jobs: [3]std.Io.Future(void) = undefined;
+        for (&jobs, 0..) |*job, i| {
+            const start = i * frames.len / 4;
+            job.* = io.async(hashFrames, .{ input, ends, start, frames[start .. (i + 1) * frames.len / 4] });
+        }
+        const start = 3 * frames.len / 4;
+        hashFrames(input, ends, start, frames[start..]);
+        for (&jobs) |*job| job.await(io);
+        var pos: usize = 0;
+        for (frames) |node| {
+            if (node.size == 0) break;
+            try self.addNode(node);
+            pos += @intCast(node.size);
+        }
+        if (pos < input.len) try self.updateBatch(io, input[pos..]);
     }
 
     fn write(self: *Verifier, input: []const u8) !void {
