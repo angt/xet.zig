@@ -1,3 +1,5 @@
+//! Transfer tests for the HTTP client and the stream helpers
+
 const std = @import("std");
 const xet = @import("xet");
 const support = @import("test_support");
@@ -156,7 +158,6 @@ test "upload operations own deferred payloads and deduplicate multiple files" {
     }
     try std.testing.expect(session.next() == null);
     try std.testing.expectError(error.PendingOperations, session.finish());
-    // One open Xorb spans all three files, so only its close remains to store
     try std.testing.expectEqual(@as(usize, 1), remaining_count);
     try std.testing.expectEqual(@as(usize, 0), references);
     var index = remaining_count;
@@ -202,7 +203,6 @@ test "small files pack into one xorb and reconstruct independently" {
     errdefer discardUpload(&session) catch {};
     const inputs = [_][]const u8{ "alpha", "bravo" };
     for (inputs, 0..) |input, index| _ = try session.addFile(index + 1, input, .{});
-    // The packed Xorb is still the caller's work
     try std.testing.expectEqual(@as(usize, 0), session.pending());
     try session.close();
     var stores: usize = 0;
@@ -272,7 +272,6 @@ test "the final Xorb uses the operation queue instead of the session destination
     errdefer discardUpload(&session) catch {};
 
     _ = try session.addFile(1, "alpha", .{ .compression = .none });
-    // Without an explicit close the open Xorb stays unreachable
     try std.testing.expect(session.next() == null);
     try std.testing.expectError(error.InputOpen, session.finish());
     try session.close();
@@ -312,7 +311,6 @@ test "close ends the input stream and rejects later files" {
     _ = try session.addFile(1, "alpha", .{ .compression = .none });
     try session.close();
     try uploadAll(&session, &destination);
-    // A successful close stays successful
     try session.close();
 
     var rejected: xet.upload.File = undefined;
@@ -336,9 +334,7 @@ test "close queues nothing after a worker reports failure" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
 
-    // The first file fills its one-chunk Xorb, so only its store is queued
     _ = try session.addFile(1, "alpha", .{ .compression = .none, .max_xorb_chunks = 1 });
-    // The second file's chunk stays buffered in the shared Xorb until close
     _ = try session.addFile(2, "beta", .{ .compression = .none });
     var failed = Issued{ .operation = session.next().? };
     try std.testing.expect(failed.operation.work == .store);
@@ -365,14 +361,12 @@ test "many small files route every Xorb through the caller's worker" {
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
 
-    // Each input ends in a byte that keeps the four-byte files distinct
     const count = 1000;
     var stores: usize = 0;
     var input: [4]u8 = undefined;
     for (0..count) |i| {
         std.mem.writeInt(u32, &input, @intCast(i), .little);
         _ = try session.addFile(i, &input, .{ .compression = .none });
-        // Draining as the caller goes keeps the queue bounded
         while (session.next()) |operation_value| {
             var issued = Issued{ .operation = operation_value };
             try worker.store().put(issued.operation.work.store);
@@ -391,7 +385,6 @@ test "many small files route every Xorb through the caller's worker" {
     try session.close();
     try session.finish();
 
-    // One packed Xorb for the whole run, and no Xorb bypassed the queue
     try std.testing.expectEqual(@as(usize, 1), stores);
     try std.testing.expectEqual(@as(usize, 0), destination.xorbs);
     try std.testing.expectEqual(@as(usize, 1), worker.count(.xorb));
@@ -431,7 +424,6 @@ test "deinitializing a finished file keeps the next file's upload listener" {
     var second: xet.upload.File = undefined;
     try session.beginFile(&second, 2, opts);
     try second.write("bravo");
-    // The stale handle still reaches the session's shared writer
     first.deinit();
     try second.write("charlie");
     _ = try second.finish();
@@ -531,7 +523,6 @@ test "upload supports fixed chunks and canonical defaults simultaneously" {
         session.packing.batch.plans.items[1].file.hash,
         expected_hash,
     ));
-    // Both files share one Xorb, so the second file's three chunks start at one
     try std.testing.expectEqual(
         @as(u32, 1),
         session.packing.batch.plans.items[1].file.segments[0].chunk_index_start,
@@ -826,7 +817,6 @@ test "duplicate files reference the open xorb instead of closing it" {
     try session.close();
     try session.finish();
 
-    // Every duplicate stays in the open Xorb instead of closing it
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
     for (session.packing.batch.plans.items) |plan| {
@@ -916,7 +906,6 @@ test "a repeated chunk keeps file order around a new chunk" {
     const last = try file.segment(2);
     try std.testing.expectEqual(first.xorb_hash, middle.xorb_hash);
     try std.testing.expectEqual(first.xorb_hash, last.xorb_hash);
-    // The trailing repeat names chunk zero, so the middle term keeps file order
     try std.testing.expectEqual(@as(u32, 0), first.chunk_index_start);
     try std.testing.expectEqual(@as(u32, 1), first.chunk_index_end);
     try std.testing.expectEqual(@as(u32, 1), middle.chunk_index_start);
@@ -958,7 +947,6 @@ test "a repeat splits segments inside one file" {
     const first = try file.segment(0);
     const second = try file.segment(1);
     const third = try file.segment(2);
-    // Segments must keep file order: a, then a, then b
     try std.testing.expectEqual(@as(u32, 1), first.chunk_index_end - first.chunk_index_start);
     try std.testing.expectEqual(@as(u32, 0), second.chunk_index_start);
     try std.testing.expectEqual(@as(u32, 1), second.chunk_index_end);
@@ -995,7 +983,6 @@ test "upload store failure survives cleanup with zero outstanding operations" {
         defer session.deinit();
         _ = try session.addFile(1, "aa", opts);
 
-        // The issued operation is released before the session can assert
         try std.testing.expectError(error.InjectedStoreFailure, uploadAll(&session, &destination));
         try std.testing.expectEqual(@as(usize, 1), destination.puts);
         try discardUpload(&session);
@@ -1075,7 +1062,6 @@ test "upload cancelled operations prevent metadata publication" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    // A single-chunk limit closes the Xorb and emits its store operation
     _ = try session.addFile(1, "new payload", .{ .compression = .none, .max_xorb_chunks = 1 });
     var operation = session.next().?;
     operation.deinit();
@@ -1230,7 +1216,6 @@ test "a session cannot roll the writer back under the active file" {
     defer file.deinit();
     try file.write("a");
 
-    // The live file's segment names the open Xorb's first chunk
     try std.testing.expectError(error.ActivePublisher, session.packing.writer.rollback());
     try std.testing.expectError(error.ActivePublisher, session.packing.writer.discardBuffered());
     try file.write("b");
@@ -1272,7 +1257,6 @@ test "a file aborted by its final boundary callback never reaches the shard" {
         fn next(raw: *anyopaque, _: []const u8, input: []const u8) !?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (input.len != 0) return input.len;
-            // This final boundary runs inside the publisher's own finalization
             if (!self.aborted) {
                 self.aborted = true;
                 self.file.?.publisher.abort();
@@ -1316,14 +1300,12 @@ test "the append window keeps a finished file's chunks until the plan is accepte
         .strategy = fixed.strategy(),
     };
 
-    // Finish accepts the plan, so the session commits after append, not before it
     var file: xet.upload.File = undefined;
     try session.beginFile(&file, 1, opts);
     try file.write("a");
     _ = try file.finish();
     file.deinit();
 
-    // A raw cleanup after acceptance must stop below the chunks the plan names
     try session.packing.writer.rollback();
     try session.packing.writer.discardBuffered();
     try std.testing.expectEqual(@as(u32, 1), session.packing.writer.count());
@@ -1399,7 +1381,6 @@ test "retrying a failed file finish publishes every Xorb the shard names" {
     };
     try std.testing.expect(baseline_allocations > 0);
 
-    // Every way the finish can fail must leave a retry able to publish its Xorbs
     for (0..baseline_allocations) |offset| {
         var tracker = support.TrackingAllocator{ .backing = allocator };
         defer tracker.deinit();
@@ -1420,7 +1401,6 @@ test "retrying a failed file finish publishes every Xorb the shard names" {
             file.deinit();
             if (outcome) |_| return error.TestUnexpectedFinishSuccess else |_| {}
 
-            // The retry must not inherit Xorb metadata whose store was discarded
             _ = try session.addFile(2, retried, opts);
             try uploadAll(&session, &destination);
             try session.close();
@@ -1459,18 +1439,15 @@ test "upload abandons a file that flushed a shared Xorb mid-write" {
         defer destination.deinit();
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
-        // File one leaves its only chunk buffered in the open Xorb
         _ = try session.addFile(1, "shared payload", .{ .compression = .none });
         try std.testing.expectEqual(@as(usize, 0), session.pending());
 
         var file: xet.upload.File = undefined;
         try session.beginFile(&file, 2, opts);
         try file.write(&block);
-        // Overflowing the dedup window flushed the Xorb holding file one's chunk
         try std.testing.expect(session.pending() > 0);
         file.deinit();
 
-        // Only file one's plan survives, and its Xorb is already stored
         try std.testing.expectEqual(@as(usize, 1), session.pending());
         try uploadAll(&session, &destination);
         try session.close();
@@ -1503,12 +1480,10 @@ test "a failed final Xorb write leaves nothing publishable" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    // File A's only chunk stays buffered until the session closes it
     _ = try session.addFile(1, "alpha", .{ .compression = .none });
     try std.testing.expectEqual(@as(usize, 0), session.pending());
     try session.close();
 
-    // The final Xorb is the caller's work, so its write failure is the caller's too
     destination.fail_on_put = destination.puts;
     var issued = Issued{ .operation = session.next().? };
     try std.testing.expectError(
@@ -1544,7 +1519,6 @@ fn runCommittedFlushFailure(offset: ?usize) !usize {
         var retain = true;
         defer if (retain) file.deinit();
         try file.write(inputs[1]);
-        // Finalizing the second file flushes the Xorb that holds file one's chunk
         const start = tracker.allocation_count;
         if (offset) |value| tracker.fail_at = start + value;
         if (file.finish()) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
@@ -1553,7 +1527,6 @@ fn runCommittedFlushFailure(offset: ?usize) !usize {
         tracker.fail_at = null;
         file.deinit();
 
-        // A lost flush makes close terminal, so the drain cannot start
         uploadAll(&session, &destination) catch |err| switch (err) {
             error.OperationFailed => {},
             else => return err,
@@ -1565,7 +1538,6 @@ fn runCommittedFlushFailure(offset: ?usize) !usize {
             return allocations;
         };
 
-        // Any published shard must resolve every term and reconstruct its file
         const plans = session.packing.batch.plans.items;
         try std.testing.expect(plans.len != 0 and plans.len <= inputs.len);
         const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
@@ -1728,7 +1700,6 @@ test "upload completions can run concurrently after file finalization" {
     var session = xet.upload.Session.init(allocator, destination.store.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    // One-chunk Xorbs close after every chunk, so each file emits its own store
     const opts = xet.store.PackOptions{ .compression = .none, .max_xorb_chunks = 1 };
     _ = try session.addFile(1, "first independent payload", opts);
     _ = try session.addFile(2, "second independent payload", opts);
@@ -2120,7 +2091,6 @@ test "download cursor narrows the term before selecting a transport location" {
         .unpacked_length = 6,
         .range = .{ .start = 0, .end = 3 },
     }};
-    // Each uncompressed record is an 8-byte header plus its payload
     const locations = [_]xet.recon.Location{
         .{
             .hash = object.hash,
@@ -2384,11 +2354,9 @@ test "download operations retain base handles after cursor destruction" {
     try std.testing.expect(issued == .copy);
     var fetch = (try cursor.next()).?;
     try std.testing.expect(fetch == .fetch);
-    // The copy matched past the fetch stays in the cursor's lookahead
     try std.testing.expectEqual(@as(usize, 2), base.created);
 
     cursor.deinit();
-    // Only the cursor's lookahead handle dies with it
     try std.testing.expectEqual(@as(usize, 1), base.releases);
     issued.deinit();
     pending = false;

@@ -1,4 +1,5 @@
-//! LZ4 codec for linked decode blocks and independent 64 KiB encode blocks
+//! LZ4 frames used by Xorb chunk records
+//! Encoding writes independent 64 KiB blocks, so any block can be decoded alone
 
 const std = @import("std");
 
@@ -7,6 +8,7 @@ const block_size = 64 * 1024;
 const last_literals = 5;
 const match_end_padding = 12;
 
+/// Errors a frame can report
 pub const Error = error{
     InvalidFrame,
     UnsupportedFrame,
@@ -70,7 +72,9 @@ fn readLen(src: []const u8, pos: *usize, initial: usize) !usize {
     }
 }
 
+/// Reusable match table for encoding, allocate one per encoder
 pub const Scratch = struct {
+    /// Position of the last match for each hash slot
     table: [1 << 13]u16 = undefined,
 };
 
@@ -88,7 +92,6 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
         const slot: usize = @intCast((word *% 2654435761) >> 19);
         var prev: usize = scratch.table[slot];
         scratch.table[slot] = @intCast(pos);
-        // A repeated byte matches the preceding byte, which sparse sampling can miss
         if (pos != 0 and word == std.math.rotl(u32, word, 8) and input[pos - 1] == input[pos])
             prev = pos - 1;
         if (prev == std.math.maxInt(u16) or std.mem.readInt(
@@ -144,9 +147,6 @@ fn decodeBlock(
 
         const literal_code: usize = token >> 4;
         const match_code: usize = token & 0x0f;
-        // Up to 14 literals, their two-byte offset and a short match fit two 16-byte stores
-        // The guard needs 16 readable source bytes and 32 writable destination bytes
-        // and `separate_buffers`, because each store rounds up to 16 bytes
         if (separate_buffers and literal_code < 15 and match_code <= 12 and
             src.len - pos >= 16 and dst.len - out >= 32)
         {
@@ -201,6 +201,7 @@ fn decodeBlock(
     }
 }
 
+/// Decodes a frame into a new buffer of `expected_size` bytes
 pub fn decompress(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -212,6 +213,7 @@ pub fn decompress(
     return output;
 }
 
+/// Decodes a frame into `output`, whose length must match the frame size
 pub fn decompressInto(input: []const u8, output: []u8) Error!void {
     const expected_size = output.len;
     if (input.len < 7 or std.mem.readInt(u32, input[0..4], .little) != magic)
@@ -237,7 +239,6 @@ pub fn decompressInto(input: []const u8, output: []u8) Error!void {
         if (declared_size != expected_size) return error.InvalidSize;
     }
 
-    // A widened store could overwrite an unread token when the caller shares storage
     const src_addr = @intFromPtr(input.ptr);
     const dst_addr = @intFromPtr(output.ptr);
     const separate_buffers = if (src_addr <= dst_addr)
@@ -286,6 +287,7 @@ pub fn decompressInto(input: []const u8, output: []u8) Error!void {
     if (position != input.len or output_position != output.len) return error.InvalidSize;
 }
 
+/// Encodes `input` as one frame and appends it to `output`
 pub fn compressInto(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -295,7 +297,8 @@ pub fn compressInto(
     _ = try appendFrame(allocator, input, output, scratch, false);
 }
 
-/// Leaves the output unchanged when a raw Xorb record would be no larger
+/// Encodes `input` and keeps the frame only when it is smaller
+/// Leaves `output` unchanged otherwise
 pub fn compressIfSmaller(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -320,8 +323,8 @@ fn appendFrame(
 
     var header: [15]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], magic, .little);
-    header[4] = 0x6c; // Version 1, independent blocks, content size and checksum
-    header[5] = 0x40; // 64 KiB maximum block size
+    header[4] = 0x6c;
+    header[5] = 0x40;
     std.mem.writeInt(u64, header[6..14], input.len, .little);
     header[14] = @truncate(checksum(header[4..14]) >> 8);
     output.appendSliceAssumeCapacity(&header);
@@ -369,7 +372,7 @@ fn appendFrame(
     return true;
 }
 
-/// Allocates scratch internally, use `compressInto` to supply scratch
+/// Encodes `input` into a new frame owned by the caller
 pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
@@ -399,7 +402,7 @@ test "short copies preserve unread tokens in shared decode storage" {
 
     var storage: [95]u8 = undefined;
     const frame = storage[28..];
-    @memcpy(frame[0..7], "\x04\x22\x4d\x18\x60\x40\x82"); // Independent 64 KiB blocks
+    @memcpy(frame[0..7], "\x04\x22\x4d\x18\x60\x40\x82");
     const block = frame[11..];
     var len: usize = 0;
     try std.testing.expect(writeSeq(block, &len, prefix, .{ .offset = 16, .len = 32 }));
@@ -409,9 +412,6 @@ test "short copies preserve unread tokens in shared decode storage" {
     std.mem.writeInt(u32, frame[7..11], @intCast(len), .little);
     @memset(block[len..][0..4], 0);
 
-    // A widened store of the literal q overwrites its encoded offset at index 62
-    // A widened match store overwrites the next token at index 64
-    // The exact-width copies permit this layout, so the frame can live in the output
     const output = storage[0..expected.len];
     try decompressInto(frame[0 .. 11 + len + 4], output);
     try std.testing.expectEqualStrings(expected, output);
@@ -495,8 +495,8 @@ test "every truncated frame is rejected without reading out of bounds" {
     }
     const raw = [_]u8{
         0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82,
-        1, 0, 0, 0, 0x01, // Compressed block with an invalid final token
-        0, 0, 0, 0, // End mark
+        1,    0,    0,    0,    0x01, 0,    0,
+        0,    0,
     };
     try std.testing.expectError(error.InvalidFrame, decompress(allocator, &raw, 0));
 }

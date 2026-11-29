@@ -1,4 +1,5 @@
-//! Source-independent chunk reuse and fetch planning
+//! Source independent chunk reuse and fetch planning for downloads
+//! A download either copies a chunk from a local base or fetches it from an object
 
 const module = @This();
 const std = @import("std");
@@ -6,39 +7,56 @@ const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
 const recon = @import("recon.zig");
 
+/// A chunk the caller still has to produce
 pub const TargetChunk = struct {
+    /// Position of the chunk in the file
     index: usize,
+    /// Byte offset of the chunk in the file
     offset: u64,
+    /// Expected hash of the chunk
     hash: hashing.Hash,
+    /// Expected size of the chunk
     size: u32,
 };
 
+/// A base chunk the matcher found
 /// The handle can hold a memory slice, a file range or a remote chunk reference
 pub const BaseMatch = struct {
+    /// Matcher state for this match
     context: *anyopaque,
+    /// Releases whatever the match holds
     release_fn: ?*const fn (context: *anyopaque) void = null,
 
+    /// Releases the match and leaves the value undefined
     pub fn release(self: *BaseMatch) void {
         if (self.release_fn) |release_fn| release_fn(self.context);
         self.* = undefined;
     }
 };
 
-/// A successful match transfers its handle to the caller
+/// Finds existing chunks for the chunks of a target file
 pub const Base = struct {
+    /// Caller state passed to `match_fn`
     context: *anyopaque,
+    /// Returns a match for `target`, or null when the chunk must be fetched
     match_fn: *const fn (context: *anyopaque, target: TargetChunk) anyerror!?BaseMatch,
 
+    /// Returns a match for `target`, or null when the chunk must be fetched
     pub fn match(self: Base, target: TargetChunk) !?BaseMatch {
         return self.match_fn(self.context, target);
     }
 };
 
-/// Holds the target chunk by value and owns the base match until Operation.deinit
+/// Produces one chunk from a base match
+/// Holds the target chunk by value and owns the match until `Operation.deinit`
 pub const Copy = struct {
+    /// The chunk this operation produces
     target: TargetChunk,
+    /// The base chunk this operation reads
     source: BaseMatch,
 
+    /// Checks `bytes` against the target and writes them to `sink`
+    /// Returns `error.SizeMismatch` or `error.HashMismatch` on bad input
     pub fn write(self: Copy, bytes: []const u8, sink: *std.Io.Writer) !void {
         if (bytes.len != self.target.size) return error.SizeMismatch;
         if (!hashing.eql(hashing.data(bytes), self.target.hash)) return error.HashMismatch;
@@ -46,22 +64,27 @@ pub const Copy = struct {
     }
 };
 
-/// Holds its term and location by value. The expected chunks and URL bytes are borrowed.
+/// Produces one run of chunks from an object
+/// Holds its term and location by value, and borrows the expected chunks and URL bytes
 pub const Fetch = struct {
+    /// Byte offset of the run in the file
     offset: u64,
+    /// Chunks this run must produce
     expected_chunks: []const recon.ExpectedChunk,
+    /// The single term this run reads
     terms: [1]recon.Term,
+    /// Where the term can be read from
     locations: [1]recon.Location,
 
-    /// A worker can refine an issued fetch after an asynchronous metadata lookup.
-    /// The location must cover this term and its URL must outlive the read.
+    /// Replaces the location after an asynchronous metadata lookup
+    /// The location must cover the term and its URL must outlive the read
     pub fn useLocation(self: *Fetch, location: recon.Location) !void {
         try recon.checkLocation(&.{location}, self.terms[0]);
         self.locations[0] = location;
     }
 
-    /// Decodes this operation and verifies each chunk against the expected hashes
-    /// Only an emitted fetch needs a transport location
+    /// Decodes the run and verifies each chunk against its expected hash
+    /// Only an issued fetch needs a transport location
     pub fn write(
         self: *Fetch,
         allocator: std.mem.Allocator,
@@ -72,7 +95,7 @@ pub const Fetch = struct {
         return recon.consumeVerified(allocator, &target, opener, self.expected_chunks, sink);
     }
 
-    /// The returned plan borrows this Fetch and its target metadata
+    /// Returns a plan that borrows this fetch and its target metadata
     pub fn plan(self: *Fetch) recon.Plan {
         return .{
             .terms = &self.terms,
@@ -81,10 +104,14 @@ pub const Fetch = struct {
     }
 };
 
+/// One step of a download program
 pub const Operation = union(enum) {
+    /// Produce a chunk from a base match
     copy: Copy,
+    /// Produce a run from an object
     fetch: Fetch,
 
+    /// Releases everything the operation owns
     pub fn deinit(self: *Operation) void {
         switch (self.*) {
             .copy => |*copy| copy.source.release(),
@@ -94,11 +121,15 @@ pub const Operation = union(enum) {
     }
 };
 
-/// Borrows target metadata and owns every returned base match
+/// A complete download program for one file
+/// Borrows target metadata and owns every base match the operations hold
 pub const Program = struct {
+    /// Expected size of the file
     size: u64,
+    /// Steps in file order
     operations: []Operation,
 
+    /// Releases the operations and the list that holds them
     pub fn deinit(self: *Program, allocator: std.mem.Allocator) void {
         for (self.operations) |*operation| operation.deinit();
         allocator.free(self.operations);
@@ -106,39 +137,65 @@ pub const Program = struct {
     }
 };
 
-/// Produces owned operations without collecting the complete plan
+/// Produces owned operations one at a time, without collecting the whole plan
 pub const Cursor = struct {
+    /// One step of this program
     pub const Operation = module.Operation;
+    /// Finder of existing chunks
     pub const Base = module.Base;
+    /// One chunk found by a base
     pub const BaseMatch = module.BaseMatch;
+    /// A chunk the caller still has to produce
     pub const TargetChunk = module.TargetChunk;
+    /// What to read for one file and where to read it
     pub const Plan = recon.Plan;
+    /// The size and hash a decoded chunk must have
     pub const ExpectedChunk = recon.ExpectedChunk;
+    /// One range of chunks inside one Xorb
     pub const Term = recon.Term;
+    /// Where one Xorb range can be read from
     pub const Location = recon.Location;
+    /// Opens readers for transport requests
     pub const Opener = recon.Opener;
+    /// One object read
     pub const Request = recon.Request;
+    /// Reads files from one MDB shard
     pub const Index = recon.Index;
+    /// Frame table of one Xorb
     pub const Frames = @import("xorb.zig").Frames;
+    /// Builds a checked whole-file plan from a shard
     pub const fromShard = recon.planFromShard;
 
-    /// Called for missing runs only. Return null to use the plan's locations.
-    /// A returned URL must remain valid until the issued fetch finishes.
+    /// Finds a location for a term that the plan does not cover
+    /// Called for missing runs only, and null selects the plan location
+    /// A returned URL must stay valid until the issued fetch finishes
     pub const Resolver = struct {
+        /// Caller state passed to `locate_fn`
         context: *anyopaque,
+        /// Returns a location for `term`, or null to use the plan locations
         locate_fn: *const fn (context: *anyopaque, term: Term) anyerror!?Location,
     };
 
+    /// The plan this cursor walks
     target: *const recon.Plan,
+    /// Chunks the file must contain
     expected_chunks: []const recon.ExpectedChunk,
+    /// Source of base matches, or null to fetch every chunk
     base: ?module.Base,
+    /// Optional lookup for terms the plan does not cover
     resolver: ?Resolver = null,
     size: u64,
+    /// Index of the next chunk to produce
     next_chunk: usize = 0,
+    /// Byte offset of the next chunk
     file_offset: u64 = 0,
+    /// Index of the term that holds the next chunk
     term_index: usize = 0,
+    /// Index of the first chunk of that term
     term_first_chunk: usize = 0,
+    /// Match found past a fetched run, kept for the next call
     lookahead: ?Lookahead = null,
+    /// Ranks the plan locations for repeated terms
     locator: recon.Locator,
 
     const Lookahead = struct {
@@ -146,9 +203,8 @@ pub const Cursor = struct {
         match: ?module.BaseMatch,
     };
 
+    /// Creates a cursor over one file
     /// The cursor borrows the target plan and the expected chunks
-    /// An issued fetch can outlive the cursor. Keep its expected chunks and URL
-    /// bytes alive until the fetch is finished. Copies own their base matches.
     pub fn init(
         allocator: std.mem.Allocator,
         target: *const recon.Plan,
@@ -166,12 +222,14 @@ pub const Cursor = struct {
         };
     }
 
+    /// Releases the locator and any held match
     pub fn deinit(self: *Cursor) void {
         self.releaseLookahead();
         self.locator.deinit();
         self.* = undefined;
     }
 
+    /// Returns the next operation, or null at the end of the file
     /// Copy handles are independently owned and matcher errors leave the position retryable
     pub fn next(self: *Cursor) !?module.Operation {
         if (self.lookahead == null) {
@@ -280,7 +338,7 @@ pub const Cursor = struct {
     }
 };
 
-/// Matches are whole chunks and consecutive missing chunks become one Fetch per term
+/// Collects every operation of one file into a program
 pub fn plan(
     allocator: std.mem.Allocator,
     target: *const recon.Plan,
@@ -302,6 +360,9 @@ pub fn plan(
     return .{ .size = cursor.size, .operations = try operations.toOwnedSlice(allocator) };
 }
 
+/// Checks that the plan describes `expected_chunks` and returns the file size
+/// Returns `error.SizeMismatch`, `error.InvalidRange` or `error.HashMismatch`
+/// when the plan and the chunks disagree
 pub fn validateTarget(
     target: *const recon.Plan,
     expected_chunks: []const recon.ExpectedChunk,

@@ -1,4 +1,5 @@
-// Offline consumer of the installed public module
+//! Offline snapshot benchmark for directory uploads
+
 const std = @import("std");
 const xet = @import("xet");
 const Memory = @import("memory.zig");
@@ -291,6 +292,7 @@ fn report(w: *std.Io.Writer, name: []const u8, out: *const Output, memory: *cons
     try w.flush();
 }
 
+/// Runs the benchmark and prints one CSV row per case
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());

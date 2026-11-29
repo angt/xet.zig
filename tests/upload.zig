@@ -1,3 +1,5 @@
+//! Upload tests for sessions and incremental files
+
 const std = @import("std");
 const xet = @import("xet");
 const support = @import("test_support");
@@ -30,10 +32,8 @@ test "loopback stops its serve task before closing the listening socket" {
     var pace = support.PausedAccept{};
     var server = try support.Loopback.init(allocator, support.pauseAccepts(&pace), &responses);
     try server.start();
-    // The serve task is parked where a real accept would block
     pace.awaitParked();
 
-    // Cancelling the task must release it before the listening socket closes
     server.deinit();
     try std.testing.expectEqual(@as(usize, 0), pace.closes_while_serving.load(.acquire));
 }
@@ -42,7 +42,6 @@ test "CAS upload bytes are canonical for pack publish" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const responses = [_]support.HttpResponse{ .{}, .{ .status = .not_found }, .{} };
-    // Pack publication deliberately performs no global lookup
     var server = try support.Loopback.init(allocator, io, &responses);
     defer server.deinit();
     try server.start();
@@ -84,7 +83,6 @@ test "canceled dedup lookup aborts the upload before publishing" {
     var server = try support.Loopback.init(allocator, std.testing.io, &responses);
     defer server.deinit();
     try server.start();
-    // Cancellation lands on the dedup lookup response head
     const io = support.cancelAtRead(0);
     defer support.stopCanceling();
     var client = try xet.Client.init(allocator, io, server.origin, "");
@@ -94,7 +92,6 @@ test "canceled dedup lookup aborts the upload before publishing" {
         "AAA",
         .{ .compression = .none },
     ));
-    // The xorb and shard were never sent
     try std.testing.expectEqual(@as(u64, 0), client.uploadedBytes());
 }
 
@@ -108,7 +105,6 @@ test "canceled dedup lookup write aborts the upload before publishing" {
     var server = try support.Loopback.init(allocator, std.testing.io, &responses);
     defer server.deinit();
     try server.start();
-    // Cancellation lands on the first socket write of the dedup lookup
     const io = support.cancelAtWrite(0);
     defer support.stopCanceling();
     var client = try xet.Client.init(allocator, io, server.origin, "");
@@ -118,7 +114,6 @@ test "canceled dedup lookup write aborts the upload before publishing" {
         "AAA",
         .{ .compression = .none },
     ));
-    // The lookup and the objects it would have allowed were never sent
     try std.testing.expectEqual(@as(usize, 0), server.exchanges.items.len);
     try std.testing.expectEqual(@as(u64, 0), client.uploadedBytes());
 }
@@ -259,7 +254,6 @@ test "multiple incremental files preserve result order and combined shard public
     }
     try session.finish();
     try server.finish();
-    // Both small files share one Xorb, so the session sends one fewer upload
     try std.testing.expectEqual(@as(usize, 4), server.exchanges.items.len);
 
     try std.testing.expectEqual(inputs.len, session.results().len);
@@ -306,7 +300,6 @@ test "UploadSession packs two files into one Xorb" {
     try session.finish();
     try server.finish();
 
-    // Two lookups, then one shared Xorb upload and the shard
     try std.testing.expectEqual(@as(usize, 4), server.exchanges.items.len);
     var xorb_count: usize = 0;
     for (server.exchanges.items) |exchange| {
@@ -511,7 +504,6 @@ test "UploadSession uploads only unmatched chunks and publishes one combined sha
     try support.addBytes(&session, "AAA");
     try std.testing.expectEqual(@as(usize, 1), server.exchanges.items.len);
     try support.addBytes(&session, "BBB");
-    // The new Xorb stays open until the session completes
     try std.testing.expectEqual(@as(usize, 2), server.exchanges.items.len);
     try session.finish();
     try server.finish();
@@ -669,7 +661,6 @@ test "UploadSession caches remote misses but retries failed lookups" {
     const repeated = [_][]const u8{ "AAA", "AAA" };
     try exerciseRemoteMisses(.not_found, &repeated, 1, 1);
     const distinct = [_][]const u8{ "AAA", "BBB" };
-    // Both distinct chunks share the session's single Xorb
     try exerciseRemoteMisses(.internal_server_error, &distinct, 2, 1);
 }
 
@@ -707,7 +698,6 @@ fn exerciseRetainedXorbAfterFailedFile(comptime fail_finish: bool) !void {
     const result = try second.finish();
     try session.finish();
     try server.finish();
-    // A failed finish keeps the stored Xorb indexed, while abandonment loses it
     try std.testing.expectEqual(if (fail_finish) @as(usize, 3) else 4, server.exchanges.items.len);
     try std.testing.expectEqual(@as(usize, 1), session.results().len);
     try std.testing.expectEqual(result, session.results()[0]);
@@ -745,7 +735,6 @@ test "UploadSession stops publishing after a flush loses a committed Xorb" {
         .max_xorb_chunks = 2,
     });
     defer session.deinit();
-    // File A commits with its only chunk still open in the shared Xorb
     try support.addBytes(&session, "alpha");
     try std.testing.expectEqual(@as(usize, 1), server.exchanges.items.len);
 
@@ -753,7 +742,6 @@ test "UploadSession stops publishing after a flush loses a committed Xorb" {
     var file = try session.beginFile();
     defer file.deinit();
     try file.write("beta");
-    // File B fills the Xorb, which must store file A's chunk first
     try std.testing.expectError(error.ServerError, file.finish());
     try std.testing.expectEqual(@as(usize, 3), server.exchanges.items.len);
 
@@ -827,7 +815,6 @@ const Reentering = struct {
     }
 
     fn finishSession(self: *@This()) void {
-        // A null return here is the bug: the session ends under a live file
         self.session.?.finish() catch {};
     }
 };
@@ -848,7 +835,6 @@ test "a reset callback cannot finish the session under an active file" {
     defer session.deinit();
     state.session = &session;
 
-    // The reset runs inside beginFile, so the claim must precede the publisher
     var file = try session.beginFile();
     defer file.deinit();
     try file.write("AAA");
@@ -879,7 +865,6 @@ test "a final boundary callback cannot finish the session under an active file" 
     var file = try session.beginFile();
     defer file.deinit();
     try file.write("AAA");
-    // The callback ends the session mid-finish, before the plan is accepted
     const result = try file.finish();
     try session.finish();
     try server.finish();
@@ -967,14 +952,12 @@ fn exerciseAbandonedFinish(offset: ?usize) !usize {
     defer tracker.deinit();
     var session = try client.uploadSession(tracker.allocator(), .{ .compression = .none });
     defer session.deinit();
-    // The committed file's chunk stays buffered in the shared Xorb
     try support.addBytes(&session, "alpha");
 
     var file = try session.beginFile();
     var retain = true;
     defer if (retain) file.deinit();
     try file.write("abandoned");
-    // No spare capacity, so accepting the plan must allocate
     session.results_list.shrinkAndFree(tracker.allocator(), session.results_list.items.len);
     session.packing.batch.plans.shrinkAndFree(
         tracker.allocator(),
@@ -1004,7 +987,6 @@ fn exerciseAbandonedFinish(offset: ?usize) !usize {
         if (!std.mem.startsWith(u8, exchange.target, "/v1/xorbs/")) continue;
         xorb_count += 1;
         if (!failed) continue;
-        // A failed finish must not leak the abandoned file's bytes into the Xorb
         const chunks = try support.readUncompressedXorb(allocator, exchange.body);
         defer allocator.free(chunks);
         for (chunks) |chunk| try std.testing.expectEqualStrings("alpha", chunk.bytes);

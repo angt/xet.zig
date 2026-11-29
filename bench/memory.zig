@@ -1,14 +1,20 @@
-// Counts successful allocator calls and peak live requested bytes
+//! Allocation counters used by the snapshot benchmark
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const A = std.atomic.Value(usize);
 const Self = @This();
 
+/// Allocator that really serves the memory
 child: Allocator,
+/// Successful allocator calls
 calls: A = .init(0),
+/// Bytes that are allocated right now
 live: A = .init(0),
+/// Most bytes that were allocated at once
 peak: A = .init(0),
 
+/// Returns this counter as an allocator
 pub fn allocator(self: *Self) Allocator {
     return .{
         .ptr = self,
@@ -32,6 +38,7 @@ fn record(self: *Self, old: usize, new: usize) void {
     }
 }
 
+/// Allocates `n` bytes and counts them
 fn alloc(ctx: *anyopaque, n: usize, a: std.mem.Alignment, ret: usize) ?[*]u8 {
     const self: *Self = @ptrCast(@alignCast(ctx));
     const ptr = self.child.rawAlloc(n, a, ret) orelse return null;

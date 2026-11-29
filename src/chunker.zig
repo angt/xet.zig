@@ -1,47 +1,69 @@
+//! Content-defined chunking for Xet uploads and downloads
+//! The default boundaries match the canonical Xet chunker
+
 const std = @import("std");
 const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
 
+/// One chunk of a file and its hash
 pub const Chunk = struct {
+    /// Chunk bytes, borrowed from the input or from the chunker
     data: []const u8,
+    /// Hash of `data`
     hash: hashing.Hash,
 };
 
+/// What one `next` call produced
 pub const Result = struct {
+    /// The finished chunk, or null when more input is needed
     chunk: ?Chunk,
+    /// Number of input bytes the call took
     consumed: usize,
 };
 
 /// Chooses chunk boundaries while stateful contexts stay single-threaded
 pub const Strategy = struct {
+    /// Caller state passed to `next_fn` and `reset_fn`
     context: *anyopaque,
+    /// Finds the next boundary
     next_fn: *const fn (
         context: *anyopaque,
         previous: []const u8,
+        /// Bytes not yet returned
         input: []const u8,
     ) anyerror!?usize,
+    /// Clears state before a new file
     reset_fn: ?*const fn (context: *anyopaque) void = null,
 
-    /// Returns a boundary relative to input or null when more bytes are needed
+    /// Returns a boundary relative to `input`, or null when more bytes are needed
+    /// `previous` holds bytes the strategy already saw for this chunk
+    /// Returns `error.InvalidChunkBoundary` for a zero or out-of-range boundary
     pub fn next(self: Strategy, previous: []const u8, input: []const u8) !?usize {
         const boundary = try self.next_fn(self.context, previous, input) orelse return null;
         if (boundary == 0 or boundary > input.len) return error.InvalidChunkBoundary;
         return boundary;
     }
 
+    /// Resets the borrowed context before a new file
     pub fn reset(self: Strategy) void {
         if (self.reset_fn) |reset_fn| reset_fn(self.context);
     }
 };
 
+/// Uses chunk boundaries at a constant byte size
 pub const Fixed = struct {
+    /// Chunk size in bytes
     size: u32,
 
+    /// Creates a fixed-size strategy
+    /// Returns `error.InvalidChunkSize` for zero or more than the maximum
     pub fn init(size: u32) !Fixed {
         if (size == 0 or size > constants.max_chunk_size) return error.InvalidChunkSize;
         return .{ .size = size };
     }
 
+    /// Returns this value as a `Strategy`
+    /// The strategy borrows `self`
     pub fn strategy(self: *Fixed) Strategy {
         return .{ .context = self, .next_fn = next };
     }
@@ -55,27 +77,36 @@ pub const Fixed = struct {
     }
 };
 
-/// Chunks borrow input or internal storage until `next`, `reset` or `deinit`
+/// Splits one file from any number of input fragments
+/// `next` takes the next fragment and returns a chunk when one is complete
 pub const Chunker = struct {
+    /// Holds the head of a chunk that spanned several fragments
     pending: std.ArrayList(u8),
+    /// Rolling hash state for bytes already read
     hash: u64 = 0,
+    /// True when `pending` holds the chunk returned by the last call
     returned_pending: bool = false,
+    /// Caller boundaries, or null for the canonical Xet boundaries
     strategy: ?Strategy = null,
 
+    /// Creates a chunker with the canonical Xet boundaries
     pub fn init() Chunker {
         return .{ .pending = .empty };
     }
 
-    /// The strategy context is borrowed and reset before each file and chunk
+    /// Creates a chunker with caller boundaries
+    /// The strategy is borrowed and reset first
     pub fn initWith(strategy: Strategy) Chunker {
         strategy.reset();
         return .{ .pending = .empty, .strategy = strategy };
     }
 
+    /// Releases the buffered chunk tail
     pub fn deinit(self: *Chunker, allocator: std.mem.Allocator) void {
         self.pending.deinit(allocator);
     }
 
+    /// Drops partial state so the chunker can start another file
     pub fn reset(self: *Chunker) void {
         self.pending.clearRetainingCapacity();
         self.hash = 0;
@@ -119,6 +150,7 @@ pub const Chunker = struct {
         };
     }
 
+    /// Returns the last chunk of a file
     pub fn finish(self: *Chunker, allocator: std.mem.Allocator) !Result {
         return self.next(allocator, &.{}, true);
     }
@@ -150,7 +182,6 @@ pub const Chunker = struct {
         while (index < warmup_end) : (index += 1) {
             hash = hash +% hash +% constants.gear_table[input[index]];
         }
-        // Unroll independent byte loads while preserving the earliest canonical cut
         while (read_end - index >= 4) : (index += 4) {
             inline for (0..4) |lane| {
                 hash = hash +% hash +% constants.gear_table[input[index + lane]];
@@ -171,12 +202,14 @@ pub const Chunker = struct {
     }
 };
 
-/// Returned data slices borrow `input`
+/// Splits a complete buffer into chunks
+/// The returned slices borrow `input`
 pub fn chunkBuffer(allocator: std.mem.Allocator, input: []const u8) ![]Chunk {
     return chunkWith(allocator, input, null);
 }
 
-/// A null strategy preserves the canonical Xet boundaries
+/// Splits a complete buffer with caller boundaries
+/// A null strategy uses the canonical Xet boundaries
 pub fn chunkWith(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -196,7 +229,6 @@ pub fn chunkWith(
     return chunks.toOwnedSlice(allocator);
 }
 
-// Parallel fast path for a contiguous input starting on a canonical cut
 const block_size = 2 * 1024 * 1024;
 const lanes = 4;
 const min_batch = block_size / 4;
@@ -207,12 +239,10 @@ const Candidates = struct {
 
     fn scan(self: *Candidates, input: []const u8, start: usize, end: usize) void {
         var hash: u64 = 0;
-        // After 64 shifts the Gear state no longer depends on preceding bytes
         for (input[start -| 64..start]) |b| hash = hash *% 2 +% constants.gear_table[b];
         var i = start;
         while (i < end) {
             const byte = input[i];
-            // Once stable a uniform run with no cut can skip 32 bytes at a time
             if (hash == 0 -% constants.gear_table[byte] and hash & constants.gear_mask != 0) {
                 const repeated: @Vector(32, u8) = @splat(byte);
                 while (end - i >= 32) : (i += 32) {
@@ -289,20 +319,28 @@ fn hashChunks(chunks: []Chunk) void {
     for (chunks) |*chunk| chunk.hash = hashing.data(chunk.data);
 }
 
-/// True when the parallel fast path can amortize its lane setup for this input
+/// Returns true when the parallel path can pay for its setup on this input
 pub fn canBatch(size: usize) bool {
     return size >= min_batch;
 }
 
-/// Each yielded chunk borrows input or chunker bytes until the next call
+/// Returns chunks from a large buffer, using several cores when possible
+/// Each chunk borrows the input or the chunker until the next call
 pub const Iterator = struct {
+    /// Io used for the parallel path, or null to stay scalar
     io: ?std.Io,
     input: []const u8,
+    /// Chunks of the current parallel batch
     ready: []const Chunk = &.{},
+    /// Scratch for the current parallel batch
     batch: Block = undefined,
+    /// True when the last chunk borrowed `input` directly
     from_input: bool = false,
+    /// True when no later input belongs to the same file
     final: bool = false,
 
+    /// Returns the next chunk, or null when the input is finished
+    /// The chunk borrows `input` or the chunker until the next call
     pub fn next(
         self: *Iterator,
         c: *Chunker,
@@ -315,7 +353,7 @@ pub const Iterator = struct {
                         (c.pending.items.len == 0 or c.returned_pending))
                     {
                         self.ready = self.batch.collect(io, self.input);
-                        if (self.ready.len == 0) self.io = null; // Dense candidates scan once
+                        if (self.ready.len == 0) self.io = null;
                     }
                 }
             }
@@ -497,7 +535,6 @@ test "tiny input produces one complete chunk" {
     try std.testing.expectEqualStrings("hello", tiny[0].data);
 }
 
-// Compares borrowed chunks in place without copying payloads
 fn checkSteps(strategy: Strategy, input: []const u8, step: usize, expected: []const Chunk) !void {
     const allocator = std.testing.allocator;
     var current = Chunker.initWith(strategy);
@@ -577,12 +614,10 @@ test "a used strategy context resumes from a clean state on the next file" {
     const single = "reusing one borrowed context must not leak state between files";
     const longer = "reusing one borrowed context must not leak state between files or writes";
 
-    // A brand-new context is the only valid expectation for a second file
     var new_context: RollingHash = .{};
     const expected = try chunkWith(allocator, longer, new_context.strategy());
     defer allocator.free(expected);
 
-    // Leave the borrowed context mid-chunk as a caller reusing a handle would
     var used_context: RollingHash = .{};
     const first = try chunkWith(allocator, single, used_context.strategy());
     defer allocator.free(first);
@@ -727,7 +762,6 @@ test "an exact multiple of the maximum size emits no trailing empty chunk" {
     try std.testing.expectEqual(@as(usize, 2), never.starts);
     try std.testing.expectEqual(@as(usize, 0), never.stale_starts);
 
-    // Fragmenting every write at the limit must not add an empty trailing chunk
     try checkSteps(never.strategy(), input, constants.max_chunk_size, chunks);
     try std.testing.expectEqual(@as(usize, 0), never.stale_starts);
 }

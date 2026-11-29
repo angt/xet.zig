@@ -1,19 +1,30 @@
+//! Recomputes a file identity while bytes stream past
+//! The verifier can forward the same bytes to a writer
+
 const std = @import("std");
 const hashing = @import("hash.zig");
 const chunker = @import("chunker.zig");
 
+/// Input size above which chunk hashing runs on several cores
 pub const parallel_threshold = 4 * 1024 * 1024;
 
 /// Recomputes a complete file identity and optionally forwards the bytes
+/// Write bytes with `update` or through the embedded writer, then call `finish`
 pub const Verifier = struct {
+    /// Allocator used for buffered chunk tails
     allocator: std.mem.Allocator,
+    /// Chunker that walks the input in canonical or caller boundaries
     chunker: chunker.Chunker,
+    /// Merkle root of the chunks seen so far
     nodes: hashing.Aggregator = .{},
+    /// Optional writer that receives every forwarded byte
     output: ?*std.Io.Writer,
     interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    /// First error raised inside the writer interface
     error_value: ?anyerror = null,
 
-    /// A null strategy verifies the canonical Xet file identity
+    /// Creates a verifier that forwards to `output`
+    /// A null `strategy` verifies the canonical Xet file identity
     pub fn initWith(
         allocator: std.mem.Allocator,
         output: ?*std.Io.Writer,
@@ -29,10 +40,12 @@ pub const Verifier = struct {
         };
     }
 
+    /// Releases the chunker buffers
     pub fn deinit(self: *Verifier) void {
         self.chunker.deinit(self.allocator);
     }
 
+    /// Returns the first recorded error, or `err`
     pub fn failure(self: *const Verifier, err: anyerror) anyerror {
         return self.error_value orelse err;
     }
@@ -58,6 +71,7 @@ pub const Verifier = struct {
         return std.Io.Writer.countSplat(data, splat);
     }
 
+    /// Adds `input` to the running identity without forwarding it
     pub fn update(self: *Verifier, input: []const u8) anyerror!void {
         var bytes = input;
         while (bytes.len != 0) {
@@ -75,8 +89,8 @@ pub const Verifier = struct {
         if (self.output) |output| try output.writeAll(input);
     }
 
-    /// Workers may pass already computed whole-chunk hashes for the prefix
-    /// A term starting with a partial chunk from the preceding one is rechunked
+    /// Adds a term whose first chunks already have hashes
+    /// `nodes` covers a prefix of `input`, and the rest is chunked here
     pub fn writeTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
         if (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
             return self.write(input);
@@ -89,6 +103,8 @@ pub const Verifier = struct {
         if (self.output) |sink| try sink.writeAll(input);
     }
 
+    /// Adds the last chunk and checks the identity against `expected`
+    /// Returns `error.HashMismatch` when the bytes do not match
     pub fn finish(self: *Verifier, expected: hashing.Hash) !void {
         const final = try self.chunker.finish(self.allocator);
         if (final.chunk) |chunk| try self.nodes.add(.{
@@ -133,7 +149,7 @@ test "a term beginning mid-chunk is verified with the preceding bytes" {
     var scalar = Verifier.initWith(allocator, null, null);
     defer scalar.deinit();
     try scalar.write(data);
-    const expected = try scalar.nodes.fileHash(); // Three forced 128 KiB cuts
+    const expected = try scalar.nodes.fileHash();
     var checked = Verifier.initWith(allocator, null, null);
     defer checked.deinit();
     const size = data.len / 3;

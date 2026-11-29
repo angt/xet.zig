@@ -1,23 +1,33 @@
+/// Smallest canonical chunk size in bytes
 pub const min_chunk_size = 8 * 1024;
+/// Largest canonical chunk size in bytes
 pub const max_chunk_size = 128 * 1024;
+/// Size at which a Xorb is finished during an upload
 pub const target_xorb_size = 8 * 1024 * 1024;
+/// Largest Xorb the wire format allows
 pub const max_xorb_size = 64 * 1024 * 1024;
+/// Most chunks one Xorb can hold
 pub const max_xorb_chunks = 8 * 1024;
+/// Bits of the rolling hash that must be zero at a chunk boundary
 pub const gear_mask: u64 = 0xffff000000000000;
 
+/// BLAKE3 key for chunk data
 pub const data_key = [32]u8{
     102, 151, 245, 119, 91,  149, 80, 222, 49,  53,  203, 172, 165, 151, 24,  28,
     157, 228, 33,  16,  155, 235, 43, 88,  180, 208, 176, 75,  147, 173, 242, 41,
 };
+/// BLAKE3 key for the printed children of a Merkle node
 pub const internal_node_key = [32]u8{
     1,  126, 197, 199, 165, 71,  41,  150, 253, 148, 102, 102, 180, 138, 2,   230,
     93, 221, 83,  111, 55,  199, 109, 210, 248, 99,  82,  230, 74,  83,  113, 63,
 };
+/// BLAKE3 key for shard verification hashes
 pub const verification_key = [32]u8{
     127, 24,  87, 214, 206, 86,  237, 102, 18, 127, 249, 19,  231, 165, 195, 243,
     164, 205, 38, 213, 181, 219, 73,  230, 65, 36,  152, 127, 40,  251, 148, 195,
 };
 
+/// Rolling hash table with one entry per byte value
 pub const gear_table = [256]u64{
     0xb088d3a9e840f559, 0x5652c7f739ed20d6, 0x45b28969898972ab, 0x6b0a89d5b68ec777,
     0x368f573e8b7a31b7, 0x1dc636dce936d94b, 0x207a4c4e5554d5b6, 0xa474b34628239acb,

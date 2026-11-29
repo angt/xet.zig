@@ -1,41 +1,52 @@
+//! A 32-byte Xet hash, stored as little-endian u64 words
+//! Chunks objects files and Merkle nodes all use this type
+
 const std = @import("std");
 const constants = @import("constants.zig");
 
-/// A Xet hash in its binary, little-endian-word representation
+/// A 32-byte Xet hash, stored as little-endian u64 words
 pub const Hash = [32]u8;
 
+/// The hash of an empty input and the placeholder for an absent hash
 pub const zero: Hash = @splat(0);
 
 /// Converts a big-endian digest to Xet's little-endian u64 words
 pub fn fromStandard(digest: [32]u8) Hash {
-    // Flip the three low index bits to reverse bytes within each 64-bit word
     const order_in_words = comptime std.simd.iota(i32, 32) ^ @as(@Vector(32, i32), @splat(7));
     return @shuffle(u8, @as(@Vector(32, u8), digest), undefined, order_in_words);
 }
 
+/// A hash together with the byte length of the data it covers
 pub const Node = struct {
+    /// Hash of the chunk or node contents
     hash: Hash,
+    /// Number of bytes the node covers
     size: u64,
 };
 
+/// Hashes `message` with BLAKE3 using `key`
 pub fn keyed(key: Hash, message: []const u8) Hash {
     var out: Hash = undefined;
     std.crypto.hash.Blake3.hash(message, &out, .{ .key = key });
     return out;
 }
 
+/// Hashes chunk data with the fixed data key
 pub fn data(bytes: []const u8) Hash {
     return keyed(constants.data_key, bytes);
 }
 
+/// Hashes the printed children of a Merkle node with the internal node key
 pub fn internal(bytes: []const u8) Hash {
     return keyed(constants.internal_node_key, bytes);
 }
 
+/// Hashes the verifier output of `hashes` with the verification key
 pub fn verification(hashes: []const Hash) Hash {
     return keyed(constants.verification_key, std.mem.sliceAsBytes(hashes));
 }
 
+/// Hashes the child hashes of `nodes` without their sizes
 pub fn verificationNodes(nodes: []const Node) Hash {
     var hasher = std.crypto.hash.Blake3.init(.{ .key = constants.verification_key });
     for (nodes) |node| hasher.update(&node.hash);
@@ -44,7 +55,7 @@ pub fn verificationNodes(nodes: []const Node) Hash {
     return out;
 }
 
-/// Formats four little-endian u64 words as hexadecimal
+/// Formats a hash as 64 lowercase hexadecimal characters
 pub fn toHex(value: Hash) [64]u8 {
     const Bytes = @Vector(32, u8);
     const bytes: Bytes = fromStandard(value);
@@ -53,6 +64,7 @@ pub fn toHex(value: Hash) [64]u8 {
     return digits + @select(u8, digits > @as(Chars, @splat(9)), @as(Chars, @splat('a' - 10)), @as(Chars, @splat('0')));
 }
 
+/// Parses 64 hexadecimal characters into a hash
 pub fn fromHex(text: []const u8) error{InvalidHash}!Hash {
     if (text.len != 64) return error.InvalidHash;
     var digest: Hash = undefined;
@@ -60,10 +72,12 @@ pub fn fromHex(text: []const u8) error{InvalidHash}!Hash {
     return fromStandard(digest);
 }
 
+/// Returns true when both hashes hold the same bytes
 pub fn eql(a: Hash, b: Hash) bool {
     return std.mem.eql(u8, &a, &b);
 }
 
+/// Compares hashes by their little-endian u64 words
 pub fn order(a: Hash, b: Hash) std.math.Order {
     for (0..4) |i| {
         const a_word = std.mem.readInt(u64, a[i * 8 ..][0..8], .little);
@@ -74,6 +88,7 @@ pub fn order(a: Hash, b: Hash) std.math.Order {
     return .eq;
 }
 
+/// Reads the first word of the hash, used as a table key
 pub fn truncated(value: Hash) u64 {
     return std.mem.readInt(u64, value[0..8], .little);
 }
@@ -108,7 +123,7 @@ fn merge(nodes: []const Node) Node {
     return .{ .hash = internal(buffer[0..pos]), .size = total };
 }
 
-/// Aggregate chunk nodes using Xet's content-defined Merkle tree
+/// Aggregates chunk nodes with Xet's content-defined Merkle tree
 pub fn aggregate(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     if (nodes.len == 0) return zero;
     if (nodes.len == 1) return nodes[0].hash;
@@ -130,24 +145,32 @@ pub fn aggregate(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     return work[0].hash;
 }
 
+/// Returns the root that names one Xorb
 pub fn xorb(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     return aggregate(allocator, nodes);
 }
 
+/// Returns the file ID for `nodes`
+/// An empty file hashes to zero
 pub fn file(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     if (nodes.len == 0) return zero;
     const root = try aggregate(allocator, nodes);
     return keyed(zero, &root);
 }
 
-/// Bounded-memory Xet Merkle aggregation
+/// Builds a Merkle root while chunks arrive, without keeping every node
 pub const Aggregator = struct {
+    /// Pending nodes per tree level
     levels: [max_levels][10]Node = undefined,
+    /// Number of used slots in each level
     lengths: [max_levels]u4 = @splat(0),
+    /// Number of chunks added so far
     leaves: u64 = 0,
 
     const max_levels = 32;
 
+    /// Adds one chunk node and merges levels as they fill up
+    /// Returns `error.TooManyChunks` when the tree would grow past its depth
     pub fn add(self: *Aggregator, node: Node) !void {
         self.leaves = std.math.add(u64, self.leaves, 1) catch return error.TooManyChunks;
         try self.addAt(0, node);
@@ -168,6 +191,8 @@ pub const Aggregator = struct {
         try self.addAt(level + 1, parent);
     }
 
+    /// Returns the Merkle root of everything added
+    /// The receiver is unchanged, so the caller can keep adding nodes
     pub fn root(self: *const Aggregator) !Hash {
         if (self.leaves == 0) return zero;
         if (self.leaves == 1) return self.levels[0][0].hash;
@@ -193,6 +218,7 @@ pub const Aggregator = struct {
         return error.TooManyChunks;
     }
 
+    /// Returns the file ID of everything added
     pub fn fileHash(self: *const Aggregator) !Hash {
         if (self.leaves == 0) return zero;
         const value = try self.root();

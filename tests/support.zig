@@ -1,3 +1,6 @@
+//! Helpers shared by the integration tests
+//! A memory store, a fault injecting allocator and test fixtures
+
 const std = @import("std");
 const xet = @import("xet");
 
@@ -9,16 +12,26 @@ const AllocEvent = struct {
 
 /// Records ownership operations and optionally retains freed storage
 pub const TrackingAllocator = struct {
+    /// Allocator that really serves the memory
     backing: std.mem.Allocator,
+    /// Index of the allocation that fails, or null to serve every call
     fail_at: ?usize = null,
+    /// Number of successful allocations so far
     allocation_count: usize = 0,
+    /// Every allocation this tracker handed out
     events: std.ArrayList(AllocEvent) = .empty,
+    /// Address of each live allocation and its index in `events`
     event_indices: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+    /// Frees of memory that was already freed
     duplicate_frees: usize = 0,
+    /// Frees of memory this tracker never handed out
     invalid_frees: usize = 0,
+    /// Storage remap replaced, kept when `retain_freed` is set
     old_storage: std.ArrayList(struct { bytes: []u8, alignment: std.mem.Alignment }) = .empty,
+    /// Keeps replaced storage instead of freeing it, so tests can inspect it
     retain_freed: bool = false,
 
+    /// Returns this tracker as an allocator
     pub fn allocator(self: *TrackingAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &.{
             .alloc = alloc,
@@ -28,6 +41,7 @@ pub const TrackingAllocator = struct {
         } };
     }
 
+    /// Releases every recorded allocation
     pub fn deinit(self: *TrackingAllocator) void {
         for (self.events.items) |event| {
             if (self.retain_freed or event.live) self.backing.rawFree(
@@ -46,6 +60,7 @@ pub const TrackingAllocator = struct {
         self.old_storage.deinit(self.backing);
     }
 
+    /// Returns the number of allocations that were never freed
     pub fn outstanding(self: *const TrackingAllocator) usize {
         var count: usize = 0;
         for (self.events.items) |event| count += @intFromBool(event.live);
@@ -157,31 +172,47 @@ pub const TrackingAllocator = struct {
     }
 };
 
+/// One object a `MemoryStore` received
 pub const CapturedObject = struct {
+    /// Whether the object is a Xorb or a shard
     kind: xet.store.ObjectKind,
+    /// Content hash of the object
     hash: xet.Hash,
+    /// A copy of the encoded bytes
     data: []u8,
+    /// Decoded size of the object
     raw_size: u64,
 };
 
+/// Store that copies every object into memory
 pub const MemoryStore = struct {
+    /// Allocator for the copies
     allocator: std.mem.Allocator,
+    /// Objects received so far
     objects: std.ArrayList(CapturedObject) = .empty,
+    /// Index of the call that fails, or null to accept every call
     fail_on_put: ?usize = null,
+    /// Number of calls received
     puts: usize = 0,
+    /// Kind of the last call, even when it failed
     last_attempted_kind: ?xet.store.ObjectKind = null,
+    /// Optional allocator counter read on each call
     allocation_count: ?*const usize = null,
+    /// Allocator count when the first call happened
     put_allocation_count: ?usize = null,
 
+    /// Returns this memory store as a `Store`
     pub fn store(self: *MemoryStore) xet.store.Store {
         return .{ .context = self, .put_fn = put };
     }
 
+    /// Releases every copy
     pub fn deinit(self: *MemoryStore) void {
         for (self.objects.items) |object| self.allocator.free(object.data);
         self.objects.deinit(self.allocator);
     }
 
+    /// Returns how many objects of `kind` were stored
     pub fn count(self: *const MemoryStore, kind: xet.store.ObjectKind) usize {
         var result: usize = 0;
         for (self.objects.items) |object| result += @intFromBool(object.kind == kind);
@@ -208,10 +239,15 @@ pub const MemoryStore = struct {
     }
 };
 
+/// One canned response of the loopback server
 pub const HttpResponse = struct {
+    /// Status the server answers with
     status: std.http.Status = .ok,
+    /// Response body
     body: []const u8 = "",
+    /// Content-Range header, when the response carries one
     content_range: ?[]const u8 = null,
+    /// Content-Encoding header, when the response carries one
     content_encoding: ?[]const u8 = null,
 };
 
@@ -271,6 +307,7 @@ pub fn cancelAtRead(fail_at: usize) std.Io {
     return .{ .userdata = std.testing.io.userdata, .vtable = &cancel_vtable };
 }
 
+/// Cancels the read that passes `limit` bytes
 pub fn cancelAfterReadBytes(limit: usize) std.Io {
     bytes_before_cancel = limit;
     return .{ .userdata = std.testing.io.userdata, .vtable = &cancel_vtable };
@@ -283,13 +320,14 @@ pub fn cancelAtWrite(fail_at: usize) std.Io {
     return .{ .userdata = std.testing.io.userdata, .vtable = &cancel_vtable };
 }
 
+/// Disarms every cancel rule
 pub fn stopCanceling() void {
     cancel_at_read = null;
     cancel_at_write = null;
     bytes_before_cancel = null;
 }
 
-/// Holds the next accept until the io is cancelled, so teardown order is observable
+/// Records whether a close reaches a parked accept
 pub const PausedAccept = struct {
     /// Set while the serve task is parked in the gated accept
     parked: std.atomic.Value(bool) = .init(false),
@@ -314,10 +352,8 @@ fn pausedAccept(
     if (pause_pending) {
         pause_pending = false;
         const state = paused.?;
-        // Parked before the reader is released, so its close cannot miss it
         state.parked.store(true, .release);
         defer state.parked.store(false, .release);
-        // Cancellation ends this just as it ends a serve task blocked in accept
         var word: u32 = 0;
         std.testing.io.vtable.futexWait(std.testing.io.userdata, &word, 0, .none) catch
             return error.Canceled;
@@ -327,7 +363,6 @@ fn pausedAccept(
 }
 
 fn watchedClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void {
-    // Closing a still-parked accept is the teardown race under test
     if (paused) |state| {
         if (state.parked.load(.acquire)) _ = state.closes_while_serving.fetchAdd(1, .acq_rel);
     }
@@ -336,7 +371,7 @@ fn watchedClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void 
 
 var paused_vtable: std.Io.VTable = undefined;
 
-/// Gates the next accept on the testing io until it is cancelled
+/// Returns an io whose next accept parks until it is cancelled
 pub fn pauseAccepts(state: *PausedAccept) std.Io {
     paused = state;
     pause_pending = true;
@@ -346,28 +381,47 @@ pub fn pauseAccepts(state: *PausedAccept) std.Io {
     return .{ .userdata = std.testing.io.userdata, .vtable = &paused_vtable };
 }
 
+/// One request the loopback server received
 pub const HttpExchange = struct {
+    /// Request target
     target: []u8,
+    /// Range header, when the request carried one
     range: ?[]u8,
+    /// Accept-Encoding header, when the request carried one
     accept_encoding: ?[]u8,
+    /// Request body
     body: []u8,
 };
 
-/// Independent connections isolate failed requests during assertions
+/// Loopback HTTP server that answers with canned responses
+/// Each connection is independent, so a failed request does not disturb the next
 pub const Loopback = struct {
+    /// Allocator for the server state
     allocator: std.mem.Allocator,
+    /// Io used for the listener and the requests
     io: std.Io,
+    /// The listening socket
     server: std.Io.net.Server,
+    /// Origin the test client should connect to
     origin: []u8,
+    /// Responses to serve, in order
     responses: []const HttpResponse,
+    /// Shard served as a global dedup lookup, when set
     global_dedup_shard: ?[]const u8 = null,
+    /// True when the server stops once it served the shard
     stop_after_shard: bool = false,
+    /// Status for chunk lookups, when the test overrides it
     lookup_status: ?std.http.Status = null,
+    /// Status for Xorb uploads, when the test overrides it
     xorb_status: ?std.http.Status = null,
+    /// Requests received so far
     exchanges: std.ArrayList(HttpExchange) = .empty,
+    /// Guards `exchanges`
     exchange_mutex: std.Io.Mutex = .init,
+    /// Serve tasks that are still running
     futures: std.ArrayList(std.Io.Future(void)) = .empty,
 
+    /// Starts a listener on a free loopback port
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -387,25 +441,28 @@ pub const Loopback = struct {
         };
     }
 
+    /// Starts the serve task
     pub fn start(self: *Loopback) !void {
         if (self.futures.items.len != 0) return error.TestServerAlreadyStarted;
         const future = try self.io.concurrent(serve, .{self});
         try self.futures.append(self.allocator, future);
     }
 
+    /// Serves one global dedup shard and then stops
     pub fn startGlobalDedup(self: *Loopback, shard_bytes: ?[]const u8) !void {
         self.global_dedup_shard = shard_bytes;
         self.stop_after_shard = true;
         try self.start();
     }
 
+    /// Waits for the serve task
     pub fn finish(self: *Loopback) !void {
         try std.testing.expectEqual(@as(usize, 1), self.futures.items.len);
         self.futures.items[0].await(self.io);
     }
 
+    /// Stops serving and releases the recorded requests
     pub fn deinit(self: *Loopback) void {
-        // Cancelling joins the serve task, so no accept can outlive the socket
         for (self.futures.items) |*future| future.cancel(self.io);
         self.server.deinit(self.io);
         self.futures.deinit(self.allocator);
@@ -419,6 +476,7 @@ pub const Loopback = struct {
         self.allocator.free(self.origin);
     }
 
+    /// Returns a signed object URL on this server
     pub fn objectUrl(self: *const Loopback, allocator: std.mem.Allocator) ![]u8 {
         return std.fmt.allocPrint(allocator, "{s}/object", .{self.origin});
     }
@@ -447,7 +505,6 @@ pub const Loopback = struct {
         var range: ?[]u8 = null;
         var accept_encoding: ?[]u8 = null;
         var body: ?[]u8 = null;
-        // Cleared once the exchange list owns these, so a failed reply cannot double free
         var owned = true;
         defer if (owned) {
             self.allocator.free(target);
@@ -517,13 +574,17 @@ pub const Loopback = struct {
     }
 };
 
+/// One record of an uncompressed Xorb
 pub const XorbChunk = struct {
+    /// Decoded bytes of the chunk
     bytes: []const u8,
+    /// Start of the record in the object
     record_start: usize,
+    /// End of the record in the object
     record_end: usize,
 };
 
-/// Independent reader for complete or footerless uncompressed Xorbs
+/// Reads every record of a complete or footerless uncompressed Xorb
 pub fn readUncompressedXorb(allocator: std.mem.Allocator, bytes: []const u8) ![]XorbChunk {
     if (bytes.len < 4) return error.TestInvalidXorb;
     const footer_length = std.mem.readInt(u32, bytes[bytes.len - 4 ..][0..4], .little);
@@ -563,6 +624,7 @@ pub fn readUncompressedXorb(allocator: std.mem.Allocator, bytes: []const u8) ![]
     return chunks.toOwnedSlice(allocator);
 }
 
+/// Builds a repeatable test hash from a domain and an index
 pub fn syntheticHash(domain: u8, index: usize) xet.Hash {
     var digest: xet.Hash = @splat(0);
     digest[0] = domain;
@@ -570,6 +632,7 @@ pub fn syntheticHash(domain: u8, index: usize) xet.Hash {
     return digest;
 }
 
+/// Builds a shard that a global dedup lookup can serve
 pub fn makeGlobalDedupShard(
     allocator: std.mem.Allocator,
     object: *const xet.xorb.Serialized,
@@ -591,27 +654,33 @@ pub fn makeGlobalDedupShard(
     return bytes;
 }
 
+/// Returns 600 000 bytes of repeatable test data
 pub fn deterministicData(allocator: std.mem.Allocator) ![]u8 {
     const data = try allocator.alloc(u8, 600_000);
     for (data, 0..) |*byte, index| byte.* = @truncate(index *% 73 +% index / 131);
     return data;
 }
 
+/// A recon result frame
 pub const result_json =
     \\{"type":"result"}
 ;
+/// A recon frame for one validating file
 pub const validating_frame =
     \\{"type":"validating","verified":1,"total":1}
 ;
+/// A recon error frame
 pub const upload_error_frame =
     \\{"type":"error","message":"rejected","retryable":false}
 ;
 
+/// Checks the bytes the server should receive for a fixture Xorb
 pub fn checkXorbBody(body: []const u8) !void {
     const golden = [_]u8{ 0, 3, 0, 0, 0, 3, 0, 0, 'A', 'A', 'A' };
     try std.testing.expectEqualSlices(u8, &golden, body);
 }
 
+/// Checks the bytes the server should receive for a fixture shard
 pub fn checkShardBody(shard_bytes: []const u8) !void {
     const cas_bookend = @as([32]u8, @splat(0xff)) ++ @as([16]u8, @splat(0));
     const cas_end = std.mem.lastIndexOf(u8, shard_bytes, &cas_bookend) orelse
@@ -628,6 +697,7 @@ pub fn checkShardBody(shard_bytes: []const u8) !void {
     ));
 }
 
+/// Uploads one buffer with a one-shot client call
 pub fn uploadBytes(
     client: *xet.Client,
     bytes: []const u8,
@@ -637,6 +707,7 @@ pub fn uploadBytes(
     return client.upload(&source, options);
 }
 
+/// Adds one buffer to a session
 pub fn addBytes(session: *xet.Client.Session, bytes: []const u8) !void {
     var source: std.Io.Reader = .fixed(bytes);
     return session.addFile(&source);

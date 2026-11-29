@@ -1,12 +1,18 @@
 //! MDB shard V2 files: recon records and lookup tables
+//! A shard maps file IDs to the Xorbs and chunks that rebuild them
 
 const std = @import("std");
 const hashing = @import("hash.zig");
 
+/// Size of one file or Xorb record entry
 pub const entry_size = 48;
+/// Size of the shard header
 pub const header_size = 48;
+/// Size of the footer written at the end of a shard
 pub const footer_size = 200;
+/// File flag that marks a stored per-segment verification hash
 pub const verification_flag: u32 = 1 << 31;
+/// File flag that marks a stored whole-file SHA-256
 pub const metadata_extension_flag: u32 = 1 << 30;
 
 const magic = [32]u8{
@@ -15,20 +21,32 @@ const magic = [32]u8{
 };
 const bookend = @as([32]u8, @splat(0xff)) ++ @as([16]u8, @splat(0));
 
+/// One Xorb range that contributes bytes to a file
 pub const Segment = struct {
+    /// Hash of the Xorb that holds the chunks
     xorb_hash: hashing.Hash,
+    /// Flags the Xorb was written with
     xorb_flags: u32 = 0,
+    /// Decoded size of the selected chunks
     unpacked_segment_bytes: u32,
+    /// First chunk index of the range
     chunk_index_start: u32,
+    /// Chunk index after the last selected chunk
     chunk_index_end: u32,
 };
 
+/// One file record: its ID and the segments that rebuild it
 pub const File = struct {
+    /// File ID
     hash: hashing.Hash,
+    /// Segments in file order
     segments: []const Segment,
+    /// Optional verification hash per segment
     verification: []const hashing.Hash = &.{},
+    /// Optional whole-file SHA-256
     sha256: ?hashing.Hash = null,
 
+    /// Returns how many entry slots this record occupies
     pub fn entryCount(self: File) usize {
         return 1 + self.segments.len + self.verification.len + @intFromBool(self.sha256 != null);
     }
@@ -43,13 +61,20 @@ pub const File = struct {
     }
 };
 
+/// One Xorb record: its ID, size and chunk list
 pub const Xorb = struct {
+    /// Object hash
     hash: hashing.Hash,
+    /// Flags the object was written with
     flags: u32 = 0,
+    /// Chunks in object order
     chunks: []const Chunk,
+    /// Total decoded size of every chunk
     raw_size: u32,
+    /// Encoded size of the object, or zero when unknown
     serialized_size: u32,
 
+    /// Returns how many entry slots this record occupies
     pub fn entryCount(self: Xorb) usize {
         return 1 + self.chunks.len;
     }
@@ -66,13 +91,19 @@ pub const Xorb = struct {
     }
 };
 
+/// One chunk record inside a Xorb
 pub const Chunk = struct {
+    /// Chunk hash
     hash: hashing.Hash,
+    /// Decoded offset of the chunk in the object
     byte_range_start: u32,
+    /// Decoded size of the chunk
     unpacked_segment_bytes: u32,
+    /// Chunk flags
     flags: u32 = 0,
 };
 
+/// Errors a shard can report
 pub const Error = error{
     InvalidShard,
     UnsupportedVersion,
@@ -150,10 +181,13 @@ fn appendXorb(output: *std.ArrayList(u8), allocator: std.mem.Allocator, object: 
     }
 }
 
-/// A chunk lookup entry keeps the same 16 bytes in memory and on disk
+/// A chunk lookup entry that keeps the same 16 bytes in memory and on disk
 pub const ChunkLocation = extern struct {
+    /// First hash word that keys the entry
     prefix_le: u64 align(1),
+    /// Entry index of the Xorb record
     xorb_index_le: u32 align(1),
+    /// Chunk index inside that Xorb
     chunk_index_le: u32 align(1),
 
     fn init(hash: hashing.Hash, xorb_index: u32, chunk_index: u32) ChunkLocation {
@@ -194,7 +228,8 @@ fn chunkLess(_: void, a: ChunkLocation, b: ChunkLocation) bool {
     return a.prefix() < b.prefix();
 }
 
-/// Sorts inputs internally to serialize a deterministic unkeyed shard
+/// Encodes a complete shard
+/// Sorts the inputs so the same records always produce the same bytes
 pub fn serialize(
     allocator: std.mem.Allocator,
     files_input: []const File,
@@ -208,7 +243,7 @@ pub fn serialize(
     return serializePrepared(allocator, files, xorbs);
 }
 
-/// Validates and sorts borrowed records in place and returns the distinct Xorbs
+/// Checks and sorts borrowed records in place and returns the distinct Xorbs
 pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
     for (files) |file| try file.validate();
     std.mem.sort(File, files, {}, fileLess);
@@ -229,9 +264,9 @@ pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
     return xorbs[0..unique];
 }
 
-/// Encodes whole records or subslices returned by prepareRecords
+/// Encodes whole records or the subslices returned by `prepareRecords`
 pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorbs: []const Xorb) ![]u8 {
-    var file_entries: usize = 1; // Bookend
+    var file_entries: usize = 1;
     for (files) |file| file_entries = try offsetAfter(file_entries, file.entryCount(), 1);
     var chunk_count: usize = 0;
     for (xorbs) |object| chunk_count = try offsetAfter(chunk_count, object.chunks.len, 1);
@@ -287,7 +322,6 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
         for (file.segments) |segment| materialized += segment.unpacked_segment_bytes;
     }
 
-    // Write footer fields explicitly to avoid host-layout dependencies
     try putU64(&output, allocator, 1);
     try putU64(&output, allocator, header_size);
     try putU64(&output, allocator, xorb_info_offset);
@@ -297,9 +331,9 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
     try putU64(&output, allocator, xorbs.len);
     try putU64(&output, allocator, chunk_lookup_offset);
     try putU64(&output, allocator, chunk_locations.len);
-    try output.appendNTimes(allocator, 0, 32); // No HMAC key
-    try putU64(&output, allocator, 0); // Creation timestamp
-    try putU64(&output, allocator, std.math.maxInt(u64)); // No expiry
+    try output.appendNTimes(allocator, 0, 32);
+    try putU64(&output, allocator, 0);
+    try putU64(&output, allocator, std.math.maxInt(u64));
     try output.appendNTimes(allocator, 0, 48);
     try putU64(&output, allocator, stored_on_disk);
     try putU64(&output, allocator, materialized);
@@ -309,27 +343,47 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
     return output.toOwnedSlice(allocator);
 }
 
+/// The fixed layout at the end of a shard
 pub const Footer = struct {
+    /// True when the shard has a sorted file lookup table
     has_file_lookup: bool = true,
+    /// True when the shard has a sorted Xorb lookup table
     has_xorb_lookup: bool = true,
+    /// Start of the file records
     file_info_offset: usize,
+    /// Start of the Xorb records
     xorb_info_offset: usize,
+    /// Start of the file lookup table
     file_lookup_offset: usize,
+    /// Number of file records
     file_count: usize,
+    /// Start of the Xorb lookup table
     xorb_lookup_offset: usize,
+    /// Number of Xorb records
     xorb_count: usize,
+    /// Start of the chunk lookup table
     chunk_lookup_offset: usize,
+    /// Number of chunk lookup entries
     chunk_count: usize,
+    /// Key the chunk hashes were written with
     chunk_hash_key: hashing.Hash,
+    /// Creation time in seconds
     creation_timestamp: u64,
+    /// Expiry time in seconds
     expiry: u64,
+    /// Start of the footer
     footer_offset: usize,
 };
 
+/// Reads records and lookups from shard bytes the caller owns
+/// Keep the bytes alive and unchanged while the reader is in use
 pub const Reader = struct {
+    /// The complete shard
     data: []const u8,
+    /// Parsed footer
     footer: Footer,
 
+    /// Checks the header and footer and prepares the lookups
     pub fn init(data: []const u8) !Reader {
         if (data.len < header_size + 2 * entry_size) return error.InvalidShard;
         if (!std.mem.eql(u8, data[0..32], &magic)) return error.InvalidShard;
@@ -398,6 +452,7 @@ pub const Reader = struct {
         return .{ .data = data, .footer = footer };
     }
 
+    /// Returns the record for one file ID, or null when the shard has none
     pub fn findFile(self: Reader, hash: hashing.Hash) !?FileInfo {
         if (!self.footer.has_file_lookup) {
             var file_index: u32 = 0;
@@ -425,6 +480,7 @@ pub const Reader = struct {
         return null;
     }
 
+    /// Returns the record for one Xorb, or null when the shard has none
     pub fn findXorb(self: Reader, hash: hashing.Hash) !?XorbInfo {
         if (!self.footer.has_xorb_lookup) {
             var xorb_index: u32 = 0;
@@ -452,13 +508,14 @@ pub const Reader = struct {
         return null;
     }
 
+    /// Returns an iterator over every placement of one chunk hash
     pub fn findChunks(self: Reader, hash: hashing.Hash) !ChunkLookup {
         const table = self.data[self.footer.chunk_lookup_offset..self.footer.footer_offset];
         if (table.len / @sizeOf(ChunkLocation) != self.footer.chunk_count) return error.InvalidOffset;
         return ChunkLookup.init(self, std.mem.bytesAsSlice(ChunkLocation, table), hash);
     }
 
-    /// Builds the missing lookup once for a sequential shard used for dedup
+    /// Builds the chunk lookup for a shard that was written without one
     pub fn indexChunks(self: Reader, allocator: std.mem.Allocator) ![]ChunkLocation {
         const table = try allocator.alloc(ChunkLocation, self.footer.chunk_count);
         errdefer allocator.free(table);
@@ -493,6 +550,7 @@ pub const Reader = struct {
         return low;
     }
 
+    /// Returns the file record at entry `index`
     pub fn fileAt(self: Reader, index: u32) !FileInfo {
         const offset = try offsetAfter(self.footer.file_info_offset, index, entry_size);
         if (offset >= self.footer.xorb_info_offset) return error.InvalidOffset;
@@ -515,6 +573,7 @@ pub const Reader = struct {
         };
     }
 
+    /// Returns the Xorb record at entry `index`
     pub fn xorbAt(self: Reader, index: u32) !XorbInfo {
         const offset = try offsetAfter(self.footer.xorb_info_offset, index, entry_size);
         if (offset >= self.footer.file_lookup_offset) return error.InvalidOffset;
@@ -602,9 +661,12 @@ fn validateLookupOrder(data: []const u8, start: usize, count: usize, stride: usi
     }
 }
 
+/// A file record and the storage it owns
 pub const OwnedFile = struct {
+    /// The record
     value: File,
 
+    /// Releases the record storage
     pub fn deinit(self: *OwnedFile, allocator: std.mem.Allocator) void {
         allocator.free(self.value.segments);
         allocator.free(self.value.verification);
@@ -612,23 +674,34 @@ pub const OwnedFile = struct {
     }
 };
 
+/// A Xorb record and the storage it owns
 pub const OwnedXorb = struct {
+    /// The record
     value: Xorb,
 
+    /// Releases the record storage
     pub fn deinit(self: *OwnedXorb, allocator: std.mem.Allocator) void {
         allocator.free(self.value.chunks);
         self.* = undefined;
     }
 };
 
+/// A file record read through a `Reader`
 pub const FileInfo = struct {
+    /// Reader the record lives in
     reader: Reader,
+    /// Start of the record
     offset: usize,
+    /// End of the record
     end: usize,
+    /// File ID
     hash: hashing.Hash,
+    /// File flags
     flags: u32,
+    /// Number of segments
     count: u32,
 
+    /// Returns segment `index`
     pub fn segment(self: FileInfo, index: u32) !Segment {
         if (index >= self.count) return error.InvalidRange;
         const offset = self.offset + entry_size * (@as(usize, index) + 1);
@@ -641,6 +714,7 @@ pub const FileInfo = struct {
         };
     }
 
+    /// Returns the stored verification hash of segment `index`
     pub fn verification(self: FileInfo, index: u32) !hashing.Hash {
         if (self.flags & verification_flag == 0 or index >= self.count) return error.InvalidRange;
         return readHash(
@@ -649,11 +723,13 @@ pub const FileInfo = struct {
         );
     }
 
+    /// Returns the stored whole-file SHA-256, or null
     pub fn sha256(self: FileInfo) !?hashing.Hash {
         if (self.flags & metadata_extension_flag == 0) return null;
         return try readHash(self.reader.data, self.end - entry_size);
     }
 
+    /// Copies the record into storage owned by the caller
     pub fn decode(self: FileInfo, allocator: std.mem.Allocator) !OwnedFile {
         const segments = try allocator.alloc(Segment, self.count);
         errdefer allocator.free(segments);
@@ -676,16 +752,22 @@ pub const FileInfo = struct {
     }
 };
 
+/// Iterates over every placement of one chunk hash
 pub const ChunkLookup = struct {
+    /// Reader the table lives in
     reader: Reader,
+    /// Hash being looked up
     hash: hashing.Hash,
+    /// Entries not yet returned
     remaining: []const ChunkLocation,
 
+    /// Starts a lookup at the first entry that can match `hash`
     pub fn init(reader: Reader, table: []const ChunkLocation, hash: hashing.Hash) ChunkLookup {
         const i = std.sort.lowerBound(ChunkLocation, table, hashing.truncated(hash), ChunkLocation.compare);
         return .{ .reader = reader, .hash = hash, .remaining = table[i..] };
     }
 
+    /// Returns the next placement, or null when no entry matches
     pub fn next(self: *ChunkLookup) !?ChunkInfo {
         while (self.remaining.len != 0) {
             const entry = self.remaining[0];
@@ -700,19 +782,30 @@ pub const ChunkLookup = struct {
     }
 };
 
+/// Where one chunk can be found
 pub const ChunkInfo = struct {
+    /// The Xorb that holds the chunk
     object: XorbInfo,
+    /// Chunk index inside that Xorb
     index: u32,
 };
 
+/// A Xorb record read through a `Reader`
 pub const XorbInfo = struct {
+    /// Reader the record lives in
     reader: Reader,
+    /// Start of the record
     offset: usize,
+    /// Object hash
     hash: hashing.Hash,
+    /// Number of chunks
     count: u32,
+    /// Total decoded size of every chunk
     raw_size: u32,
+    /// Encoded size of the object, or zero when unknown
     serialized_size: u32,
 
+    /// Returns chunk `index`
     pub fn chunk(self: XorbInfo, index: u32) !Chunk {
         if (index >= self.count) return error.InvalidRange;
         const offset = self.offset + entry_size * (@as(usize, index) + 1);
@@ -724,6 +817,7 @@ pub const XorbInfo = struct {
         };
     }
 
+    /// Copies the record into storage owned by the caller
     pub fn decode(self: XorbInfo, allocator: std.mem.Allocator) !OwnedXorb {
         const chunks = try allocator.alloc(Chunk, self.count);
         errdefer allocator.free(chunks);

@@ -1,3 +1,5 @@
+//! Download tests that run against the public module
+
 const std = @import("std");
 const xet = @import("xet");
 const support = @import("test_support");
@@ -121,7 +123,6 @@ test "HTTP upload and download support fixed chunk boundaries" {
         .strategy = fixed.strategy(),
     });
     try std.testing.expect(xet.hash.eql(published.file_hash, expected_hash));
-    // Canonical boundaries must disagree with the fixed-boundary upload
     const canonical_chunks = try xet.chunker.chunkBuffer(allocator, data);
     defer allocator.free(canonical_chunks);
     try std.testing.expect(canonical_chunks.len > 1);
@@ -192,7 +193,6 @@ test "canceled object body read preserves the cancel error" {
     defer allocator.free(@constCast(responses[1].body));
     responses[2].body = object.bytes;
     try server.start();
-    // All headers and the plan fit before this offset in the 128 KiB object
     const io = support.cancelAfterReadBytes(16 * 1024);
     defer support.stopCanceling();
     var client = try xet.Client.init(allocator, io, server.origin, "");

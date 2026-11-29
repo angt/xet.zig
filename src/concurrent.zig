@@ -1,4 +1,5 @@
-//! Bounded concurrent transfer helpers built on `std.Io.Select`
+//! Bounded concurrent transfers built on `std.Io.Select`
+//! Uploads, downloads and whole-file checks run a small window of tasks at once
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -13,18 +14,30 @@ const xorb = @import("xorb.zig");
 const UploadCompletion = union(enum) { result: *UploadTask };
 const TermCompletion = union(enum) { result: ?*TermTask };
 
-/// Copies up to `window` in-flight Xorbs and requires a thread-safe allocator and store
+/// Store wrapper that sends up to `window` Xorbs at once
+/// Shards wait for the outstanding Xorbs and then go out in order
+/// Needs a thread-safe allocator and a thread-safe downstream store
 pub const UploadStore = struct {
+    /// Allocator for the task pool and the staged copies
     allocator: std.mem.Allocator,
+    /// Io used to run the tasks
     io: std.Io,
+    /// Store that receives every object
     downstream: storage.Store,
+    /// Slots for the finished tasks
     completions: []UploadCompletion,
+    /// One reusable task per slot
     pool: []UploadTask,
+    /// Tasks that are ready to run
     free_head: ?*UploadTask = null,
+    /// Waits for the next finished task
     select: std.Io.Select(UploadCompletion),
+    /// Tasks that are still running
     in_flight: usize = 0,
+    /// First error a task reported
     first_error: ?anyerror = null,
 
+    /// Creates a store that keeps up to `window` uploads in flight
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -51,6 +64,7 @@ pub const UploadStore = struct {
         };
     }
 
+    /// Wait for nothing and release the staged buffers and the pool
     pub fn deinit(self: *UploadStore) void {
         self.select.cancelDiscard();
         for (self.pool) |*task| task.releaseBuffer(self.allocator);
@@ -58,6 +72,7 @@ pub const UploadStore = struct {
         self.allocator.free(self.completions);
     }
 
+    /// Returns a store that forwards to this queue
     pub fn store(self: *UploadStore) storage.Store {
         return .{ .context = self, .put_fn = put };
     }
@@ -96,6 +111,7 @@ pub const UploadStore = struct {
         self.in_flight -= 1;
     }
 
+    /// Waits for every running task and reports the first error
     pub fn finish(self: *UploadStore) !void {
         while (self.in_flight != 0) try self.awaitOne();
         for (self.pool) |*task| task.releaseBuffer(self.allocator);
@@ -128,14 +144,18 @@ const UploadTask = struct {
     }
 };
 
+/// Limits for one concurrent download
 pub const ConsumeOptions = struct {
+    /// Terms fetched at once
     window: usize = 4,
-    /// Bounds prefetch by `window * max_term_size` and streams larger terms
+    /// Bounds prefetch by `window * max_term_size`, larger terms stream serially
     max_term_size: usize = constants.max_xorb_size,
+    /// Caller chunk boundaries used for the whole-file check
     strategy: ?chunker.Strategy = null,
 };
 
-/// Decode prefetched terms in file order
+/// Decodes prefetched terms into `sink` and returns the bytes written
+/// Output keeps file order even when terms finish out of order
 pub fn consume(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -147,7 +167,8 @@ pub fn consume(
     return consumePass(allocator, io, plan, opener, sink, opts, false);
 }
 
-/// Verifies whole files from immutable storage using their canonical cuts
+/// Decodes and verifies one whole file from immutable storage
+/// Uses the canonical chunk boundaries, so the file ID check needs no strategy
 pub fn consumeFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -262,9 +283,7 @@ fn consumePass(
         for (plan.terms) |term| total += term.unpacked_length;
         break :blk total - plan.offset_into_first_range;
     };
-    // An empty range needs no prefetch and keeps whole-file hash verification
     if (wanted == 0) return recon.consumeWith(allocator, plan, opener, sink, opts.strategy);
-    // Skipped bytes still have to be decoded, so the bound counts them
     const end = plan.offset_into_first_range + wanted;
     var needed: usize = 0;
     var total: u64 = 0;
@@ -299,7 +318,6 @@ fn consumePass(
         .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
-        // Parallelize chunking inside a worker only when no other term can run
         .batch_io = if (needed == 1 or opts.window == 1) io else null,
         .skip = plan.offset_into_first_range,
     };
@@ -310,7 +328,6 @@ fn consumePass(
     defer allocator.free(tasks);
     for (tasks) |*task| task.* = .{ .context = &context };
     defer for (tasks) |*task| task.deinit();
-    // Workers must stop before their tasks and context are freed
     defer select.cancelDiscard();
 
     var next: usize = 0;
@@ -327,7 +344,6 @@ fn consumePass(
             task.nodes.clearRetainingCapacity();
             task.ready = false;
             next += 1;
-            // On the immutable file path these terms select the same object bytes
             if (repeatable) {
                 while (next < needed and std.meta.eql(term, plan.terms[next])) next += 1;
             }
@@ -340,7 +356,6 @@ fn consumePass(
         const task = &tasks[consumed % opts.window];
         while (!task.ready) {
             const finished = (try select.await()).result.?;
-            // Await synchronizes task writes while allowing out-of-order completion
             finished.ready = true;
         }
         if (task.err) |err| return err;
@@ -362,27 +377,47 @@ fn consumePass(
     return context.written;
 }
 
+/// State shared by the tasks of one pass
 const Context = struct {
+    /// Io for batching, or null to hash on the calling thread
     batch_io: ?std.Io,
+    /// Allocator for the task buffers
     allocator: std.mem.Allocator,
+    /// Opens the term sources
     opener: stream.Opener,
+    /// Writer that receives the decoded bytes
     sink: *std.Io.Writer,
+    /// The plan being decoded
     plan: *const recon.Plan,
+    /// Bytes the caller asked for
     wanted: u64,
+    /// True when the verifier hashes whole terms
     hash_terms: bool,
+    /// Bytes still to skip before the first write
     skip: u64,
+    /// Bytes written so far
     written: u64 = 0,
 };
 
 const TermTask = struct {
+    /// One term being fetched or decoded by a worker
+    /// State shared by every task of one pass
     context: *Context,
+    /// Index of the term in the plan
     index: usize = undefined,
+    /// How often the term is repeated in the plan
     repetitions: usize = undefined,
+    /// True once the task has finished
     ready: bool = false,
+    /// Where the term is read from
     location: recon.Location = undefined,
+    /// Storage the fetched bytes land in
     buffer: []u8 = &.{},
+    /// The fetched bytes
     data: []u8 = &.{},
+    /// Hashes and sizes of the fetched chunks
     nodes: std.ArrayList(hashing.Node) = .empty,
+    /// Error this task reported
     err: ?anyerror = null,
 
     fn resize(self: *TermTask, size: usize) !void {
@@ -526,7 +561,7 @@ const TestFetch = struct {
             return error.ReadFailed;
         }
         if (parent.failure == .decode and self.index == 0 and self.position == 0) {
-            try writer.writeAll(&.{1}); // Unsupported chunk version
+            try writer.writeAll(&.{1});
             self.position = 1;
             return 1;
         }
@@ -1021,7 +1056,6 @@ test "concurrent fallbacks keep the caller chunk strategy for whole-file verific
         }, &test_fetch.writer, opts);
         try std.testing.expectEqualStrings(data, test_fetch.output.items);
 
-        // Dropping the strategy falls back to canonical boundaries and mismatches
         test_fetch.output.clearRetainingCapacity();
         var plain = case.opts;
         plain.strategy = null;
@@ -1279,7 +1313,6 @@ const GateFetch = struct {
                 self.failed.store(true, .release);
                 return error.InjectedFailure;
             }
-            // Term zero waits for the failing fetch so the failure lands first
             if (self.gate and index == 0) {
                 for (0..1000) |_| {
                     if (self.failed.load(.acquire)) break;
@@ -1331,7 +1364,6 @@ const term_urls = [_][]const u8{
 
 fn termLocation(hash: hashing.Hash, index: usize) recon.Location {
     const start: u32 = @intCast(index);
-    // Each one-byte record is an 8-byte header plus its payload
     const record_start: u64 = index * 9;
     return .{
         .hash = hash,
@@ -1360,7 +1392,6 @@ test "range reads never prefetch terms beyond the requested output" {
     var plan = try recon.Plan.init(allocator, &terms, &locations);
     defer plan.deinit(allocator);
     plan.output_length = 1;
-    // Fetching the second term would fail, so only a bounded schedule can succeed
     var source = GateFetch{ .bytes = object.bytes, .fail_index = 1 };
     defer source.output.deinit(allocator);
     const count = try consume(allocator, std.testing.io, &plan, .{
@@ -1420,7 +1451,6 @@ test "offset ranges prefetch the terms the skipped bytes pass through" {
         });
         try std.testing.expectEqual(case.length, count);
         try std.testing.expectEqualStrings(case.expected, source.output.items);
-        // Skipped bytes are decoded too, so the schedule ends at offset plus length
         try std.testing.expectEqual(
             @as(usize, @intCast(case.offset + case.length)),
             source.opens.load(.monotonic),
@@ -1446,7 +1476,6 @@ test "prefetch reports a fetch error only when its term reaches file order" {
     };
     var plan = try recon.Plan.init(allocator, &terms, &locations);
     defer plan.deinit(allocator);
-    // The second fetch fails before the first starts, yet the first term still decodes
     var source = GateFetch{ .bytes = object.bytes, .fail_index = 1, .gate = true };
     defer source.output.deinit(allocator);
     try std.testing.expectError(error.InjectedFailure, consume(allocator, std.testing.io, &plan, .{
@@ -1555,7 +1584,6 @@ test "upload slots survive allocation failure and release staging at finish" {
         try std.testing.expectError(error.OutOfMemory, uploader.store().put(item));
         tracked.fail_index = std.math.maxInt(usize);
         try uploader.store().put(item);
-        // The second object of the same size can reuse the completed slot
         tracked.fail_index = tracked.alloc_index;
         try uploader.store().put(item);
         try uploader.finish();
@@ -1699,7 +1727,6 @@ test "whole-file verification accepts alternative framing and reads its source o
     ));
     try std.testing.expectEqual(@as(usize, 1), source.opens);
 
-    // Even when the ID matches the frames, the default strategy uses canonical cuts
     source.opens = 0;
     plan.file_hash = try hashing.file(gpa, framed[0].nodes);
     sink.end = 0;

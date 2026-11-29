@@ -1,4 +1,5 @@
-//! White-box imports for the package tests
+//! White box imports for the package tests
+//! Every module is reached through this root, so the tests exercise the real code
 
 pub const Client = @import("http.zig").Client;
 pub const Hash = hash.Hash;

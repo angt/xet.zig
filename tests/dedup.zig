@@ -1,3 +1,5 @@
+//! Deduplication tests that run against the public module
+
 const std = @import("std");
 const xet = @import("xet");
 const support = @import("test_support");

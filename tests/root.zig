@@ -1,3 +1,5 @@
+//! Integration tests for the public `xet` module
+
 test {
     _ = @import("dedup.zig");
     _ = @import("download.zig");

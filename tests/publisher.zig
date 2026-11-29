@@ -1,3 +1,5 @@
+//! Publisher tests that run against the public module
+
 const std = @import("std");
 const xet = @import("xet");
 const support = @import("test_support");
@@ -72,7 +74,6 @@ test "a retained payload is freed through its owning allocator" {
         }
     };
     var retain = Retainer{};
-    // The shared writer allocates the payload, not the publisher that installed the listener
     var publisher_tracker = support.TrackingAllocator{ .backing = allocator };
     defer publisher_tracker.deinit();
     var writer_tracker = support.TrackingAllocator{ .backing = allocator };
@@ -308,11 +309,9 @@ test "BatchPublisher patches only the segments awaiting the open Xorb" {
         batch.plans.items[0].file.segments[0].xorb_hash,
     );
 
-    // A later Xorb must not rewrite terms that are already resolved
     batch.resolveOpenXorb(null, xet.hash.data("other"));
     try std.testing.expectEqual(open_hash, batch.plans.items[0].file.segments[1].xorb_hash);
 
-    // One flush per file leaves exactly the newest term waiting
     for (0..64) |_| {
         var next = try openXorbPlan(allocator, "many");
         try batch.append(&next);
@@ -382,7 +381,6 @@ test "a spent shared publisher keeps the next publisher's listener" {
     try std.testing.expectEqual(@as(usize, 1), observer.calls);
     try first.acceptPlan();
 
-    // The same observer context is reused, but only the newer install is current
     var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
     try second.write("bravo");
     first.deinit();
@@ -407,20 +405,17 @@ test "a shared writer allows one active publisher at a time" {
     defer if (retain_first) first.deinit();
     try first.write("a");
 
-    // A second publisher would let first's segment span b at [0, 2)
     try std.testing.expectError(
         error.ActivePublisher,
         xet.store.Publisher.init(allocator, destination.store(), opts),
     );
 
-    // A finished plan keeps the claim until its batch accepts it
     var first_plan = try first.finishPlan();
     defer first_plan.deinit(allocator);
     try std.testing.expectError(
         error.ActivePublisher,
         xet.store.Publisher.init(allocator, destination.store(), opts),
     );
-    // Accepting hands the writer on while the earlier handle stays alive
     try first.acceptPlan();
     var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
     defer second.deinit();
@@ -428,7 +423,6 @@ test "a shared writer allows one active publisher at a time" {
     first.deinit();
     retain_first = false;
 
-    // The spent handle must not release the claim the newer file now owns
     try std.testing.expectError(
         error.ActivePublisher,
         xet.store.Publisher.init(allocator, destination.store(), opts),
@@ -437,13 +431,11 @@ test "a shared writer allows one active publisher at a time" {
     defer second_plan.deinit(allocator);
     try second.acceptPlan();
 
-    // Each file owns only the Xorb range its own chunks produced
     try std.testing.expectEqual(@as(u32, 0), first_plan.file.segments[0].chunk_index_start);
     try std.testing.expectEqual(@as(u32, 1), first_plan.file.segments[0].chunk_index_end);
     try std.testing.expectEqual(@as(u32, 1), second_plan.file.segments[0].chunk_index_start);
     try std.testing.expectEqual(@as(u32, 2), second_plan.file.segments[0].chunk_index_end);
 
-    // Recon is the check the interleaved ranges failed
     const first_hash = first_plan.file.hash;
     const second_hash = second_plan.file.hash;
     const open_hash = try writer.flush();
@@ -457,7 +449,6 @@ test "a shared writer allows one active publisher at a time" {
     try reconstructCapturedPackage(allocator, &destination, first_hash, "a");
     try reconstructCapturedPackage(allocator, &destination, second_hash, "b");
 
-    // Abandoning a publisher also releases the writer
     var abandoned = try xet.store.Publisher.init(allocator, destination.store(), opts);
     try abandoned.write("c");
     abandoned.deinit();
@@ -506,7 +497,6 @@ test "a rejected publisher leaves the active file's chunking strategy alone" {
     defer publisher.deinit();
     try publisher.write("a");
 
-    // Resetting the borrowed strategy here would rewrite the chunk already in flight
     const resets = context.resets;
     try std.testing.expectError(
         error.ActivePublisher,
@@ -519,7 +509,6 @@ test "a rejected publisher leaves the active file's chunking strategy alone" {
     defer plan.deinit(allocator);
     try std.testing.expectEqual(@as(u32, 2), plan.file.segments[0].chunk_index_end);
 
-    // The same input without an interleaved init chunks and hashes identically
     var control_destination = support.MemoryStore{ .allocator = allocator };
     defer control_destination.deinit();
     var control = try xet.store.Publisher.init(allocator, control_destination.store(), .{
@@ -552,7 +541,6 @@ test "a finished plan keeps its claim until the batch accepts it" {
     var plan = try publisher.finishPlan();
     defer plan.deinit(allocator);
 
-    // The windows between finishPlan and append still own the chunks
     try std.testing.expectError(error.ActivePublisher, writer.rollback());
     try std.testing.expectError(error.ActivePublisher, writer.discardBuffered());
     try std.testing.expectError(error.ActivePublisher, writer.flush());
@@ -583,7 +571,6 @@ test "an abandoned plan releases the claim a later file needs" {
     defer writer.deinit();
     const opts: xet.store.PublisherOptions = .{ .compression = .none, .xorb_writer = &writer };
 
-    // A caller that builds a plan and never appends must not wedge the writer
     var abandoned = try xet.store.Publisher.init(allocator, destination.store(), opts);
     try abandoned.write("abandoned");
     var plan = try abandoned.finishPlan();
@@ -615,7 +602,6 @@ test "an active publisher rejects direct writer mutations" {
     defer publisher.deinit();
     try publisher.write("a");
 
-    // Closing, filling or re-marking the Xorb here would leave the file's segment stale
     try std.testing.expectError(error.ActivePublisher, writer.mark());
     try std.testing.expectError(error.ActivePublisher, writer.flush());
     try std.testing.expectError(error.ActivePublisher, writer.takeXorbs());
@@ -631,7 +617,6 @@ test "an active publisher rejects direct writer mutations" {
     try std.testing.expectEqual(@as(u32, 0), plan.file.segments[0].chunk_index_start);
     try std.testing.expectEqual(@as(u32, 2), plan.file.segments[0].chunk_index_end);
 
-    // Only the publisher's own close may empty the Xorb it filled
     try publisher.acceptPlan();
     const open_hash = try writer.flush();
     @constCast(plan.file.segments)[0].xorb_hash = open_hash;
@@ -655,7 +640,6 @@ test "an active publisher rejects direct writer rollback and discard" {
     defer publisher.deinit();
     try publisher.write("a");
 
-    // Dropping the open segment would leave the file's term naming a missing chunk
     try std.testing.expectError(error.ActivePublisher, writer.rollback());
     try std.testing.expectError(error.ActivePublisher, writer.discardBuffered());
     try std.testing.expectEqual(@as(u32, 1), writer.count());
@@ -694,7 +678,6 @@ test "a raw rollback leaves the chunks an accepted plan committed" {
     try first.write("a");
     var first_plan = try first.finishPlan();
     defer first_plan.deinit(allocator);
-    // Accepting the plan commits its chunks, so a later raw cleanup stops below them
     try first.acceptPlan();
     first.deinit();
     try writer.rollback();
@@ -727,12 +710,10 @@ test "the owning publisher's abort retires its claim and keeps committed chunks"
     defer first_plan.deinit(allocator);
     try first.acceptPlan();
 
-    // The abandoned file drops only its own chunks, leaving the first file's alone
     var abandoned = try xet.store.Publisher.init(allocator, destination.store(), opts);
     try abandoned.write("bb");
     abandoned.abort();
     try std.testing.expectEqual(@as(u32, 1), writer.count());
-    // The abort released the claim, so a stale deinit cannot disturb the next file
     abandoned.deinit();
 
     var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
@@ -778,7 +759,6 @@ test "an abandoned empty publisher keeps the previous file's chunks" {
     try first.acceptPlan();
     first.deinit();
 
-    // An empty file owns no chunks, so its cleanup must stop at the previous file
     var empty = try xet.store.Publisher.init(allocator, destination.store(), opts);
     empty.deinit();
 
@@ -852,7 +832,6 @@ test "deinit rolls back a shared writer after a failed finish plan" {
                 return error.TestUnexpectedFinishPlanSuccess;
             } else |_| {}
 
-            // A failed plan leaves the file's bytes in the shared writer
             publisher.deinit();
             try std.testing.expectEqual(@as(u32, 0), writer.count());
             try std.testing.expectEqual(@as(u64, 0), writer.rawSize());
@@ -1166,7 +1145,6 @@ test "a flush resolves only the segment the open Xorb owns" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    // One Xorb per chunk makes every added chunk close the open Xorb
     var fixed = try xet.chunker.Fixed.init(1);
     var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
         .compression = .none,
@@ -1188,7 +1166,6 @@ test "takeXorbs resets the rollback floor to the empty writer" {
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
 
-    // A closed Xorb leaves one metadata entry, and marking keeps it
     try writer.add(.{ .data = "a", .hash = xet.hash.data("a") });
     _ = try writer.flush();
     try writer.mark();
@@ -1200,7 +1177,6 @@ test "takeXorbs resets the rollback floor to the empty writer" {
     try std.testing.expectEqual(@as(usize, 1), taken.len);
 
     try writer.add(.{ .data = "b", .hash = xet.hash.data("b") });
-    // The metadata was handed over, so the floor must now sit at empty
     try writer.rollback();
     try std.testing.expectEqual(@as(usize, 0), writer.xorbs.items.len);
     try std.testing.expectEqual(@as(u32, 0), writer.count());
@@ -1218,7 +1194,6 @@ test "acceptPlan before finishPlan is refused" {
     defer first.deinit();
     try first.write("a");
 
-    // Accepting here would release the claim while this file can still write
     try std.testing.expectError(error.PlanNotFinished, first.acceptPlan());
     try std.testing.expectError(
         error.ActivePublisher,
@@ -1236,7 +1211,6 @@ test "acceptPlan before finishPlan is refused" {
     defer second_plan.deinit(allocator);
     try second.acceptPlan();
 
-    // Each file keeps the Xorb range its own chunks produced
     try std.testing.expectEqual(@as(u32, 0), first_plan.file.segments[0].chunk_index_start);
     try std.testing.expectEqual(@as(u32, 1), first_plan.file.segments[0].chunk_index_end);
     try std.testing.expectEqual(@as(u32, 1), second_plan.file.segments[0].chunk_index_start);
@@ -1265,7 +1239,6 @@ test "pack and Publisher honor max_xorb_chunks with matching hashes and recon" {
 }
 
 test "a writer cannot redirect a flush to another store" {
-    // Delivery is bound at init, so no store can be skipped by a later flush
     try std.testing.expect(!@hasDecl(xet.store.XorbWriter, "flushTo"));
     try std.testing.expect(!@hasDecl(xet.store.XorbWriter, "flushCommitted"));
 }
@@ -1281,7 +1254,6 @@ test "a duplicate chunk flushed again stays stored in the writer's one store" {
     try writer.add(chunk);
     const hash = try writer.flush();
     try writer.add(chunk);
-    // The repeat resolves to the same Xorb, which the bound store already holds
     try std.testing.expectEqual(hash, try writer.flush());
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
 }
@@ -1300,7 +1272,6 @@ test "a duplicate chunk flushed through a second writer reaches that writer's st
     const hash = try writer.flush();
     try std.testing.expectEqual(@as(usize, 1), first.count(.xorb));
 
-    // The second writer has never stored this Xorb, so its own store must receive it
     var other = xet.store.XorbWriter.init(allocator, second.store(), .none);
     defer other.deinit();
     try other.add(chunk);
@@ -1324,11 +1295,9 @@ test "the shared writer claim survives finalization until the plan is accepted" 
         fn next(raw: *anyopaque, _: []const u8, input: []const u8) !?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (input.len != 0) return input.len;
-            // Accepting here would hand the claim over before a plan exists
             if (self.owner) |owner| {
                 self.accept = if (owner.acceptPlan()) |_| null else |err| err;
             }
-            // A competing file must be refused for as long as this one finalizes
             if (xet.store.Publisher.init(
                 self.destination.allocator,
                 self.destination.store(),
@@ -1359,7 +1328,6 @@ test "the shared writer claim survives finalization until the plan is accepted" 
 
     var plan = try publisher.finishPlan();
     defer plan.deinit(allocator);
-    // The callback saw a live claim and no plan, so it could not spend either
     try std.testing.expectEqual(@as(?anyerror, error.PlanNotFinished), state.accept);
     try std.testing.expectEqual(@as(?anyerror, error.ActivePublisher), state.during);
     try std.testing.expectError(
@@ -1385,7 +1353,6 @@ test "acceptPlan from a finalization callback neither commits nor leaks chunks" 
         fn next(raw: *anyopaque, _: []const u8, input: []const u8) !?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (input.len != 0) return input.len;
-            // The final boundary runs inside finishPlan, before a plan exists
             if (self.publisher) |publisher| {
                 self.outcome = if (publisher.acceptPlan()) |_| null else |err| err;
             }
@@ -1406,13 +1373,11 @@ test "acceptPlan from a finalization callback neither commits nor leaks chunks" 
     try publisher.write("abandoned");
 
     try std.testing.expectError(error.InjectedStrategyFailure, publisher.finishPlan());
-    // Accepting mid-finalization would release the claim while the plan is unbuilt
     try std.testing.expectEqual(
         @as(?anyerror, error.PlanNotFinished),
         state.outcome,
     );
 
-    // The abandoned file owns its chunks, so none may survive in the shared writer
     publisher.deinit();
     try std.testing.expectEqual(@as(u32, 0), writer.count());
     try std.testing.expectEqual(@as(usize, 0), writer.xorbs.items.len);
@@ -1431,7 +1396,6 @@ test "abort from the final boundary callback refuses to build a plan" {
         fn next(raw: *anyopaque, _: []const u8, input: []const u8) !?usize {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (input.len != 0) return input.len;
-            // This is the final boundary, which runs inside finishPlan
             if (!self.aborted) {
                 self.aborted = true;
                 self.publisher.?.abort();
@@ -1453,7 +1417,6 @@ test "abort from the final boundary callback refuses to build a plan" {
     try publisher.write("abandoned");
 
     try std.testing.expectError(error.WriteFailed, publisher.finishPlan());
-    // A cancelled file owns no chunk, so the shared writer must stay empty
     publisher.deinit();
     try std.testing.expectEqual(@as(u32, 0), writer.count());
     try std.testing.expectEqual(@as(usize, 0), writer.xorbs.items.len);
@@ -1490,7 +1453,6 @@ test "an unshared publisher cancelled by its final callback keeps no plan" {
     state.publisher = &publisher;
     try publisher.write("abandoned");
 
-    // Nothing may be published, since the file cancelled its own finalization
     try std.testing.expectError(error.WriteFailed, publisher.finish());
     try std.testing.expectEqual(@as(usize, 0), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
@@ -1526,7 +1488,6 @@ test "abort from a boundary callback fails the write that triggered it" {
     });
     state.publisher = &publisher;
 
-    // The boundary hands back a chunk after cancelling, which must not be kept
     try std.testing.expectError(error.WriteFailed, publisher.write("abc"));
     try std.testing.expectEqual(@as(u32, 0), writer.count());
     try std.testing.expectError(error.WriteFailed, publisher.finishPlan());
@@ -1545,7 +1506,6 @@ test "abort from a store listener refuses the finish that emitted it" {
             operation: xet.store.Operation,
         ) !xet.store.OperationDisposition {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            // The Xorb is announced after its stored operation, exactly as a session does
             if (operation == .store and self.publisher != null) {
                 const owner = self.publisher.?;
                 self.publisher = null;
@@ -1571,7 +1531,6 @@ test "abort from a store listener refuses the finish that emitted it" {
     state.publisher = &publisher;
     try publisher.write("abandoned");
 
-    // The listener dropped the Xorb whose announcement follows its own delivery
     try std.testing.expectError(error.WriteFailed, publisher.finish());
     try std.testing.expectEqual(@as(usize, 0), state.announced);
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
@@ -1594,7 +1553,6 @@ test "a store listener's abort keeps the claim until its callback returns" {
                 if (self.owner) |owner| {
                     self.owner = null;
                     owner.abort();
-                    // The cancelled file still owns the writer while it finalizes
                     if (xet.store.Publisher.init(
                         self.destination.allocator,
                         self.destination.store(),

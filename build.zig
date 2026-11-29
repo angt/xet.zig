@@ -61,4 +61,16 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(bench);
     run.addPassthruArgs();
     b.step("bench", "Measure offline directory snapshot ingestion").dependOn(&run.step);
+
+    const docs_lib = b.addLibrary(.{
+        .name = "xet",
+        .root_module = public,
+        .linkage = .static,
+    });
+    const docs = b.addInstallDirectory(.{
+        .source_dir = docs_lib.getEmittedDocs(),
+        .install_dir = .prefix,
+        .install_subdir = "docs",
+    });
+    b.step("docs", "Generate API documentation").dependOn(&docs.step);
 }

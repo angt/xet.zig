@@ -1,3 +1,5 @@
+//! Report writers for the snapshot benchmark
+
 const std = @import("std");
 const builtin = @import("builtin");
 const xet = @import("xet");
@@ -6,33 +8,57 @@ const Io = std.Io;
 const window = 8;
 const Ring = if (builtin.os.tag == .linux) std.os.linux.IoUring else void;
 
+/// How the benchmark submits object writes
 pub const Mode = enum { serial, threaded, uring };
+/// What one measured case reported
 pub const Counts = struct {
+    /// Xorbs written
     objects: usize = 0,
+    /// Reference operations reported by the session
     refs: usize = 0,
+    /// Shards written
     shards: usize = 0,
+    /// Bytes written by the store
     bytes: u64 = 0,
+    /// Most object writes that were pending at once
     peak_ops: usize = 0,
+    /// Write jobs submitted to the backend
     submits: usize = 0,
+    /// Bytes written for shards
     shard_bytes: usize = 0,
 };
+/// One object write that may still be running
 const Job = struct {
+    /// The session operation that owns the payload
     op: xet.Upload.Operation,
+    /// Byte offset of the payload in the temporary file
     offset: u64,
+    /// Running write, when the backend is threaded
     future: ?Io.Future(Io.File.WritePositionalError!void) = null,
 };
 
+/// Io used for every write
 io: Io,
+/// Append-only temporary file
 file: Io.File,
+/// Backend that runs the writes
 mode: Mode,
+/// io_uring used by the uring backend
 ring: ?Ring = null,
+/// End of the written data
 offset: u64 = 0,
+/// Pending writes
 jobs: [window]Job = undefined,
+/// Number of pending writes
 len: usize = 0,
+/// io_uring submissions issued so far
 submitted: usize = 0,
+/// Results of the current case
 counts: Counts = .{},
+/// When set, receives a checksum of every written object
 seed_checksum: ?*u64 = null,
 
+/// Creates a writer over one append-only temporary file
 pub fn init(io: Io, file: Io.File, mode: Mode) !Self {
     var self: Self = .{ .io = io, .file = file, .mode = mode };
     if (mode == .uring) {
@@ -42,11 +68,13 @@ pub fn init(io: Io, file: Io.File, mode: Mode) !Self {
     return self;
 }
 
+/// Releases the io_uring, if one was created
 pub fn deinit(self: *Self) void {
     std.debug.assert(self.len == 0);
     if (builtin.os.tag == .linux) if (self.ring) |*ring| ring.deinit();
 }
 
+/// Returns a store that writes objects through this writer
 pub fn store(self: *Self) xet.Store {
     return .{ .context = self, .put_fn = publish };
 }
@@ -61,6 +89,7 @@ fn publish(raw: *anyopaque, item: xet.Store.Item) !void {
     self.counts.shard_bytes += item.data.len;
 }
 
+/// Drains the session and writes every issued object
 pub fn pump(self: *Self, upload: *xet.Upload) !void {
     errdefer self.abort();
     while (upload.next()) |issued| {
@@ -89,9 +118,8 @@ pub fn pump(self: *Self, upload: *xet.Upload) !void {
         try self.submitRing();
 }
 
-/// A worker error still joins the other workers before releasing their payloads
+/// Joins the workers and releases the payloads of a failed case
 pub fn abort(self: *Self) void {
-    // An outstanding operation owns its data until terminal completion
     if (builtin.os.tag == .linux and self.submitted != 0) self.drainRing() catch {};
     for (self.jobs[0..self.len]) |*job| {
         if (job.future) |*f| f.await(self.io) catch {};
@@ -100,6 +128,7 @@ pub fn abort(self: *Self) void {
     self.len = 0;
 }
 
+/// Waits for every pending write
 pub fn flush(self: *Self) !void {
     if (self.len == 0) return;
     errdefer self.abort();
@@ -125,7 +154,6 @@ fn submitRing(self: *Self) !void {
     for (self.jobs[self.submitted..self.len], self.submitted..) |job, i| {
         _ = try ring.write(i, self.file.handle, job.op.work.store.data, job.offset);
     }
-    // A partial submission still leaves accepted entries in the kernel queue
     defer self.submitted = self.len - ring.sq_ready();
     while (ring.sq_ready() != 0) {
         self.counts.submits += 1;

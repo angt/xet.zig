@@ -1,3 +1,5 @@
+//! Shard tests that run against the public module
+
 const std = @import("std");
 const xet = @import("xet");
 const support = @import("test_support");
@@ -140,7 +142,7 @@ test "footerless and empty-lookup shards validate and plan with unknown encoded 
             .unpacked_segment_bytes = 5,
         }},
         .raw_size = 5,
-        .serialized_size = 0, // Unknown encoded length
+        .serialized_size = 0,
     }});
     defer allocator.free(full);
 
@@ -156,12 +158,12 @@ test "footerless and empty-lookup shards validate and plan with unknown encoded 
     @memcpy(empty_lookup[0..body_len], full[0..body_len]);
     @memcpy(empty_lookup[body_len..], full[full.len - xet.shard.footer_size ..]);
     const footer = empty_lookup[body_len..];
-    std.mem.writeInt(u64, footer[32..40], 0, .little); // file_count
-    std.mem.writeInt(u64, footer[40..48], body_len, .little); // xorb_lookup_offset
-    std.mem.writeInt(u64, footer[48..56], 0, .little); // xorb_count
-    std.mem.writeInt(u64, footer[56..64], body_len, .little); // chunk_lookup_offset
-    std.mem.writeInt(u64, footer[64..72], 0, .little); // chunk_count
-    std.mem.writeInt(u64, footer[192..200], body_len, .little); // footer_offset
+    std.mem.writeInt(u64, footer[32..40], 0, .little);
+    std.mem.writeInt(u64, footer[40..48], body_len, .little);
+    std.mem.writeInt(u64, footer[48..56], 0, .little);
+    std.mem.writeInt(u64, footer[56..64], body_len, .little);
+    std.mem.writeInt(u64, footer[64..72], 0, .little);
+    std.mem.writeInt(u64, footer[192..200], body_len, .little);
 
     for ([_][]const u8{ footerless, empty_lookup }) |bytes| {
         const reader = try xet.shard.Reader.init(bytes);
