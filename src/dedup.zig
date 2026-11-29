@@ -48,7 +48,8 @@ pub const Source = struct {
         if (try self.query_fn(self.context, allocator, hashes)) |found| {
             var match = found;
             errdefer match.deinit(allocator);
-            const invalid = match.nodes.len == 0 or match.nodes.len > hashes.len or
+            const invalid = hashing.eql(match.xorb_hash, hashing.zero) or
+                match.nodes.len == 0 or match.nodes.len > hashes.len or
                 match.nodes.len > std.math.maxInt(u32) - match.chunk_index_start;
             if (invalid) return error.InvalidDedupMatch;
             _ = try match.unpackedBytes();
@@ -406,7 +407,7 @@ test "dedup source rejects invalid matches and releases their nodes" {
         fn query(_: *anyopaque, allocator: std.mem.Allocator, _: []const hashing.Hash) !?Match {
             const nodes = try allocator.alloc(hashing.Node, 1);
             nodes[0] = .{ .hash = hashing.data("wrong"), .size = 3 };
-            return .{ .nodes = nodes, .xorb_hash = hashing.zero, .chunk_index_start = 0 };
+            return .{ .nodes = nodes, .xorb_hash = hashing.data("object"), .chunk_index_start = 0 };
         }
     };
     var dummy: u8 = 0;
@@ -427,7 +428,7 @@ test "dedup source rejects overflowing node sizes and releases their nodes" {
             const nodes = try allocator.alloc(hashing.Node, 2);
             nodes[0] = .{ .hash = hashes[0], .size = std.math.maxInt(u64) };
             nodes[1] = .{ .hash = hashes[1], .size = 1 };
-            return .{ .nodes = nodes, .xorb_hash = hashing.zero, .chunk_index_start = 0 };
+            return .{ .nodes = nodes, .xorb_hash = hashing.data("object"), .chunk_index_start = 0 };
         }
     };
     var dummy: u8 = 0;
@@ -828,4 +829,22 @@ test "footerless lookup resolves prefix collisions and respects the cache budget
         try std.testing.expectEqual(@as(u32, 2), match.chunk_index_start);
         try std.testing.expectEqual(@as(usize, 2), match.nodes.len);
     }
+}
+
+test "dedup source rejects the open Xorb placeholder" {
+    const Context = struct {
+        fn query(_: *anyopaque, a: std.mem.Allocator, h: []const hashing.Hash) !?Match {
+            return .{
+                .nodes = try a.dupe(hashing.Node, &.{.{ .hash = h[0], .size = 1 }}),
+                .xorb_hash = hashing.zero,
+                .chunk_index_start = 0,
+            };
+        }
+    };
+    var ctx: u8 = 0;
+    const src: Source = .{ .context = &ctx, .query_fn = Context.query };
+    try std.testing.expectError(error.InvalidDedupMatch, src.query(
+        std.testing.allocator,
+        &.{hashing.data("x")},
+    ));
 }

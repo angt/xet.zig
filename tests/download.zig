@@ -833,11 +833,11 @@ test "independent batches propagate worker errors and join before returning" {
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
-    var writers: [16]std.Io.Writer = @splat(std.Io.Writer.fixed(&.{}));
-    var outputs: [16]xet.Client.Output = undefined;
+    var writers: [96]std.Io.Writer = @splat(std.Io.Writer.fixed(&.{}));
+    var outputs: [96]xet.Client.Output = undefined;
     for (&outputs, &writers) |*out, *writer| out.* = .{ .id = xet.hash.zero, .writer = writer };
     try std.testing.expectError(error.InvalidConcurrency, client.downloadManyConcurrent(&outputs, 0));
-    outputs[8].id = bad;
+    outputs[48].id = bad;
     try std.testing.expectError(error.HashMismatch, client.downloadManyConcurrent(&outputs, 2));
 }
 
@@ -877,4 +877,68 @@ test "duplicate outputs append separate manifests even when they share a list" {
     try server.finish();
     try std.testing.expectEqualStrings("AAAAAAAAA", output.written());
     try std.testing.expectEqualSlices(xet.hash.Node, &.{ node, node, node }, list.items);
+}
+
+test "oversized reconstruction requests retry with fewer IDs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const empty = xet.hash.zero;
+    const bad = xet.hash.data("nonempty");
+    const body = try std.fmt.allocPrint(a,
+        \\{{"files":{{"{s}":[],"{s}":[]}},"fetch_info":{{}}}}
+    , .{ xet.hash.toHex(empty), xet.hash.toHex(bad) });
+    defer a.free(body);
+    const replies = [_]support.HttpResponse{
+        .{ .status = .payload_too_large }, .{ .status = .uri_too_long },
+        .{ .body = body },                 .{ .body = body },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var sink: std.Io.Writer = .fixed(&.{});
+    var outputs: [4]xet.Client.Output = @splat(.{ .id = empty, .writer = &sink });
+    outputs[2].id = bad;
+    outputs[3].id = bad;
+    try std.testing.expectError(error.HashMismatch, client.downloadMany(&outputs));
+    try server.finish();
+    const req = server.exchanges.items;
+    try std.testing.expectEqual(4, req.len);
+    try std.testing.expect(req[0].body.len > req[2].body.len);
+    try std.testing.expectEqual(req[2].body.len, req[3].body.len);
+    const keys = try std.json.parseFromSlice([]struct { prefix: []u8, hash: []u8 }, a, req[0].body, .{});
+    defer keys.deinit();
+    try std.testing.expectEqual(2, keys.value.len);
+    try std.testing.expectEqualStrings("default", keys.value[0].prefix);
+    try std.testing.expectEqualStrings(&xet.hash.toHex(bad), keys.value[1].hash);
+}
+
+test "a GET-only reconstruction endpoint is remembered across batches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const body = try std.fmt.allocPrint(a,
+        \\{{"files":{{"{s}":[]}},"fetch_info":{{}}}}
+    , .{xet.hash.toHex(xet.hash.zero)});
+    defer a.free(body);
+    const replies = [_]support.HttpResponse{
+        .{ .status = .method_not_allowed }, .{ .body = body }, .{ .body = body },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var sink: std.Io.Writer = .fixed(&.{});
+    const outputs: [2]xet.Client.Output = @splat(.{ .id = xet.hash.zero, .writer = &sink });
+    try client.downloadMany(&outputs);
+    try client.downloadMany(&outputs);
+    try server.finish();
+    const req = server.exchanges.items;
+    try std.testing.expectEqual(3, req.len);
+    try std.testing.expectEqualStrings("/v1/reconstructions", req[0].target);
+    try std.testing.expect(std.mem.startsWith(u8, req[1].target, "/v1/reconstructions?file_id="));
+    try std.testing.expectEqualStrings(req[1].target, req[2].target);
+    try std.testing.expectEqualStrings(req[1].body, req[2].body);
+    try std.testing.expectEqual(0, client.uploadedBytes());
 }

@@ -52,6 +52,7 @@ pub const File = struct {
     }
 
     fn validate(self: File) !void {
+        if (hashing.eql(self.hash, @splat(0xff))) return error.InvalidRange;
         if (self.segments.len > std.math.maxInt(u32) or
             (self.verification.len != 0 and self.verification.len != self.segments.len))
             return error.InvalidCounts;
@@ -80,6 +81,7 @@ pub const Xorb = struct {
     }
 
     fn validate(self: Xorb) !void {
+        if (hashing.eql(self.hash, @splat(0xff))) return error.InvalidRange;
         if (self.chunks.len > std.math.maxInt(u32)) return error.InvalidCounts;
         var offset: u64 = 0;
         for (self.chunks) |chunk| {
@@ -440,6 +442,10 @@ pub const Reader = struct {
             (footer.footer_offset - footer.chunk_lookup_offset) !=
                 (offsetAfter(0, footer.chunk_count, 16) catch return error.InvalidCounts))
             return error.InvalidCounts;
+        for ([_]usize{ footer.xorb_info_offset, footer.file_lookup_offset }) |end| {
+            if (!std.mem.eql(u8, data[end - entry_size .. end], &bookend))
+                return error.InvalidShard;
+        }
         if (footer.file_count == 0 and footer.xorb_count == 0 and footer.chunk_count == 0) {
             var sequential = footer;
             sequential.has_file_lookup = false;
@@ -562,7 +568,7 @@ pub const Reader = struct {
         const has_metadata: u64 = @intFromBool(flags & metadata_extension_flag != 0);
         const entry_count = @as(u64, count) * (1 + has_verification) + has_metadata;
         const end = try offsetAfter(offset + entry_size, try castUsize(entry_count), entry_size);
-        if (end > self.footer.xorb_info_offset) return error.InvalidCounts;
+        if (end > self.footer.xorb_info_offset - entry_size) return error.InvalidCounts;
         return .{
             .reader = self,
             .offset = offset,
@@ -581,7 +587,7 @@ pub const Reader = struct {
         if (hashing.eql(hash, @splat(0xff))) return error.InvalidRange;
         const count = try readU32(self.data, offset + 36);
         const end = try offsetAfter(offset, try castUsize(@as(u64, count) + 1), entry_size);
-        if (end > self.footer.file_lookup_offset) return error.InvalidCounts;
+        if (end > self.footer.file_lookup_offset - entry_size) return error.InvalidCounts;
         return .{
             .reader = self,
             .offset = offset,
@@ -719,7 +725,7 @@ pub const FileInfo = struct {
         if (self.flags & verification_flag == 0 or index >= self.count) return error.InvalidRange;
         return readHash(
             self.reader.data,
-            self.offset + entry_size * (@as(usize, self.count + index) + 1),
+            self.offset + entry_size * ((@as(usize, self.count) + index) + 1),
         );
     }
 
@@ -925,4 +931,22 @@ test "shard rejects oversized lookup counts without overflowing" {
         std.mem.writeInt(u64, bytes[footer_start + offset ..][0..8], std.math.maxInt(u64), .little);
         try std.testing.expectError(error.InvalidCounts, Reader.init(bytes));
     }
+}
+
+test "indexed records end before their bookends" {
+    const a = std.testing.allocator;
+    const id = hashing.data("file");
+    const bytes = try serialize(a, &.{.{ .hash = id, .segments = &.{} }}, &.{});
+    defer a.free(bytes);
+    const reader = try Reader.init(bytes);
+    const end = reader.footer.xorb_info_offset;
+    bytes[end - 1] ^= 1;
+    try std.testing.expectError(error.InvalidShard, Reader.init(bytes));
+    bytes[end - 1] ^= 1;
+    std.mem.writeInt(u32, bytes[header_size + 36 ..][0..4], 1, .little);
+    try std.testing.expectError(error.InvalidCounts, reader.findFile(id));
+    try std.testing.expectError(error.InvalidRange, serialize(a, &.{.{
+        .hash = @splat(0xff),
+        .segments = &.{},
+    }}, &.{}));
 }

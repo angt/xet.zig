@@ -1324,28 +1324,52 @@ pub const Publisher = struct {
         return self.writeChunks(input, null, final);
     }
 
+    fn packBatches(self: *Publisher, io: std.Io, input: []const u8) ![]const u8 {
+        var rest = input;
+        const c = &self.chunker;
+        if (c.pending.items.len != 0 and !c.returned_pending) {
+            const head = try c.next(self.allocator, rest, false);
+            try self.queueChunk(head.chunk.?, false);
+            try self.requireLive();
+            rest = rest[head.consumed..];
+        }
+        var buf: [2]chunker.Batch = undefined;
+        var slot: u1 = 0;
+        var chunks = buf[slot].collect(io, rest);
+        while (chunks.len != 0) {
+            const last = chunks[chunks.len - 1].data;
+            rest = rest[@intFromPtr(last.ptr) - @intFromPtr(rest.ptr) + last.len ..];
+            slot ^= 1;
+            var job = if (chunker.canBatch(rest.len))
+                io.async(chunker.Batch.collect, .{ &buf[slot], io, rest })
+            else
+                null;
+            defer chunks = if (job) |*f| f.await(io) else &.{};
+            for (chunks) |chunk| {
+                try self.queueChunk(chunk, true);
+                try self.requireLive();
+            }
+        }
+        return rest;
+    }
+
     fn writeChunks(self: *Publisher, input: []const u8, io: ?std.Io, final: bool) !void {
         if (final and input.len < constants.min_chunk_size and self.chunker.pending.items.len == 0) {
             if (input.len != 0) try self.queueChunk(.{ .hash = hashing.data(input), .data = input }, true);
             return self.processPending();
         }
         const borrow = final or chunker.canBatch(input.len);
-        var it = chunker.Iterator{ .io = io, .input = input, .final = final };
+        const rest = if (io != null and self.chunker.strategy == null and input.len >= 4 << 20)
+            try self.packBatches(io.?, input)
+        else
+            input;
+        var it = chunker.Iterator{ .io = io, .input = rest, .final = final };
         while (try it.next(&self.chunker, self.allocator)) |chunk| {
             try self.requireLive();
             try self.queueChunk(chunk, borrow and it.from_input);
             try self.requireLive();
         }
-        if (final) return self.processPending();
-        if (borrow) {
-            for (0..self.pending_len) |i| {
-                const slot = (self.pending_head + i) % dedup_window;
-                if (!self.pending_borrowed[slot]) continue;
-                const chunk = &self.pending_chunks[slot];
-                chunk.data = try self.allocator.dupe(u8, chunk.data);
-                self.pending_borrowed[slot] = false;
-            }
-        }
+        if (borrow) try self.processPending();
         try self.requireLive();
     }
 
@@ -1511,6 +1535,9 @@ pub const Publisher = struct {
         const byte_total = try validateReuse(nodes, chunk_index_start);
         if (self.size > std.math.maxInt(u64) - @as(u64, byte_total)) return error.FileTooLarge;
         const continues = self.reuseContinues(object_hash, chunk_index_start);
+        if (continues and
+            self.segments.items[self.reuse_index.?].unpacked_segment_bytes > std.math.maxInt(u32) - byte_total)
+            return error.InvalidDedupMatch;
         if (!continues) {
             if (self.open_index != null) try self.flushXorb();
             try self.reserveReuseSegments(1);

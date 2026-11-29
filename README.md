@@ -48,7 +48,7 @@ for (session.results()) |file|
 
 For independent output writers and a thread-safe client allocator, use
 `try client.downloadManyConcurrent(outputs, 4)` to run up to four batches
-of eight files concurrently. Use `client.downloadMany(outputs)` when the
+of up to 48 files concurrently. Use `client.downloadMany(outputs)` when the
 writers must be called in input order.
 
 To keep a local chunk manifest, supply a caller-owned list. The upload adds

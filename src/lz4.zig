@@ -167,7 +167,7 @@ fn decodeBlock(
         if (too_long) {
             return error.InvalidFrame;
         }
-        @memcpy(dst[out..][0..lit_len], src[pos..][0..lit_len]);
+        @memmove(dst[out..][0..lit_len], src[pos..][0..lit_len]);
         pos += lit_len;
         out += lit_len;
         if (pos == src.len) {
@@ -213,7 +213,8 @@ pub fn decompress(
     return output;
 }
 
-/// Decodes a frame into `output`, whose length must match the frame size
+/// Decodes a frame into `output`, whose length must match the frame size.
+/// For in-place decoding, writes must preserve every unread byte of the frame.
 pub fn decompressInto(input: []const u8, output: []u8) Error!void {
     const expected_size = output.len;
     if (input.len < 7 or std.mem.readInt(u32, input[0..4], .little) != magic)
@@ -224,7 +225,7 @@ pub fn decompressInto(input: []const u8, output: []u8) Error!void {
         return error.UnsupportedFrame;
     const block_code = (descriptor >> 4) & 0x07;
     if (block_code < 4) return error.UnsupportedFrame;
-    const maximum_block_size: usize = @as(usize, 64 * 1024) << @intCast(block_code - 4);
+    const maximum_block_size: usize = @as(usize, 64 * 1024) << @intCast(2 * (block_code - 4));
 
     const has_content_size = flags & 0x08 != 0;
     const has_dictionary = flags & 0x01 != 0;
@@ -271,10 +272,11 @@ pub fn decompressInto(input: []const u8, output: []u8) Error!void {
         const history_start = if (independent) output_position else 0;
         if (block_header & 0x80000000 != 0) {
             if (size > output.len - output_position) return error.InvalidSize;
-            @memcpy(output[output_position..][0..size], block);
+            @memmove(output[output_position..][0..size], block);
             output_position += size;
         } else {
-            try decodeBlock(block, output, &output_position, history_start, separate_buffers);
+            const limit = output_position + @min(maximum_block_size, output.len - output_position);
+            try decodeBlock(block, output[0..limit], &output_position, history_start, separate_buffers);
         }
     }
 
@@ -524,4 +526,34 @@ test "LZ4 rejects corruption and wrong output size" {
     try std.testing.expectError(error.InvalidSize, decompress(allocator, encoded, 2));
     encoded[encoded.len - 1] ^= 1;
     try std.testing.expectError(error.ChecksumMismatch, decompress(allocator, encoded, 23));
+}
+
+test "block descriptors allow the standard sizes and bound decoded blocks" {
+    const a = std.testing.allocator;
+    for (4..8) |code| {
+        const size = @as(usize, 64 << 10) << @intCast(2 * (code - 4));
+        const frame = try a.alloc(u8, 7 + 4 + size + 4);
+        defer a.free(frame);
+        frame[0..7].* = "\x04\x22\x4d\x18\x60\x40\x00".*;
+        frame[5] = @intCast(code << 4);
+        frame[6] = @truncate(checksum(frame[4..6]) >> 8);
+        std.mem.writeInt(u32, frame[7..11], @as(u32, @intCast(size)) | 0x80000000, .little);
+        @memset(frame[11..][0..size], 42);
+        @memset(frame[11 + size ..], 0);
+        const out = try decompress(a, frame, size);
+        defer a.free(out);
+        try std.testing.expectEqualSlices(u8, frame[11..][0..size], out);
+        try decompressInto(frame, frame[0..size]);
+        try std.testing.expectEqualSlices(u8, out, frame[0..size]);
+    }
+
+    const size = block_size + 1;
+    var encoded: [512]u8 = undefined;
+    encoded[0..7].* = "\x04\x22\x4d\x18\x60\x40\x82".*;
+    var n: usize = 11;
+    try std.testing.expect(writeSeq(&encoded, &n, "z", .{ .offset = 1, .len = size - 6 }));
+    try std.testing.expect(writeSeq(&encoded, &n, "zzzzz", null));
+    std.mem.writeInt(u32, encoded[7..11], @intCast(n - 11), .little);
+    @memset(encoded[n..][0..4], 0);
+    try std.testing.expectError(error.InvalidFrame, decompress(a, encoded[0 .. n + 4], size));
 }

@@ -182,6 +182,16 @@ pub const Chunker = struct {
         while (index < warmup_end) : (index += 1) {
             hash = hash +% hash +% constants.gear_table[input[index]];
         }
+        if (read_end - index >= 64) {
+            const b = input[index];
+            if (hash == 0 -% constants.gear_table[b] and hash & constants.gear_mask != 0) {
+                const repeated: @Vector(32, u8) = @splat(b);
+                while (read_end - index >= 32) : (index += 32) {
+                    const v: @Vector(32, u8) = input[index..][0..32].*;
+                    if (!@reduce(.And, v == repeated)) break;
+                }
+            }
+        }
         while (read_end - index >= 4) : (index += 4) {
             inline for (0..4) |lane| {
                 hash = hash +% hash +% constants.gear_table[input[index + lane]];
@@ -273,13 +283,38 @@ const Candidates = struct {
     }
 };
 
-const Block = struct {
+fn isPeriodic(input: []const u8, step: usize) bool {
+    const V = @Vector(32, u8);
+    var i = step;
+    while (input.len - i >= 32) : (i += 32) {
+        const a: V = input[i..][0..32].*;
+        const b: V = input[i - step ..][0..32].*;
+        if (@reduce(.Or, a != b)) return false;
+    }
+    return std.mem.eql(u8, input[i..], input[i - step ..][0 .. input.len - i]);
+}
+
+/// Scratch for finding and hashing complete canonical chunks in a contiguous buffer.
+pub const Batch = struct {
     chunks: [block_size / constants.min_chunk_size]Chunk = undefined,
 
     /// Returns complete canonical chunks, leaving the tail to the caller
-    /// Dense candidates exceed lane scratch, so an empty result selects the scalar path
-    fn collect(self: *Block, io: std.Io, bytes: []const u8) []const Chunk {
+    /// An empty result asks the caller to continue with the scalar chunker.
+    /// Keep the input alive until the chunks are consumed. The next call reuses the list.
+    pub fn collect(self: *Batch, io: std.Io, bytes: []const u8) []const Chunk {
         const input = bytes[0..@min(bytes.len, block_size)];
+        const max = constants.max_chunk_size;
+        if (input.len >= 2 * max and std.mem.eql(u8, input[0..32], input[max..][0..32])) {
+            var c = Chunker.init();
+            const step = c.findDefault(input[0..max]).?;
+            if (isPeriodic(input, step)) {
+                const hash = hashing.data(input[0..step]);
+                const chunks = self.chunks[0 .. input.len / step];
+                for (chunks, 0..) |*chunk, i|
+                    chunk.* = .{ .data = input[i * step ..][0..step], .hash = hash };
+                return chunks;
+            }
+        }
         var candidates: [lanes]Candidates = @splat(.{});
         var jobs: [lanes - 1]std.Io.Future(void) = undefined;
         for (&jobs, 0..) |*job, i| {
@@ -314,7 +349,7 @@ const Block = struct {
         return chunks;
     }
 
-    fn cut(self: *Block, input: []const u8, start: *usize, count: *usize, end: usize) void {
+    fn cut(self: *Batch, input: []const u8, start: *usize, count: *usize, end: usize) void {
         self.chunks[count.*].data = input[start.*..end];
         count.* += 1;
         start.* = end;
@@ -340,7 +375,7 @@ pub const Iterator = struct {
     /// Chunks of the current parallel batch
     ready: []const Chunk = &.{},
     /// Scratch for the current parallel batch
-    batch: Block = undefined,
+    batch: Batch = undefined,
     /// True when the last chunk borrowed `input` directly
     from_input: bool = false,
     /// True when no later input belongs to the same file
@@ -827,4 +862,26 @@ test "parallel chunks agree with scalar cuts and hashes across input fragments" 
         consumed += last.data.len;
     }
     try std.testing.expectEqual(bytes.len, consumed);
+}
+
+test "periodic batches check every byte before reusing a chunk hash" {
+    const a = std.testing.allocator;
+    const data = try a.alloc(u8, block_size - 1);
+    defer a.free(data);
+    @memset(data, 'a');
+    for ([_]bool{ false, true }) |edit| {
+        if (edit) data[data.len - 1 - constants.max_chunk_size] ^= 1;
+        var batch: Batch = undefined;
+        const chunks = batch.collect(std.testing.io, data);
+        var scalar = Chunker.init();
+        defer scalar.deinit(a);
+        var rest: []const u8 = data;
+        try std.testing.expect(chunks.len > 1);
+        for (chunks) |chunk| {
+            const expected = try scalar.next(a, rest, false);
+            try std.testing.expectEqual(expected.chunk.?.hash, chunk.hash);
+            try std.testing.expectEqual(expected.consumed, chunk.data.len);
+            rest = rest[expected.consumed..];
+        }
+    }
 }

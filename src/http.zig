@@ -62,6 +62,8 @@ pub const Client = struct {
     http_client: std.http.Client,
     /// Recon API version, lowered to 1 when the server answers 404 or 501
     recon_version: std.atomic.Value(u8) = .init(2),
+    /// Remembers which batch reconstruction method this endpoint accepted.
+    batch_post: std.atomic.Value(bool) = .init(true),
     /// Shard API version, lowered to 1 when the server answers 404 or 501
     shard_version: std.atomic.Value(u8) = .init(2),
     /// Guards the uploaded byte count
@@ -92,7 +94,12 @@ pub const Client = struct {
             .allocator = allocator,
             .endpoint = owned_endpoint,
             .bearer = try std.fmt.allocPrint(allocator, "Bearer {s}", .{access_token}),
-            .http_client = .{ .allocator = allocator, .io = io, .read_buffer_size = 64 * 1024 },
+            .http_client = .{
+                .allocator = allocator,
+                .io = io,
+                .read_buffer_size = 64 * 1024,
+                .write_buffer_size = 8 * 1024,
+            },
         };
     }
 
@@ -197,18 +204,20 @@ pub const Client = struct {
         var remaining = outputs;
         while (remaining.len != 0) {
             const count = @min(remaining.len, DownloadBatch.limit);
-            try DownloadBatch.run(self, remaining[0..count]);
+            try DownloadBatch.run(self, remaining[0..count], false);
             remaining = remaining[count..];
         }
     }
 
     /// Downloads whole files with up to `max_batches` batches at once
-    /// Size hints let large files run independently while consecutive equal IDs share a batch
+    /// Ready files in a batch can be reordered to share contiguous ranges of one Xorb.
+    /// Size hints let large files run independently while consecutive equal IDs share a batch.
     /// The writers and chunk lists must be independent and the client allocator thread-safe
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
         if (max_batches == 0) return error.InvalidConcurrency;
-        if (max_batches == 1 or DownloadBatch.nextBatchSize(outputs) == outputs.len)
-            return self.downloadMany(outputs);
+        if (outputs.len == 0 or max_batches == 1) return self.downloadMany(outputs);
+        if (DownloadBatch.nextBatchSize(outputs) == outputs.len)
+            return DownloadBatch.run(self, outputs, true);
         const Completion = union(enum) { batch: anyerror!void };
         var batches: usize = 0;
         var uncounted = outputs;
@@ -225,7 +234,7 @@ pub const Client = struct {
         while (remaining.len != 0 or pending != 0) {
             while (pending < window and remaining.len != 0) {
                 const count = DownloadBatch.nextBatchSize(remaining);
-                const args = .{ self, remaining[0..count] };
+                const args = .{ self, remaining[0..count], true };
                 jobs.concurrent(.batch, DownloadBatch.run, args) catch jobs.async(.batch, DownloadBatch.run, args);
                 remaining = remaining[count..];
                 pending += 1;
@@ -335,11 +344,13 @@ pub const Client = struct {
         };
     }
 
+    const Body = union(enum) { binary: []const u8, json: []const u8 };
+
     fn request(
         self: *Client,
         method: std.http.Method,
         target: []const u8,
-        body: ?[]const u8,
+        body: ?Body,
         authenticated: bool,
         range: ?recon.ByteRange,
         identity_only: bool,
@@ -361,10 +372,10 @@ pub const Client = struct {
             .redirect_behavior = .unhandled,
             .headers = .{
                 .authorization = if (authenticated) .{ .override = self.bearer } else .omit,
-                .content_type = if (body != null)
-                    .{ .override = "application/octet-stream" }
-                else
-                    .default,
+                .content_type = if (body) |b| .{ .override = switch (b) {
+                    .binary => "application/octet-stream",
+                    .json => "application/json",
+                } } else .default,
                 .accept_encoding = if (identity_only) .{ .override = "identity" } else .default,
             },
         });
@@ -373,15 +384,20 @@ pub const Client = struct {
             req.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
         }
         errdefer req.deinit();
-        if (body) |bytes| {
+        if (body) |b| {
+            const bytes = switch (b) {
+                inline else => |data| data,
+            };
             req.transfer_encoding = .{ .content_length = bytes.len };
             var req_body = req.sendBodyUnflushed(&.{}) catch |err| return writeFailure(&req, err);
             req_body.writer.writeAll(bytes) catch |err| return writeFailure(&req, err);
             req_body.end() catch |err| return writeFailure(&req, err);
             req.connection.?.flush() catch |err| return writeFailure(&req, err);
-            self.upload_bytes_mutex.lockUncancelable(self.http_client.io);
-            defer self.upload_bytes_mutex.unlock(self.http_client.io);
-            self.upload_bytes += bytes.len;
+            if (b == .binary) {
+                self.upload_bytes_mutex.lockUncancelable(self.http_client.io);
+                defer self.upload_bytes_mutex.unlock(self.http_client.io);
+                self.upload_bytes += bytes.len;
+            }
         } else {
             req.sendBodiless() catch |err| return writeFailure(&req, err);
         }
@@ -429,7 +445,7 @@ pub const Client = struct {
             bytes[0..footer.body_length]
         else |_|
             bytes;
-        var req = try self.request(.POST, target, upload_bytes, true, null, false);
+        var req = try self.request(.POST, target, .{ .binary = upload_bytes }, true, null, false);
         defer req.deinit();
         var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
         if (response.head.status != .ok) return statusError(response.head.status);
@@ -455,7 +471,7 @@ pub const Client = struct {
         while (true) {
             const target = try self.url("/v{d}/shards", .{version});
             defer self.allocator.free(target);
-            var req = try self.request(.POST, target, upload_bytes, true, null, true);
+            var req = try self.request(.POST, target, .{ .binary = upload_bytes }, true, null, true);
             defer req.deinit();
             var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
             if (response.head.status != .ok) {
@@ -477,10 +493,10 @@ pub const Client = struct {
     }
 };
 
-/// Keeps the URI below 4 KiB and checks every file against its own trusted root
+/// Batches up to 48 file IDs and checks every file against its trusted root
 /// A shared GET keeps one signed URL and one Xorb for eligible files
 const DownloadBatch = struct {
-    const limit = 8;
+    const limit = 48;
     const max_bytes = 8 * 1024 * 1024;
 
     fn nextBatchSize(outputs: []const Client.Output) usize {
@@ -496,7 +512,62 @@ const DownloadBatch = struct {
         return batch.len;
     }
 
-    fn run(client: *Client, outputs: []const Client.Output) !void {
+    const File = struct {
+        out: Client.Output,
+        plan: recon.Plan,
+        loc: ?recon.Location,
+
+        fn less(_: void, a: File, b: File) bool {
+            const left = a.loc orelse return b.loc == null and
+                hashing.order(a.out.id, b.out.id) == .lt;
+            const right = b.loc orelse return true;
+            switch (hashing.order(left.hash, right.hash)) {
+                .lt => return true,
+                .gt => return false,
+                .eq => {},
+            }
+            const order = std.mem.order(u8, left.url, right.url);
+            if (order != .eq) return order == .lt;
+            if (left.byte_range.?.start != right.byte_range.?.start)
+                return left.byte_range.?.start < right.byte_range.?.start;
+            const x = a.plan.terms[0].range.start;
+            const y = b.plan.terms[0].range.start;
+            if (x != y) return x < y;
+            return hashing.order(a.out.id, b.out.id) == .lt;
+        }
+    };
+
+    const Reply = union(enum) { ok: []const u8, unsupported, too_large };
+
+    fn query(a: std.mem.Allocator, client: *Client, ids: []const hashing.Hash, post: bool) !Reply {
+        var target: std.Io.Writer.Allocating = .init(a);
+        var json: std.Io.Writer.Allocating = .init(a);
+        try target.writer.print("{s}/v1/reconstructions", .{client.endpoint});
+        if (post) try json.writer.writeByte('[');
+        for (ids, 0..) |id, i| {
+            const hex = hashing.toHex(id);
+            if (post) {
+                if (i != 0) try json.writer.writeByte(',');
+                try json.writer.print("{{\"prefix\":\"default\",\"hash\":\"{s}\"}}", .{hex});
+            } else try target.writer.print(
+                "{c}file_id={s}",
+                .{ @as(u8, if (i == 0) '?' else '&'), hex },
+            );
+        }
+        if (post) try json.writer.writeByte(']');
+        const body: ?Client.Body = if (post) .{ .json = json.written() } else null;
+        var req = try client.request(if (post) .POST else .GET, target.written(), body, true, null, false);
+        defer req.deinit();
+        var res = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
+        return switch (res.head.status) {
+            .ok => .{ .ok = try Client.readResponse(a, &res, 32 * 1024 * 1024) },
+            .not_found, .method_not_allowed, .not_implemented => .unsupported,
+            .payload_too_large, .uri_too_long => .too_large,
+            else => statusError(res.head.status),
+        };
+    }
+
+    fn run(client: *Client, outputs: []const Client.Output, reorder: bool) anyerror!void {
         if (outputs.len == 1) {
             _ = try client.download(outputs[0].id, outputs[0].writer, .{ .chunks = outputs[0].chunks });
             return;
@@ -504,119 +575,151 @@ const DownloadBatch = struct {
         var arena = std.heap.ArenaAllocator.init(client.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
-        var target: std.Io.Writer.Allocating = .init(allocator);
-        try target.writer.print("{s}/v1/reconstructions", .{client.endpoint});
-        for (outputs, 0..) |output, i|
-            try target.writer.print(
-                "{c}file_id={s}",
-                .{ @as(u8, if (i == 0) '?' else '&'), hashing.toHex(output.id) },
-            );
-        const body = body: {
-            var req = try client.request(.GET, target.written(), null, true, null, false);
-            defer req.deinit();
-            var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
-            switch (response.head.status) {
-                .ok => break :body try Client.readResponse(allocator, &response, 32 * 1024 * 1024),
-                .not_found, .method_not_allowed, .not_implemented, .uri_too_long => break :body null,
-                else => return statusError(response.head.status),
+        var ids: [limit]hashing.Hash = undefined;
+        var n: usize = 0;
+        for (outputs) |out| {
+            for (ids[0..n]) |id| {
+                if (hashing.eql(id, out.id)) break;
+            } else {
+                ids[n] = out.id;
+                n += 1;
             }
-        } orelse {
+        }
+        const post = client.batch_post.load(.monotonic);
+        var reply = try query(allocator, client, ids[0..n], post);
+        var split = reply == .too_large;
+        if (reply != .ok) {
+            reply = try query(allocator, client, ids[0..n], !post);
+            if (reply == .ok) client.batch_post.store(!post, .monotonic);
+            split = split or reply == .too_large;
+        }
+        const body = if (reply == .ok) reply.ok else {
+            if (split and n > 1 and outputs.len > 2) {
+                const half = outputs.len / 2;
+                try run(client, outputs[0..half], reorder);
+                return run(client, outputs[half..], reorder);
+            }
             for (outputs) |output| _ = try client.download(output.id, output.writer, .{ .chunks = output.chunks });
             return;
         };
         const json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{});
         const root = try object(json);
-        const files = try object(try field(root, "files"));
+        const records = try object(try field(root, "files"));
         const locations = try parseLocations(
             allocator,
             try object(try field(root, "fetch_info")),
             1,
         );
-        var plans: [limit]recon.Plan = undefined;
-        var ranged: [limit]?recon.Location = @splat(null);
-        for (outputs, 0..) |output, i| {
-            const hex = hashing.toHex(output.id);
-            const values = files.get(&hex) orelse return error.NotFound;
+        var buf: [limit]File = undefined;
+        const files = buf[0..outputs.len];
+        for (outputs, files) |out, *f| {
+            const hex = hashing.toHex(out.id);
+            const values = records.get(&hex) orelse return error.NotFound;
             const terms = try parseTerms(allocator, try array(values));
-            plans[i] = .{ .terms = terms, .locations = locations, .file_hash = output.id };
-            try plans[i].validate();
+            f.* = .{
+                .out = out,
+                .plan = .{ .terms = terms, .locations = locations, .file_hash = out.id },
+                .loc = null,
+            };
+            try f.plan.validate();
             if (terms.len == 1) {
-                const term = terms[0];
-                const loc = recon.findLocation(locations, term) orelse return error.MissingLocation;
-                if (loc.byte_range != null) ranged[i] = loc;
+                const loc = recon.findLocation(locations, terms[0]) orelse return error.MissingLocation;
+                if (loc.byte_range != null) f.loc = loc;
             }
         }
+        if (reorder) std.mem.sort(File, files, {}, File.less);
 
         var i: usize = 0;
-        while (i < outputs.len) {
-            const plan = &plans[i];
-            var end = i + 1;
-            while (end < outputs.len and hashing.eql(outputs[i].id, outputs[end].id)) end += 1;
-            if (end > i + 1) {
-                var length: u64 = 0;
-                for (plan.terms) |term| length += term.unpacked_length;
-                if (length <= max_bytes) {
-                    const bytes = try client.allocator.alloc(u8, @intCast(length));
-                    defer client.allocator.free(bytes);
-                    var sink: std.Io.Writer = .fixed(bytes);
-                    var chunks: std.ArrayList(hashing.Node) = .empty;
-                    defer chunks.deinit(client.allocator);
-                    const capture = for (outputs[i..end]) |out| {
-                        if (out.chunks != null) break &chunks;
-                    } else null;
-                    _ = try client.downloadPlan(plan, &sink, .{ .chunks = capture });
-                    for (outputs[i..end]) |out| {
-                        if (out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
-                        try out.writer.writeAll(sink.buffered());
-                    }
-                    i = end;
-                    continue;
-                }
-            }
-            const count = try readRangeRun(client, outputs[i..], plans[i..outputs.len], ranged[i..outputs.len]);
+        while (i < files.len) {
+            const count = try readRangeRun(client, files[i..]);
             if (count != 0) {
                 i += count;
                 continue;
             }
-            _ = try client.downloadPlan(plan, outputs[i].writer, .{ .chunks = outputs[i].chunks });
+            const f = files[i];
+            const plan = &f.plan;
+            var end = i + 1;
+            while (end < files.len and hashing.eql(f.out.id, files[end].out.id)) end += 1;
+            if (end > i + 1) {
+                var length: u64 = 0;
+                for (plan.terms) |term| length += term.unpacked_length;
+                if (length <= max_bytes) {
+                    try writeCopies(client, files[i..end], @intCast(length), null);
+                    i = end;
+                    continue;
+                }
+            }
+            _ = try client.downloadPlan(plan, f.out.writer, .{ .chunks = f.out.chunks });
             i += 1;
+        }
+    }
+
+    fn writeCopies(
+        client: *Client,
+        files: []const File,
+        size: usize,
+        source: ?struct { reader: *std.Io.Reader, response: *std.Io.Reader },
+    ) !void {
+        const first = files[0];
+        const bytes = try client.allocator.alloc(u8, size);
+        defer client.allocator.free(bytes);
+        var sink: std.Io.Writer = .fixed(bytes);
+        var chunks: std.ArrayList(hashing.Node) = .empty;
+        defer chunks.deinit(client.allocator);
+        const capture = for (files) |f| {
+            if (f.out.chunks != null) break &chunks;
+        } else null;
+        if (source) |src| {
+            try readFileTerm(client, src.reader, src.response, first.plan.terms[0], first.loc.?.range.start, .{
+                .writer = &sink,
+                .id = first.out.id,
+                .chunks = capture,
+            });
+        } else {
+            _ = try client.downloadPlan(&first.plan, &sink, .{ .chunks = capture });
+        }
+        for (files) |f| {
+            if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
+            try f.out.writer.writeAll(sink.buffered());
         }
     }
 
     fn readRangeRun(
         client: *Client,
-        outputs: []const Client.Output,
-        plans: []const recon.Plan,
-        locations: []const ?recon.Location,
+        files: []const File,
     ) !usize {
-        if (outputs.len < 2) return 0;
-        const first = locations[0] orelse return 0;
+        if (files.len < 2) return 0;
+        const first = files[0].loc orelse return 0;
         var range = first.byte_range.?;
         if (try rangeLength(range) > max_bytes) return 0;
 
         var count: usize = 1;
-        while (count < outputs.len) : (count += 1) {
-            const next = locations[count] orelse break;
+        while (count < files.len) : (count += 1) {
+            const next = files[count].loc orelse break;
             if (!sameLocation(first, next) or
-                plans[count].terms[0].range.start < plans[count - 1].terms[0].range.end) break;
+                files[count].plan.terms[0].range.start < files[count - 1].plan.terms[0].range.end) break;
         }
         if (count > 1) {
-            try readShared(client, first, outputs[0..count], plans[0..count]);
+            try readShared(client, first, files[0..count]);
             return count;
         }
 
-        if (!std.meta.eql(first.range, plans[0].terms[0].range)) return 0;
-        while (count < outputs.len) : (count += 1) {
-            const next = locations[count] orelse break;
+        if (!std.meta.eql(first.range, files[0].plan.terms[0].range)) return 0;
+        while (count < files.len) : (count += 1) {
+            const next = files[count].loc orelse break;
             const bytes = next.byte_range.?;
-            if (!std.meta.eql(next.range, plans[count].terms[0].range) or
+            if (hashing.eql(files[count].out.id, files[count - 1].out.id)) {
+                if (files[count].plan.terms[0].unpacked_length > max_bytes) break;
+                continue;
+            }
+            if (!std.meta.eql(next.range, files[count].plan.terms[0].range) or
                 range.end == std.math.maxInt(u64) or bytes.start != range.end + 1 or
                 bytes.end - range.start >= max_bytes or !hashing.eql(next.hash, first.hash) or
                 !std.mem.eql(u8, first.url, next.url)) break;
             range.end = bytes.end;
         }
         if (count <= 1) return 0;
-        if (try readJoined(client, first, range, outputs[0..count], plans[0..count], locations[0..count])) return count;
+        if (try readJoined(client, first, range, files[0..count])) return count;
         return 0;
     }
 
@@ -629,8 +732,7 @@ const DownloadBatch = struct {
     fn readShared(
         client: *Client,
         loc: recon.Location,
-        outputs: []const Client.Output,
-        plans: []const recon.Plan,
+        files: []const File,
     ) !void {
         const reader = try ResponseStream.open(client, .{
             .hash = loc.hash,
@@ -639,9 +741,9 @@ const DownloadBatch = struct {
         }, true);
         defer ResponseStream.close(reader);
         var cursor = loc.range.start;
-        for (outputs, plans) |output, plan| {
-            const term = plan.terms[0];
-            try readFileTerm(client, reader, reader, term, cursor, output);
+        for (files) |f| {
+            const term = f.plan.terms[0];
+            try readFileTerm(client, reader, reader, term, cursor, f.out);
             cursor = term.range.end;
         }
     }
@@ -676,9 +778,7 @@ const DownloadBatch = struct {
         client: *Client,
         first: recon.Location,
         range: stream.ByteRange,
-        outputs: []const Client.Output,
-        plans: []const recon.Plan,
-        locations: []const ?recon.Location,
+        files: []const File,
     ) !bool {
         const reader = ResponseStream.open(
             client,
@@ -689,16 +789,30 @@ const DownloadBatch = struct {
             else => return err,
         };
         defer ResponseStream.close(reader);
-        for (outputs, plans, locations) |output, plan, entry| {
-            const loc = entry.?;
+        var i: usize = 0;
+        while (i < files.len) {
+            const f = files[i];
+            const term = f.plan.terms[0];
+            const loc = f.loc.?;
+            var end = i + 1;
+            while (end < files.len and hashing.eql(f.out.id, files[end].out.id)) end += 1;
             var buffer: [4096]u8 = undefined;
             var limited = std.Io.Reader.Limited.init(
                 reader,
                 .limited64(try rangeLength(loc.byte_range.?)),
                 &buffer,
             );
-            try readFileTerm(client, &limited.interface, reader, plan.terms[0], loc.range.start, output);
-            if (limited.remaining != .nothing or limited.interface.bufferedLen() != 0) return error.SizeMismatch;
+            if (end == i + 1) {
+                try readFileTerm(client, &limited.interface, reader, term, loc.range.start, f.out);
+            } else {
+                try writeCopies(client, files[i..end], term.unpacked_length, .{
+                    .reader = &limited.interface,
+                    .response = reader,
+                });
+            }
+            if (limited.remaining != .nothing or limited.interface.bufferedLen() != 0)
+                return error.SizeMismatch;
+            i = end;
         }
         return true;
     }
@@ -1075,8 +1189,8 @@ fn validateShardUpload(allocator: std.mem.Allocator, response: *std.http.Client.
 
         const frame = std.mem.trim(u8, line.written(), " \t\r");
         if (frame.len != 0) {
-            const parsed = std.json.parseFromSlice(std.json.Value, allocator, frame, .{}) catch
-                return error.InvalidResponse;
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, frame, .{}) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidResponse;
             defer parsed.deinit();
             const root = try object(parsed.value);
             const kind = try string(root, "type");

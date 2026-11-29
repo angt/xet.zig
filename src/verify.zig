@@ -116,6 +116,12 @@ pub const Verifier = struct {
 
     /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
     pub fn updateFrames(self: *Verifier, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
+        var prev: u64 = 0;
+        for (ends) |end| {
+            if (end <= prev or end > input.len) return error.SizeMismatch;
+            prev = end;
+        }
+        if (prev != input.len) return error.SizeMismatch;
         if (ends.len > frame_group or self.chunker.strategy != null or !chunker.canBatch(input.len) or
             (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending))
             return self.updateBatch(io, input);
@@ -219,4 +225,12 @@ test "a term beginning mid-chunk is verified with the preceding bytes" {
     try checked.writeTerm(data[0 .. size + 1], &.{node}, 1);
     try checked.writeTerm(data[size + 1 ..], &.{node}, 1);
     try checked.finish(expected);
+}
+
+test "invalid frame offsets leave the verifier unchanged" {
+    var v = Verifier.initWith(std.testing.allocator, null, null);
+    defer v.deinit();
+    for ([_][]const u64{ &.{0}, &.{1}, &.{ 2, 1 }, &.{3} }) |ends|
+        try std.testing.expectError(error.SizeMismatch, v.updateFrames(std.testing.io, "ab", ends));
+    try v.finish(hashing.zero);
 }

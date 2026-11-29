@@ -335,6 +335,11 @@ pub const Frames = struct {
             info[boundary_start + 7] != 1) return error.InvalidXorb;
         const boundary_count = std.mem.readInt(u32, info[boundary_start + 8 ..][0..4], .little);
         if (boundary_count != count) return error.InvalidXorb;
+        const tail = info[info.len - 28 ..];
+        if (std.mem.readInt(u32, tail[0..4], .little) != count or
+            std.mem.readInt(u32, tail[4..8], .little) != info.len - 40 or
+            std.mem.readInt(u32, tail[8..12], .little) != info.len - boundary_start)
+            return error.InvalidXorb;
         const boundaries = info[boundary_start + 12 ..][0 .. 4 * count];
         var previous: u32 = 0;
         for (0..count) |i| {
@@ -445,6 +450,20 @@ pub fn decodeRange(
         .bytes = bytes,
         .chunk_lengths = chunk_lengths,
     };
+}
+
+/// Indexes encoded frames in a range with one offset per frame and a final end offset.
+pub fn indexFrames(data: []const u8, offsets: []u32) !void {
+    if (offsets.len == 0 or data.len > std.math.maxInt(u32)) return error.InvalidRange;
+    var pos: usize = 0;
+    offsets[0] = 0;
+    for (offsets[1..]) |*end| {
+        if (data.len - pos < 8) return error.InvalidXorb;
+        const n = getU24(data[pos + 1 ..][0..3]);
+        if (n > data.len - pos - 8) return error.InvalidXorb;
+        pos += 8 + n;
+        end.* = @intCast(pos);
+    }
 }
 
 fn readExact(source: *std.Io.Reader, output: []u8) !void {
@@ -562,9 +581,14 @@ pub fn decodeFrames(
                     if (compression == .lz4) {
                         try sink.writeAll(decoded.items);
                     } else {
-                        try compressed.resize(allocator, raw_size);
-                        ungroup4(decoded.items, compressed.items);
-                        try sink.writeAll(compressed.items);
+                        if (sink.buffer.len - sink.end >= raw_size) {
+                            ungroup4(decoded.items, sink.buffer[sink.end..][0..raw_size]);
+                            sink.end += raw_size;
+                        } else {
+                            try compressed.resize(allocator, raw_size);
+                            ungroup4(decoded.items, compressed.items);
+                            try sink.writeAll(compressed.items);
+                        }
                     }
                 }
                 if (borrowed) source.toss(compressed_size);
@@ -580,21 +604,22 @@ pub fn decodeFrames(
 pub fn verifyHash(allocator: std.mem.Allocator, input: []const u8, expected: hashing.Hash) !void {
     const footer = try parseFooter(input);
     if (!hashing.eql(expected, footer.hash)) return error.HashMismatch;
-    return verify(allocator, input);
+    return verifyChunks(allocator, input, footer);
 }
 
 /// Checks the chunks, the footer and the object hash of a complete Xorb
 pub fn verify(allocator: std.mem.Allocator, input: []const u8) !void {
-    const footer = try parseFooter(input);
+    return verifyChunks(allocator, input, try parseFooter(input));
+}
+
+fn verifyChunks(allocator: std.mem.Allocator, input: []const u8, footer: Frames) !void {
     const info = input[footer.body_length .. input.len - 4];
     const hashes = info[52..][0 .. 32 * footer.chunk_count];
     const boundaries_start = 64 + 32 * footer.chunk_count;
     const packed_boundaries = info[boundaries_start..][0 .. 4 * footer.chunk_count];
     const unpacked_boundaries = info[boundaries_start + 4 * footer.chunk_count ..][0 .. 4 * footer.chunk_count];
 
-    var nodes: std.ArrayList(hashing.Node) = .empty;
-    defer nodes.deinit(allocator);
-    try nodes.ensureTotalCapacity(allocator, footer.chunk_count);
+    var nodes: hashing.Aggregator = .{};
     var decoded: std.ArrayList(u8) = .empty;
     defer decoded.deinit(allocator);
     var scratch: std.ArrayList(u8) = .empty;
@@ -633,7 +658,7 @@ pub fn verify(allocator: std.mem.Allocator, input: []const u8) !void {
         };
         const chunk_hash = hashing.data(chunk_bytes);
         if (!hashing.eql(chunk_hash, hashes[index * 32 ..][0..32].*)) return error.HashMismatch;
-        nodes.appendAssumeCapacity(.{ .hash = chunk_hash, .size = raw_size });
+        try nodes.add(.{ .hash = chunk_hash, .size = raw_size });
 
         position = std.math.add(usize, position, compressed_size) catch return error.InvalidXorb;
         if (position > footer.body_length) return error.InvalidXorb;
@@ -644,7 +669,7 @@ pub fn verify(allocator: std.mem.Allocator, input: []const u8) !void {
         if (unpacked_end != unpacked) return error.InvalidXorb;
     }
     if (position != footer.body_length) return error.InvalidXorb;
-    const actual = try hashing.xorb(allocator, nodes.items);
+    const actual = try nodes.root();
     if (!hashing.eql(actual, footer.hash)) return error.HashMismatch;
 }
 
@@ -942,7 +967,7 @@ test "verification decode allocations do not scale with chunk count" {
         try verify(object_tracker.allocator(), object.bytes);
         try std.testing.expectEqual(pair_tracker.allocation_count, object_tracker.allocation_count);
         if (compression == .none) {
-            try std.testing.expectEqual(@as(usize, 2), object_tracker.allocation_count);
+            try std.testing.expectEqual(@as(usize, 0), object_tracker.allocation_count);
         }
         try std.testing.expectEqual(@as(usize, 0), object_tracker.outstanding());
     }
@@ -1142,4 +1167,18 @@ test "decodeRange allocation failures release every completed transfer" {
         try std.testing.expectEqual(@as(usize, 0), tracker.invalid_frees);
         try std.testing.expectEqual(@as(usize, 0), tracker.outstanding());
     }
+}
+
+test "V1 footer trailer counts and section offsets agree with the headers" {
+    const a = std.testing.allocator;
+    var obj = try serialize(a, &.{.{ .data = "a", .hash = hashing.data("a") }}, .none);
+    defer obj.deinit(a);
+    for ([_]usize{ 32, 28, 24 }) |back| {
+        const byte = &obj.bytes[obj.bytes.len - back];
+        byte.* ^= 1;
+        try std.testing.expectError(error.InvalidXorb, Frames.init(obj.bytes));
+        byte.* ^= 1;
+    }
+    obj.bytes[obj.bytes.len - 20] = 1;
+    try verifyHash(a, obj.bytes, obj.hash);
 }

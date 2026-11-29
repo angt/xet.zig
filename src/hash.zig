@@ -128,6 +128,8 @@ pub fn aggregate(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     if (nodes.len == 0) return zero;
     if (nodes.len == 1) return nodes[0].hash;
 
+    var size: u64 = 0;
+    for (nodes) |node| size = std.math.add(u64, size, node.size) catch return error.SizeOverflow;
     const work = try allocator.dupe(Node, nodes);
     defer allocator.free(work);
     var len = work.len;
@@ -166,14 +168,18 @@ pub const Aggregator = struct {
     lengths: [max_levels]u4 = @splat(0),
     /// Number of chunks added so far
     leaves: u64 = 0,
+    /// Total number of bytes covered by all leaves
+    size: u64 = 0,
 
     const max_levels = 32;
 
     /// Adds one chunk node and merges levels as they fill up
     /// Returns `error.TooManyChunks` when the tree would grow past its depth
     pub fn add(self: *Aggregator, node: Node) !void {
+        const size = std.math.add(u64, self.size, node.size) catch return error.SizeOverflow;
         self.leaves = std.math.add(u64, self.leaves, 1) catch return error.TooManyChunks;
         try self.addAt(0, node);
+        self.size = size;
     }
 
     fn addAt(self: *Aggregator, level: usize, node: Node) !void {
@@ -335,4 +341,14 @@ test "hash hex uses Xet word order" {
     try std.testing.expectError(error.InvalidHash, fromHex("0000000_00000000000000000000000000000000000000000000000000000000"));
     try std.testing.expectError(error.InvalidHash, fromHex("+000000000000000000000000000000000000000000000000000000000000000"));
     try std.testing.expectError(error.InvalidHash, fromHex("abc"));
+}
+
+test "Merkle size overflow preserves the incremental root" {
+    const first: Node = .{ .hash = data("a"), .size = std.math.maxInt(u64) };
+    const next: Node = .{ .hash = data("b"), .size = 1 };
+    try std.testing.expectError(error.SizeOverflow, aggregate(std.testing.allocator, &.{ first, next }));
+    var tree: Aggregator = .{};
+    try tree.add(first);
+    try std.testing.expectError(error.SizeOverflow, tree.add(next));
+    try std.testing.expectEqual(first.hash, try tree.root());
 }

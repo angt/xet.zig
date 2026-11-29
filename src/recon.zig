@@ -93,7 +93,7 @@ pub const Plan = struct {
 
     /// Decodes the plan into `sink` and returns the bytes written
     /// Checks the file ID only when the plan carries one
-    /// `error.UnsupportedFileHash` is returned when a hash is combined with a partial range
+    /// `error.UnsupportedRange` is returned when a hash is combined with a partial range
     pub fn write(
         self: *const Plan,
         allocator: std.mem.Allocator,
@@ -145,6 +145,7 @@ pub const Error = error{
     MissingLocation,
     SizeMismatch,
     UnsupportedFileHash,
+    UnsupportedRange,
 };
 
 /// Decodes the plan into `output` and returns the filled prefix
@@ -692,14 +693,18 @@ pub fn checkLocation(locations: []const Location, term: Term) !void {
 
 /// Returns the location that needs the smallest request, or null
 pub fn findLocation(locations: []const Location, term: Term) ?Location {
-    var best: ?Location = null;
-    for (locations) |location| {
-        if (!covers(location, term)) continue;
-        if (!hasUsableRange(location)) continue;
-        if (best) |current| {
-            if (!betterRequest(location, current)) continue;
+    return locations[findLocationIndex(locations, term) orelse return null];
+}
+
+/// Returns the index of the smallest usable location covering the term.
+pub fn findLocationIndex(locations: []const Location, term: Term) ?usize {
+    var best: ?usize = null;
+    for (locations, 0..) |location, i| {
+        if (!covers(location, term) or !hasUsableRange(location)) continue;
+        if (best) |index| {
+            if (!betterRequest(location, locations[index])) continue;
         }
-        best = location;
+        best = i;
     }
     return best;
 }
