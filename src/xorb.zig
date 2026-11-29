@@ -486,7 +486,7 @@ pub fn decodeStreamSized(
 }
 
 /// Decodes chunks `start` to `end` into `sink` and returns the bytes written
-/// Checks sizes against `expected` and fills `frames` when both are given
+/// Checks optional expected sizes and records optional cumulative decoded frame ends
 pub fn decodeFrames(
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
@@ -494,10 +494,10 @@ pub fn decodeFrames(
     end: u32,
     expected: ?[]const ExpectedChunk,
     sink: *std.Io.Writer,
-    frames: ?[]hashing.Node,
+    ends: ?[]u64,
 ) !u64 {
     if (start >= end) return error.InvalidRange;
-    if (frames) |nodes| if (nodes.len != end - start) return error.SizeMismatch;
+    if (ends) |offsets| if (offsets.len != end - start) return error.SizeMismatch;
     if (expected) |chunks| {
         if (chunks.len != end - start) return error.SizeMismatch;
     }
@@ -523,7 +523,6 @@ pub fn decodeFrames(
             if (raw_size != @as(usize, chunks[index - start].size)) return error.SizeMismatch;
         }
 
-        if (frames) |nodes| nodes[index - start].size = raw_size;
         const compression = std.enums.fromInt(Compression, header[4]) orelse
             return error.UnsupportedCompression;
         switch (compression) {
@@ -572,6 +571,7 @@ pub fn decodeFrames(
                 total += raw_size;
             },
         }
+        if (ends) |offsets| offsets[index - start] = total;
     }
     return total;
 }

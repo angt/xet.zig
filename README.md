@@ -51,6 +51,22 @@ For independent output writers and a thread-safe client allocator, use
 of eight files concurrently. Use `client.downloadMany(outputs)` when the
 writers must be called in input order.
 
+To keep a local chunk manifest, supply a caller-owned list. The upload adds
+one entry per chunk, including reused chunks. A whole-file download accepts
+the same list through `.chunks`, including per-output lists in a batch.
+
+```zig
+var chunks: std.ArrayList(xet.hash.Node) = .empty;
+defer chunks.deinit(gpa);
+const result = try client.upload(reader, .{ .chunks = &chunks, .sha256 = false });
+try saveManifest(result.file_hash, chunks.items);
+```
+
+Use `.sha256 = false` when the destination only needs the Xet ID. The default
+also calculates SHA-256 when the full byte stream is available. For a directory,
+reuse the list's capacity with `clearRetainingCapacity()` between files. To scan
+local data independently, use `xet.chunker.Chunker` and `xet.chunker.Iterator`.
+
 ## Publish large snapshots in batches
 
 Call `try session.flushBatch()` between files to publish the current HTTP upload

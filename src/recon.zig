@@ -187,8 +187,21 @@ pub fn consumeWith(
     sink: *std.Io.Writer,
     strategy: ?chunker.Strategy,
 ) !u64 {
+    return consumeRecording(allocator, plan, opener, sink, strategy, null);
+}
+
+/// Appends the checked file's chunks using allocator as the output streams
+pub fn consumeRecording(
+    allocator: std.mem.Allocator,
+    plan: *const Plan,
+    opener: Opener,
+    sink: *std.Io.Writer,
+    strategy: ?chunker.Strategy,
+    chunks: ?*std.ArrayList(hashing.Node),
+) !u64 {
     if (plan.file_hash) |expected| {
         var verifier = verify.Verifier.initWith(allocator, sink, strategy);
+        verifier.chunks = chunks;
         defer verifier.deinit();
         const written = consumeUnverified(
             allocator,
@@ -292,14 +305,14 @@ pub fn decodeLocatedTerm(
     return decodeLocatedFrames(allocator, term, location, source, sink, null);
 }
 
-/// Decodes a term through a location, using known frame layout `frames`
+/// Decodes a term and optionally records the cumulative decoded end of each frame
 pub fn decodeLocatedFrames(
     allocator: std.mem.Allocator,
     term: Term,
     location: Location,
     source: *std.Io.Reader,
     sink: *std.Io.Writer,
-    frames: ?[]hashing.Node,
+    ends: ?[]u64,
 ) !u64 {
     try validateTermRange(term);
     if (!covers(location, term)) return error.MissingLocation;
@@ -312,7 +325,7 @@ pub fn decodeLocatedFrames(
         term.range.end - base,
         null,
         sink,
-        frames,
+        ends,
     );
 }
 

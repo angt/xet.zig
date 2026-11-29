@@ -159,7 +159,11 @@ test "low-level reuse publishes an owned UploadPlan" {
         .{ .compression = .none },
     );
     defer publisher.deinit();
+    var recorded: std.ArrayList(xet.hash.Node) = .empty;
+    defer recorded.deinit(allocator);
+    publisher.opts.chunks = &recorded;
     try publisher.reuse(xet.hash.data("existing xorb"), 4, &nodes);
+    try std.testing.expectEqualSlices(xet.hash.Node, &nodes, recorded.items);
     var plan = try publisher.finishPlan();
     try std.testing.expect(plan.file.sha256 == null);
     const result = try plan.publish(allocator, destination.store());
@@ -1588,4 +1592,31 @@ test "a store listener's abort keeps the claim until its callback returns" {
     try std.testing.expectEqual(@as(?anyerror, error.ActivePublisher), state.during);
     try std.testing.expectEqual(@as(u32, 0), writer.count());
     try std.testing.expectEqual(@as(usize, 0), writer.xorbs.items.len);
+}
+
+test "short final writes honor custom boundaries and optional shard SHA-256" {
+    const a = std.testing.allocator;
+    var fixed = try xet.chunker.Fixed.init(2);
+    for ([_]bool{ true, false }) |sha| {
+        var chunks: std.ArrayList(xet.hash.Node) = .empty;
+        defer chunks.deinit(a);
+        var store = support.MemoryStore{ .allocator = a };
+        defer store.deinit();
+        var pub_ = try xet.store.Publisher.init(a, store.store(), .{
+            .chunks = &chunks,
+            .strategy = fixed.strategy(),
+            .sha256 = sha,
+        });
+        defer pub_.deinit();
+        try pub_.writeLast("ABAB!");
+        var plan = try pub_.finishPlan();
+        defer plan.deinit(a);
+        try std.testing.expectEqual(sha, plan.file.sha256 != null);
+        try std.testing.expectEqualSlices(xet.hash.Node, &.{
+            .{ .size = 2, .hash = xet.hash.data("AB") },
+            .{ .size = 2, .hash = xet.hash.data("AB") },
+            .{ .size = 1, .hash = xet.hash.data("!") },
+        }, chunks.items);
+        try std.testing.expectEqual(try xet.hash.file(a, chunks.items), plan.file.hash);
+    }
 }

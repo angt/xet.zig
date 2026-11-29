@@ -43,6 +43,9 @@ pub const Client = struct {
         range: ?stream.ByteRange = null,
         /// Caller chunk boundaries used for the whole-file check
         strategy: ?chunker.Strategy = null,
+        /// Append verified whole-file chunks in order using the client allocator
+        /// Discard appended entries on failure. Incompatible with a byte range
+        chunks: ?*std.ArrayList(hashing.Node) = null,
         /// At most this many terms are fetched at once, and one decodes serially
         window: usize = 8,
     };
@@ -171,13 +174,19 @@ pub const Client = struct {
         opts: DownloadOptions,
     ) !u64 {
         if (opts.window == 0) return error.InvalidConcurrency;
+        if (opts.chunks != null and opts.range != null) return error.InvalidOptions;
         var plan = try self.getPlan(id, opts.range);
         defer plan.deinit(self.allocator);
         return self.downloadPlan(&plan, sink, opts);
     }
 
     /// One file and the writer that receives it
-    pub const Output = struct { id: hashing.Hash, writer: *std.Io.Writer };
+    pub const Output = struct {
+        id: hashing.Hash,
+        writer: *std.Io.Writer,
+        /// Optional per-output chunk list with the same contract as DownloadOptions.chunks
+        chunks: ?*std.ArrayList(hashing.Node) = null,
+    };
 
     /// Downloads whole files in order
     /// Common or adjacent ranges may share one request
@@ -192,7 +201,7 @@ pub const Client = struct {
     }
 
     /// Downloads whole files with up to `max_batches` batches at once
-    /// The writers must be independent and the client allocator thread-safe
+    /// The writers and chunk lists must be independent and the client allocator thread-safe
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
         if (max_batches == 0) return error.InvalidConcurrency;
         if (max_batches == 1 or outputs.len <= DownloadBatch.limit) return self.downloadMany(outputs);
@@ -236,6 +245,7 @@ pub const Client = struct {
                 .{
                     .window = @min(opts.window, plan.terms.len),
                     .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
+                    .chunks = opts.chunks,
                 },
             );
         }
@@ -250,10 +260,11 @@ pub const Client = struct {
         opts: DownloadOptions,
     ) !u64 {
         if (opts.window == 1 or plan.terms.len < 2)
-            return recon.consumeWith(self.allocator, plan, opener_, sink, opts.strategy);
+            return recon.consumeRecording(self.allocator, plan, opener_, sink, opts.strategy, opts.chunks);
         return concurrent.consume(self.allocator, self.http_client.io, plan, opener_, sink, .{
             .window = @min(opts.window, plan.terms.len),
             .strategy = opts.strategy,
+            .chunks = opts.chunks,
         });
     }
 
@@ -465,7 +476,7 @@ const DownloadBatch = struct {
 
     fn run(client: *Client, outputs: []const Client.Output) !void {
         if (outputs.len == 1) {
-            _ = try client.download(outputs[0].id, outputs[0].writer, .{});
+            _ = try client.download(outputs[0].id, outputs[0].writer, .{ .chunks = outputs[0].chunks });
             return;
         }
         var arena = std.heap.ArenaAllocator.init(client.allocator);
@@ -488,7 +499,7 @@ const DownloadBatch = struct {
                 else => return statusError(response.head.status),
             }
         } orelse {
-            for (outputs) |output| _ = try client.download(output.id, output.writer, .{});
+            for (outputs) |output| _ = try client.download(output.id, output.writer, .{ .chunks = output.chunks });
             return;
         };
         const json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{});
@@ -526,8 +537,16 @@ const DownloadBatch = struct {
                     const bytes = try client.allocator.alloc(u8, @intCast(length));
                     defer client.allocator.free(bytes);
                     var sink: std.Io.Writer = .fixed(bytes);
-                    _ = try client.downloadPlan(plan, &sink, .{});
-                    for (outputs[i..end]) |out| try out.writer.writeAll(sink.buffered());
+                    var chunks: std.ArrayList(hashing.Node) = .empty;
+                    defer chunks.deinit(client.allocator);
+                    const capture = for (outputs[i..end]) |out| {
+                        if (out.chunks != null) break &chunks;
+                    } else null;
+                    _ = try client.downloadPlan(plan, &sink, .{ .chunks = capture });
+                    for (outputs[i..end]) |out| {
+                        if (out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
+                        try out.writer.writeAll(sink.buffered());
+                    }
                     i = end;
                     continue;
                 }
@@ -537,7 +556,7 @@ const DownloadBatch = struct {
                 i += count;
                 continue;
             }
-            _ = try client.downloadPlan(plan, outputs[i].writer, .{});
+            _ = try client.downloadPlan(plan, outputs[i].writer, .{ .chunks = outputs[i].chunks });
             i += 1;
         }
     }
@@ -614,6 +633,7 @@ const DownloadBatch = struct {
         output: Client.Output,
     ) !void {
         var verifier = verify.Verifier.initWith(client.allocator, output.writer, null);
+        verifier.chunks = output.chunks;
         defer verifier.deinit();
         const n = xorb.decodeStreamSized(
             client.allocator,
@@ -779,8 +799,21 @@ pub const UploadSession = struct {
     /// Overlaps larger Xorb posts with ingestion and keeps the upload queue bounded
     fn putData(raw: *anyopaque, item: storage.Object) !void {
         const self: *UploadSession = @ptrCast(@alignCast(raw));
+        return self.sendData(item, null);
+    }
+
+    fn takeData(raw: *anyopaque, item: storage.Object, owner: std.mem.Allocator) !void {
+        const self: *UploadSession = @ptrCast(@alignCast(raw));
+        return self.sendData(item, owner);
+    }
+
+    fn sendData(self: *UploadSession, item: storage.Object, owner: ?std.mem.Allocator) !void {
         if (self.pending == null) {
-            if (self.upload_window == 1 or item.data.len < 4 * 1024 * 1024) return self.client.store().put(item);
+            if (self.finished or self.upload_window == 1 or item.data.len < 4 * 1024 * 1024) {
+                try self.client.store().put(item);
+                if (owner) |a| a.free(item.data);
+                return;
+            }
             self.pending = try concurrent.UploadStore.init(
                 self.allocator,
                 self.client.http_client.io,
@@ -788,7 +821,7 @@ pub const UploadSession = struct {
                 self.upload_window,
             );
         }
-        try self.pending.?.store().put(item);
+        try self.pending.?.enqueue(item, owner);
     }
 
     /// Releases every buffer and the shared packing state
@@ -813,7 +846,7 @@ pub const UploadSession = struct {
         if (self.upload_window == 0) return error.InvalidConcurrency;
         self.active_file_id = id;
         errdefer self.active_file_id = null;
-        self.packing.writer.destination = .{ .context = self, .put_fn = putData };
+        self.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
         self.global.beginFile(self.first_chunk_probe == .per_file);
         errdefer self.global.rollback();
         self.packing.writer.new_xorb_listener = .{
@@ -1521,15 +1554,16 @@ test "shard validation streams oversized frames and accepts the result" {
     const padding = try allocator.alloc(u8, 32 * 1024);
     defer allocator.free(padding);
     @memset(padding, ' ');
-    const body = try std.fmt.allocPrint(allocator,
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    defer body.deinit();
+    try body.writer.writeAll(padding);
+    try body.writer.writeAll(
         \\
-        \\{s}
-        \\{{"type":"progress"}}
-        \\{{"type":"result"}}
+        \\{"type":"progress"}
+        \\{"type":"result"}
         \\
-    , .{padding});
-    defer allocator.free(body);
-    const responses = [_]support.HttpResponse{.{ .body = body }};
+    );
+    const responses = [_]support.HttpResponse{.{ .body = body.written() }};
     var server = try support.Loopback.init(allocator, std.testing.io, &responses);
     defer server.deinit();
     try server.start();

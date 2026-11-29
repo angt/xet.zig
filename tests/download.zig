@@ -83,11 +83,6 @@ test "HTTP upload and download support fixed chunk boundaries" {
         .unpacked_length = @intCast(data.len),
         .range = .{ .start = 0, .end = @intCast(fixed_chunks.len) },
     }};
-    const FetchInfo = struct {
-        range: xet.recon.Range,
-        url: []const u8,
-        url_range: xet.recon.ByteRange,
-    };
     const locations = [_]FetchInfo{.{
         .range = .{ .start = 0, .end = @intCast(fixed_chunks.len) },
         .url = url,
@@ -118,10 +113,15 @@ test "HTTP upload and download support fixed chunk boundaries" {
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
 
+    var recorded: std.ArrayList(xet.hash.Node) = .empty;
+    defer recorded.deinit(allocator);
     const published = try support.uploadBytes(&client, data, .{
         .compression = .none,
         .strategy = fixed.strategy(),
+        .chunks = &recorded,
+        .sha256 = false,
     });
+    try std.testing.expectEqualSlices(xet.hash.Node, nodes, recorded.items);
     try std.testing.expect(xet.hash.eql(published.file_hash, expected_hash));
     const canonical_chunks = try xet.chunker.chunkBuffer(allocator, data);
     defer allocator.free(canonical_chunks);
@@ -143,9 +143,16 @@ test "HTTP upload and download support fixed chunk boundaries" {
         .{},
     ));
     output.clearRetainingCapacity();
-    _ = try client.download(published.file_hash, &output.writer, .{ .strategy = fixed.strategy() });
+    try std.testing.expectError(error.InvalidOptions, client.download(published.file_hash, &output.writer, .{
+        .range = .{ .start = 0, .end = 0 },
+        .chunks = &recorded,
+    }));
+    _ = try client.download(published.file_hash, &output.writer, .{ .strategy = fixed.strategy(), .chunks = &recorded });
+    try std.testing.expectEqualSlices(xet.hash.Node, nodes, recorded.items[nodes.len..]);
     try std.testing.expectEqualSlices(u8, data, output.written());
     try server.finish();
+    const metadata = try xet.shard.Reader.init(server.exchanges.items[3].body);
+    try std.testing.expect((try (try metadata.findFile(published.file_hash)).?.sha256()) == null);
 }
 
 test "simple HTTP download releases output after a hash mismatch" {
@@ -615,6 +622,12 @@ const ReconTerm = struct {
     range: xet.recon.Range,
 };
 
+const FetchInfo = struct {
+    range: xet.recon.Range,
+    url: []const u8,
+    url_range: xet.recon.ByteRange,
+};
+
 fn writeReconJson(
     allocator: std.mem.Allocator,
     offset: u64,
@@ -655,11 +668,6 @@ fn makeReconJson(
         .unpacked_length = declared_length,
         .range = .{ .start = 0, .end = 1 },
     }};
-    const FetchInfo = struct {
-        range: xet.recon.Range,
-        url: []const u8,
-        url_range: xet.recon.ByteRange,
-    };
     const locations = [_]FetchInfo{.{
         .range = .{ .start = 0, .end = 1 },
         .url = url,
@@ -718,7 +726,10 @@ test "a verified plan accepts an exact 206 slice without Content-Range" {
     };
     var object = try xet.xorb.serialize(a, &chunks, .none);
     defer object.deinit(a);
-    const response = support.HttpResponse{ .status = .partial_content, .body = object.bytes[11..22] };
+    const response = support.HttpResponse{
+        .status = .partial_content,
+        .body = object.bytes[11..22],
+    };
     const responses = [_]support.HttpResponse{ response, response };
     var server = try support.Loopback.init(a, std.testing.io, &responses);
     defer server.deinit();
@@ -765,7 +776,11 @@ test "downloadMany shares a covering range across files and verifies each root" 
         try json.beginObject();
         for ([_]xet.Hash{ first, id }, [_]u32{ 6, 8 }) |file_id, start| {
             try json.objectField(&xet.hash.toHex(file_id));
-            try json.write(.{.{ .hash = &object, .unpacked_length = 3, .range = .{ .start = start, .end = start + 1 } }});
+            try json.write(.{.{
+                .hash = &object,
+                .unpacked_length = 3,
+                .range = .{ .start = start, .end = start + 1 },
+            }});
         }
         try json.endObject();
         try json.objectField("fetch_info");
@@ -781,10 +796,19 @@ test "downloadMany shares a covering range across files and verifies each root" 
         var buf: [6]u8 = undefined;
         var out1 = std.Io.Writer.fixed(buf[0..3]);
         var out2 = std.Io.Writer.fixed(buf[3..]);
-        const result = client.downloadMany(&.{ .{ .id = first, .writer = &out1 }, .{ .id = id, .writer = &out2 } });
+        var left: std.ArrayList(xet.hash.Node) = .empty;
+        defer left.deinit(a);
+        var right: std.ArrayList(xet.hash.Node) = .empty;
+        defer right.deinit(a);
+        const result = client.downloadMany(&.{
+            .{ .id = first, .writer = &out1, .chunks = &left },
+            .{ .id = id, .writer = &out2, .chunks = &right },
+        });
         if (xet.hash.eql(id, second)) {
             try result;
             try std.testing.expectEqualStrings("AAABBB", &buf);
+            try std.testing.expectEqual(first, try xet.hash.file(a, left.items));
+            try std.testing.expectEqual(id, try xet.hash.file(a, right.items));
         } else try std.testing.expectError(error.HashMismatch, result);
         server.exchange_mutex.lockUncancelable(io);
         defer server.exchange_mutex.unlock(io);
@@ -798,7 +822,10 @@ test "independent batches propagate worker errors and join before returning" {
     const a = std.testing.allocator;
     const empty = xet.hash.toHex(xet.hash.zero);
     const bad = xet.hash.data("not empty");
-    const response = try std.fmt.allocPrint(a, "{{\"files\":{{\"{s}\":[],\"{s}\":[]}},\"fetch_info\":{{}}}}", .{ &empty, &xet.hash.toHex(bad) });
+    const bad_hex = xet.hash.toHex(bad);
+    const response = try std.fmt.allocPrint(a,
+        \\{{"files":{{"{s}":[],"{s}":[]}},"fetch_info":{{}}}}
+    , .{ &empty, &bad_hex });
     defer a.free(response);
     const replies: [2]support.HttpResponse = @splat(.{ .body = response });
     var server = try support.Loopback.init(a, io, &replies);
@@ -812,4 +839,42 @@ test "independent batches propagate worker errors and join before returning" {
     try std.testing.expectError(error.InvalidConcurrency, client.downloadManyConcurrent(&outputs, 0));
     outputs[8].id = bad;
     try std.testing.expectError(error.HashMismatch, client.downloadManyConcurrent(&outputs, 2));
+}
+
+test "duplicate outputs append separate manifests even when they share a list" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const content = "AAA";
+    const node = xet.hash.Node{ .hash = xet.hash.data(content), .size = content.len };
+    const id = try xet.hash.file(a, &.{node});
+    const hex = xet.hash.toHex(id);
+    const wire = raw_records[0..11];
+    const obj = xet.hash.toHex(xet.hash.data(wire));
+    var replies = [_]support.HttpResponse{ .{}, .{ .body = wire } };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const body = try std.fmt.allocPrint(a,
+        \\{{"files":{{"{s}":[{{"hash":"{s}","unpacked_length":3,"range":{{"start":0,"end":1}}}}]}},
+        \\"fetch_info":{{"{s}":[{{"url":"{s}","range":{{"start":0,"end":1}},"url_range":{{"start":0,"end":10}}}}]}}}}
+    , .{ &hex, &obj, &obj, url });
+    defer a.free(body);
+    replies[0].body = body;
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var list: std.ArrayList(xet.hash.Node) = .empty;
+    defer list.deinit(a);
+    try list.append(a, node);
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    try client.downloadMany(&.{
+        .{ .id = id, .writer = &output.writer },
+        .{ .id = id, .writer = &output.writer, .chunks = &list },
+        .{ .id = id, .writer = &output.writer, .chunks = &list },
+    });
+    try server.finish();
+    try std.testing.expectEqualStrings("AAAAAAAAA", output.written());
+    try std.testing.expectEqualSlices(xet.hash.Node, &.{ node, node, node }, list.items);
 }

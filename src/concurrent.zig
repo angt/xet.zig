@@ -79,9 +79,16 @@ pub const UploadStore = struct {
 
     fn put(raw: *anyopaque, object: storage.Object) !void {
         const self: *UploadStore = @ptrCast(@alignCast(raw));
+        return self.enqueue(object, null);
+    }
+
+    /// Borrows the bytes when owner is null and takes ownership on success otherwise
+    pub fn enqueue(self: *UploadStore, object: storage.Object, owner: ?std.mem.Allocator) !void {
         if (object.kind == .shard) {
             try self.finish();
-            return self.downstream.put(object);
+            try self.downstream.put(object);
+            if (owner) |a| a.free(object.data);
+            return;
         }
         if (self.first_error) |err| return err;
         if (self.in_flight == self.pool.len) {
@@ -90,7 +97,11 @@ pub const UploadStore = struct {
         }
         const task = self.free_head.?;
         var staged = object;
-        staged.data = try task.copyData(self.allocator, object.data);
+        if (owner) |a| {
+            task.owned = .{ .allocator = a, .bytes = object.data };
+        } else {
+            staged.data = try task.copyData(self.allocator, object.data);
+        }
         self.free_head = task.next_free;
         self.in_flight += 1;
         self.select.concurrent(.result, upload, .{ self.downstream, task, staged }) catch |err| switch (err) {
@@ -106,6 +117,7 @@ pub const UploadStore = struct {
     fn awaitOne(self: *UploadStore) !void {
         const task = (try self.select.await()).result;
         if (self.first_error == null) self.first_error = task.err;
+        task.releaseOwned();
         task.next_free = self.free_head;
         self.free_head = task;
         self.in_flight -= 1;
@@ -121,6 +133,7 @@ pub const UploadStore = struct {
 
 const UploadTask = struct {
     buffer: []u8 = &.{},
+    owned: ?struct { allocator: std.mem.Allocator, bytes: []const u8 } = null,
     next_free: ?*UploadTask,
     err: ?anyerror = null,
 
@@ -138,7 +151,13 @@ const UploadTask = struct {
         return dst;
     }
 
+    fn releaseOwned(self: *UploadTask) void {
+        if (self.owned) |owned| owned.allocator.free(owned.bytes);
+        self.owned = null;
+    }
+
     fn releaseBuffer(self: *UploadTask, allocator: std.mem.Allocator) void {
+        self.releaseOwned();
         allocator.free(self.buffer);
         self.buffer = &.{};
     }
@@ -152,6 +171,7 @@ pub const ConsumeOptions = struct {
     max_term_size: usize = constants.max_xorb_size,
     /// Caller chunk boundaries used for the whole-file check
     strategy: ?chunker.Strategy = null,
+    chunks: ?*std.ArrayList(hashing.Node) = null,
 };
 
 /// Decodes prefetched terms into `sink` and returns the bytes written
@@ -182,11 +202,12 @@ pub fn consumeFile(
         const term = plan.terms[0];
         const loc = recon.findLocation(plan.locations, term) orelse return error.MissingLocation;
         if (loc.byte_range) |range| {
-            if (term.unpacked_length >= verify.parallel_threshold and term.unpacked_length <= opts.max_term_size and
-                term.range.end - term.range.start <= constants.max_xorb_chunks and try stream.rangeLength(
-                range,
-            ) <= opts.max_term_size) {
-                try streamFrames(allocator, io, opener, term, loc, sink, plan.file_hash.?);
+            if (term.unpacked_length >= verify.parallel_threshold and
+                term.unpacked_length <= opts.max_term_size and
+                term.range.end - term.range.start <= constants.max_xorb_chunks and
+                try stream.rangeLength(range) <= opts.max_term_size)
+            {
+                try streamFrames(allocator, io, opener, term, loc, sink, plan.file_hash.?, opts.chunks);
                 return term.unpacked_length;
             }
         }
@@ -203,6 +224,7 @@ fn streamFrames(
     loc: recon.Location,
     sink: *std.Io.Writer,
     expected: hashing.Hash,
+    chunks: ?*std.ArrayList(hashing.Node),
 ) !void {
     const range = loc.byte_range.?;
     const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = range });
@@ -214,6 +236,7 @@ fn streamFrames(
         &buffer,
     );
     var verifier = verify.Verifier.initWith(allocator, null, null);
+    verifier.chunks = chunks;
     defer verifier.deinit();
     const group = 16;
     const capacity = group * constants.max_chunk_size;
@@ -247,7 +270,7 @@ fn streamFrames(
             job = null;
             try result;
         }
-        job = io.async(verify.Verifier.update, .{ &verifier, out.buffered() });
+        job = io.async(verify.Verifier.updateBatch, .{ &verifier, io, out.buffered() });
         try sink.writeAll(out.buffered());
         slot ^= 1;
         remaining -= count;
@@ -283,7 +306,8 @@ fn consumePass(
         for (plan.terms) |term| total += term.unpacked_length;
         break :blk total - plan.offset_into_first_range;
     };
-    if (wanted == 0) return recon.consumeWith(allocator, plan, opener, sink, opts.strategy);
+    if (wanted == 0)
+        return recon.consumeRecording(allocator, plan, opener, sink, opts.strategy, opts.chunks);
     const end = plan.offset_into_first_range + wanted;
     var needed: usize = 0;
     var total: u64 = 0;
@@ -292,24 +316,26 @@ fn consumePass(
         needed += 1;
     }
     var hash_terms = plan.file_hash != null and opts.strategy == null and
-        plan.offset_into_first_range == 0 and plan.output_length == null and wanted >= verify.parallel_threshold;
+        plan.offset_into_first_range == 0 and plan.output_length == null and
+        wanted >= verify.parallel_threshold;
     var locator = recon.Locator.init(allocator, plan.locations);
     defer locator.deinit();
     for (plan.terms[0..needed]) |term| {
         const location = try locator.find(term) orelse return error.MissingLocation;
         const byte_range = location.byte_range orelse
-            return recon.consumeWith(allocator, plan, opener, sink, opts.strategy);
+            return recon.consumeRecording(allocator, plan, opener, sink, opts.strategy, opts.chunks);
         if (term.unpacked_length > opts.max_term_size or
             term.range.end - term.range.start > constants.max_xorb_chunks) hash_terms = false;
         const size = try stream.rangeLength(byte_range);
         if (size > opts.max_term_size)
-            return recon.consumeWith(allocator, plan, opener, sink, opts.strategy);
+            return recon.consumeRecording(allocator, plan, opener, sink, opts.strategy, opts.chunks);
     }
 
     var verifier: ?verify.Verifier = if (plan.file_hash != null)
         verify.Verifier.initWith(allocator, sink, opts.strategy)
     else
         null;
+    if (verifier) |*value| value.chunks = opts.chunks;
     defer if (verifier) |*value| value.deinit();
     var context = Context{
         .allocator = allocator,
@@ -318,7 +344,7 @@ fn consumePass(
         .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
-        .batch_io = if (needed == 1 or opts.window == 1) io else null,
+        .io = io,
         .skip = plan.offset_into_first_range,
     };
     const completions = try allocator.alloc(TermCompletion, opts.window);
@@ -343,11 +369,23 @@ fn consumePass(
             task.err = null;
             task.nodes.clearRetainingCapacity();
             task.ready = false;
+            task.ends.clearRetainingCapacity();
             next += 1;
             if (repeatable) {
-                while (next < needed and std.meta.eql(term, plan.terms[next])) next += 1;
+                var subsets = false;
+                while (next < needed) : (next += 1) {
+                    const other = plan.terms[next];
+                    if (std.meta.eql(term, other)) continue;
+                    if (!hash_terms or !hashing.eql(term.hash, other.hash) or
+                        other.range.start < term.range.start or other.range.end > term.range.end) break;
+                    subsets = true;
+                }
+                if (subsets) {
+                    try task.ends.resize(allocator, 1 + @as(usize, term.range.end - term.range.start));
+                    task.ends.items[0] = 0;
+                }
             }
-            task.repetitions = next - task.index;
+            task.term_count = next - task.index;
             submitted += 1;
             select.concurrent(.result, fetch, .{task}) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => select.async(.result, fetch, .{task}),
@@ -359,16 +397,22 @@ fn consumePass(
             finished.ready = true;
         }
         if (task.err) |err| return err;
-        for (0..task.repetitions) |_| {
+        var run = plan.terms[task.index..][0..task.term_count];
+        while (run.len != 0) {
+            const term = run[0];
+            var count: usize = 1;
             const decoded = if (hash_terms) decoded: {
-                try verifier.?.writeTerm(task.data, task.nodes.items);
-                context.written += task.data.len;
-                break :decoded task.data.len;
+                const limit = @min(run.len, @max(1, constants.max_xorb_size / @max(1, term.unpacked_length)));
+                while (count < limit and std.meta.eql(term, run[count])) count += 1;
+                const size = try task.writeTerm(&verifier.?, term, count);
+                context.written += @as(u64, size) * count;
+                break :decoded size;
             } else decode(task, &context) catch |err| {
                 if (verifier) |*value| return value.failure(err);
                 return err;
             };
-            if (decoded != plan.terms[task.index].unpacked_length) return error.SizeMismatch;
+            if (decoded != term.unpacked_length) return error.SizeMismatch;
+            run = run[count..];
         }
         consumed += 1;
     }
@@ -379,8 +423,7 @@ fn consumePass(
 
 /// State shared by the tasks of one pass
 const Context = struct {
-    /// Io for batching, or null to hash on the calling thread
-    batch_io: ?std.Io,
+    io: std.Io,
     /// Allocator for the task buffers
     allocator: std.mem.Allocator,
     /// Opens the term sources
@@ -405,8 +448,8 @@ const TermTask = struct {
     context: *Context,
     /// Index of the term in the plan
     index: usize = undefined,
-    /// How often the term is repeated in the plan
-    repetitions: usize = undefined,
+    /// Number of consecutive terms served from this response
+    term_count: usize = undefined,
     /// True once the task has finished
     ready: bool = false,
     /// Where the term is read from
@@ -417,8 +460,28 @@ const TermTask = struct {
     data: []u8 = &.{},
     /// Hashes and sizes of the fetched chunks
     nodes: std.ArrayList(hashing.Node) = .empty,
+    ends: std.ArrayList(u64) = .empty,
+    aligned: bool = false,
     /// Error this task reported
     err: ?anyerror = null,
+
+    fn writeTerm(self: *TermTask, verifier: *verify.Verifier, term: recon.Term, count: usize) !usize {
+        const base = self.context.plan.terms[self.index].range;
+        if (std.meta.eql(base, term.range)) {
+            if (self.data.len != term.unpacked_length) return error.SizeMismatch;
+            try verifier.writeTerm(self.data, self.nodes.items, count);
+            return self.data.len;
+        }
+        const first = term.range.start - base.start;
+        const last = term.range.end - base.start;
+        const ends = self.ends.items;
+        const bytes = self.data[@intCast(ends[first])..@intCast(ends[last])];
+        if (bytes.len != term.unpacked_length) return error.SizeMismatch;
+        const nodes = self.nodes.items;
+        const prefix = if (self.aligned and first < nodes.len) nodes[first..@min(last, nodes.len)] else &.{};
+        try verifier.writeTerm(bytes, prefix, count);
+        return bytes.len;
+    }
 
     fn resize(self: *TermTask, size: usize) !void {
         if (self.buffer.len < size) {
@@ -434,6 +497,7 @@ const TermTask = struct {
     }
 
     fn deinit(self: *TermTask) void {
+        self.ends.deinit(self.context.allocator);
         self.nodes.deinit(self.context.allocator);
         self.context.allocator.free(self.buffer);
     }
@@ -464,7 +528,15 @@ fn fetchInner(task: *TermTask) !void {
         var output: std.Io.Writer = .fixed(task.data);
         var buffer: [256 * 1024]u8 = undefined;
         var limited = std.Io.Reader.Limited.init(source, .limited(size), &buffer);
-        const n = recon.decodeLocatedTerm(context.allocator, term, location, &limited.interface, &output) catch |err| switch (err) {
+        const ends = task.ends.items;
+        const n = recon.decodeLocatedFrames(
+            context.allocator,
+            term,
+            location,
+            &limited.interface,
+            &output,
+            if (ends.len == 0) null else ends[1..],
+        ) catch |err| switch (err) {
             error.ReadFailed => return context.opener.readError(source, err),
             error.WriteFailed => return error.SizeMismatch,
             else => return err,
@@ -478,7 +550,7 @@ fn fetchInner(task: *TermTask) !void {
         var c = chunker.Chunker.init();
         defer c.deinit(context.allocator);
         var it = chunker.Iterator{
-            .io = context.batch_io,
+            .io = context.io,
             .input = task.data,
         };
         while (try it.next(&c, context.allocator)) |chunk|
@@ -486,6 +558,15 @@ fn fetchInner(task: *TermTask) !void {
                 context.allocator,
                 .{ .hash = chunk.hash, .size = chunk.data.len },
             );
+        task.aligned = task.nodes.items.len < ends.len;
+        if (task.aligned) {
+            for (task.nodes.items, 0..) |node, i| {
+                if (node.size != ends[i + 1] - ends[i]) {
+                    task.aligned = false;
+                    break;
+                }
+            }
+        }
         return;
     }
     try task.resize(size);
@@ -1769,4 +1850,94 @@ test "verified downloads fetch each consecutive run once and emit every occurren
     try std.testing.expectEqual(input.len, size);
     try std.testing.expectEqualStrings(input, sink.buffered());
     try std.testing.expectEqual(@as(usize, 4), source.opens.load(.monotonic));
+}
+
+test "contained terms share decoded bytes including noncanonical frame boundaries" {
+    const a = std.testing.allocator;
+    const input = try a.alloc(u8, verify.parallel_threshold);
+    defer a.free(input);
+    for (input, 0..) |*b, i| b.* = @truncate(i / (constants.max_chunk_size / 2));
+    for ([_]u32{ constants.max_chunk_size, constants.max_chunk_size / 2 }) |frame_size| {
+        var fixed = try chunker.Fixed.init(frame_size);
+        const chunks = try chunker.chunkWith(a, input, fixed.strategy());
+        defer a.free(chunks);
+        var encoded = try xorb.serialize(a, chunks, .lz4);
+        defer encoded.deinit(a);
+        const last: u32 = @intCast(chunks.len);
+        const terms = [_]recon.Term{
+            .{
+                .hash = encoded.hash,
+                .range = .{ .start = 0, .end = last },
+                .unpacked_length = @intCast(input.len),
+            },
+            .{
+                .hash = encoded.hash,
+                .range = .{ .start = 1, .end = last - 1 },
+                .unpacked_length = @intCast(input.len - 2 * frame_size),
+            },
+        };
+        var repeated = [_]recon.Term{ terms[0], terms[1], terms[1] };
+        var locations = [_]recon.Location{.{
+            .hash = encoded.hash,
+            .range = terms[0].range,
+            .url = "memory://term/0",
+            .byte_range = .{ .start = 0, .end = encoded.body_length - 1 },
+        }};
+        var source = GateFetch{ .bytes = encoded.bytes };
+        const opener = stream.Opener{
+            .context = &source,
+            .open_fn = GateFetch.open,
+            .close_fn = GateFetch.close,
+        };
+        const subset = input[frame_size .. input.len - frame_size];
+        const expected = try std.mem.concat(a, u8, &.{ input, subset, subset });
+        defer a.free(expected);
+        const canonical = try chunker.chunkBuffer(a, expected);
+        defer a.free(canonical);
+        var root: hashing.Aggregator = .{};
+        for (canonical) |chunk| try root.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+        const plan = recon.Plan{
+            .terms = &repeated,
+            .locations = &locations,
+            .file_hash = try root.fileHash(),
+        };
+        var output: std.Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        var captured: std.ArrayList(hashing.Node) = .empty;
+        defer captured.deinit(a);
+        try std.testing.expectEqual(expected.len, try consumeFile(a, std.testing.io, &plan, opener, &output.writer, .{ .chunks = &captured }));
+        try std.testing.expectEqualSlices(u8, expected, output.written());
+        try std.testing.expectEqual(canonical.len, captured.items.len);
+        for (canonical, captured.items) |chunk, node| {
+            try std.testing.expectEqual(chunk.hash, node.hash);
+            try std.testing.expectEqual(chunk.data.len, node.size);
+        }
+        try std.testing.expectEqual(@as(usize, 1), source.opens.load(.monotonic));
+        repeated[1].unpacked_length -= 1;
+        output.clearRetainingCapacity();
+        try std.testing.expectError(error.SizeMismatch, consumeFile(a, std.testing.io, &plan, opener, &output.writer, .{}));
+    }
+}
+
+test "queued upload takes the original bytes and frees them on completion or cancellation" {
+    const a = std.testing.allocator;
+    const Receiver = struct {
+        bytes: []const u8,
+        seen: bool = false,
+        fn put(raw: *anyopaque, item: storage.Object) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(self.bytes.ptr == item.data.ptr);
+            self.seen = true;
+        }
+    };
+    for ([_]bool{ true, false }) |finish_queue| {
+        var receiver: Receiver = .{ .bytes = try a.dupe(u8, "payload") };
+        var queue = try UploadStore.init(a, std.testing.io, .{ .context = &receiver, .put_fn = Receiver.put }, 1);
+        defer queue.deinit();
+        try queue.enqueue(.{ .kind = .xorb, .hash = hashing.zero, .data = receiver.bytes, .raw_size = 7 }, a);
+        if (finish_queue) {
+            try queue.finish();
+            try std.testing.expect(receiver.seen);
+        }
+    }
 }

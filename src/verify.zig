@@ -17,6 +17,7 @@ pub const Verifier = struct {
     chunker: chunker.Chunker,
     /// Merkle root of the chunks seen so far
     nodes: hashing.Aggregator = .{},
+    chunks: ?*std.ArrayList(hashing.Node) = null,
     /// Optional writer that receives every forwarded byte
     output: ?*std.Io.Writer,
     interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
@@ -76,7 +77,7 @@ pub const Verifier = struct {
         var bytes = input;
         while (bytes.len != 0) {
             const result = try self.chunker.next(self.allocator, bytes, false);
-            if (result.chunk) |chunk| try self.nodes.add(.{
+            if (result.chunk) |chunk| try self.addNode(.{
                 .hash = chunk.hash,
                 .size = chunk.data.len,
             });
@@ -84,30 +85,51 @@ pub const Verifier = struct {
         }
     }
 
+    fn addNode(self: *Verifier, node: hashing.Node) !void {
+        try self.nodes.add(node);
+        if (self.chunks) |list| try list.append(self.allocator, node);
+    }
+
+    /// Updates the canonical identity using the supplied Io for large fragments
+    pub fn updateBatch(self: *Verifier, io: std.Io, input: []const u8) anyerror!void {
+        if (!chunker.canBatch(input.len)) return self.update(input);
+        var it = chunker.Iterator{ .input = input, .io = io };
+        while (try it.next(&self.chunker, self.allocator)) |chunk|
+            try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+    }
+
     fn write(self: *Verifier, input: []const u8) !void {
         try self.update(input);
         if (self.output) |output| try output.writeAll(input);
     }
 
-    /// Adds a term whose first chunks already have hashes
-    /// `nodes` covers a prefix of `input`, and the rest is chunked here
-    pub fn writeTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
+    /// Adds count copies of a term and forwards their bytes in one writer call
+    /// nodes covers a canonical prefix when the term begins at a chunk boundary
+    pub fn writeTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node, count: usize) !void {
+        for (0..count) |_| try self.updateTerm(input, nodes);
+        if (self.output) |sink| {
+            if (count == 1) return sink.writeAll(input);
+            var buffers = [_][]const u8{input};
+            try sink.writeSplatAll(&buffers, count);
+        }
+    }
+
+    fn updateTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
         if (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
-            return self.write(input);
+            return self.update(input);
         var covered: usize = 0;
         for (nodes) |node| {
-            try self.nodes.add(node);
+            try self.addNode(node);
             covered += @intCast(node.size);
         }
         try self.update(input[covered..]);
-        if (self.output) |sink| try sink.writeAll(input);
     }
 
     /// Adds the last chunk and checks the identity against `expected`
     /// Returns `error.HashMismatch` when the bytes do not match
     pub fn finish(self: *Verifier, expected: hashing.Hash) !void {
         const final = try self.chunker.finish(self.allocator);
-        if (final.chunk) |chunk| try self.nodes.add(.{
+        if (final.chunk) |chunk| try self.addNode(.{
             .hash = chunk.hash,
             .size = chunk.data.len,
         });
@@ -154,7 +176,7 @@ test "a term beginning mid-chunk is verified with the preceding bytes" {
     defer checked.deinit();
     const size = data.len / 3;
     const node = hashing.Node{ .hash = hashing.data(data[0..size]), .size = size };
-    try checked.writeTerm(data[0 .. size + 1], &.{node});
-    try checked.writeTerm(data[size + 1 ..], &.{node});
+    try checked.writeTerm(data[0 .. size + 1], &.{node}, 1);
+    try checked.writeTerm(data[size + 1 ..], &.{node}, 1);
     try checked.finish(expected);
 }

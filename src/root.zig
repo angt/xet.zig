@@ -11,5 +11,7 @@ pub const Download = @import("delta.zig").Cursor;
 pub const Store = @import("store.zig").Store;
 /// A 32-byte Xet hash
 pub const Hash = hash.Hash;
+/// Canonical streaming chunker and parallel buffer iterator
+pub const chunker = @import("chunker.zig");
 /// Hashing and Merkle helpers
 pub const hash = @import("hash.zig");

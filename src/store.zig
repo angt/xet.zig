@@ -38,6 +38,9 @@ pub const Store = struct {
     /// Caller state passed to `put_fn`
     context: *anyopaque,
     put_fn: *const fn (context: *anyopaque, object: Object) anyerror!void,
+    /// Accepts a finished Xorb when its bytes can be transferred
+    /// On success the store frees object.data with allocator. On error the caller owns it
+    take_fn: ?*const fn (context: *anyopaque, object: Object, allocator: std.mem.Allocator) anyerror!void = null,
 
     /// Stores one object
     /// `object.data` is borrowed for this call only
@@ -48,6 +51,12 @@ pub const Store = struct {
 
 /// Limits and compression for packing one file
 pub const PackOptions = struct {
+    /// Include the optional whole-file SHA-256 in shard metadata
+    sha256: bool = true,
+    /// Append chunk hashes and sizes in file order using the transfer allocator
+    /// The caller owns the list and discards appended entries if the file fails
+    /// Slices passed to reuse must be independent of this list
+    chunks: ?*std.ArrayList(hashing.Node) = null,
     /// Compression applied to every chunk
     compression: xorb.Compression = .lz4,
     /// Size at which a Xorb is finished
@@ -362,7 +371,11 @@ pub const XorbWriter = struct {
             .data = object.bytes,
             .raw_size = object.raw_size,
         };
-        try self.destination.put(item);
+        const take = if (self.op_listener == null) self.destination.take_fn else null;
+        if (take) |accept| {
+            try accept(self.destination.context, item, self.allocator);
+            object.bytes = &.{};
+        } else try self.destination.put(item);
         const metadata = object.chunks;
         object.chunks = &.{};
         self.xorbs.append(self.allocator, .{
@@ -377,13 +390,13 @@ pub const XorbWriter = struct {
         if (self.carries_committed) self.retained = self.xorbs.items.len;
         const index = self.xorbs.items.len - 1;
         self.stored.putAssumeCapacity(object.hash, index);
-        if (self.op_listener) |listener| {
+        if (take == null) if (self.op_listener) |listener| {
             const disposition = try listener.callback(listener.context, .{ .store = .{
                 .item = item,
                 .allocator = self.allocator,
             } });
             if (disposition == .retain) object.bytes = &.{};
-        }
+        };
         if (!self.discarding and index < self.xorbs.items.len) {
             if (self.new_xorb_listener) |listener|
                 try listener.callback(listener.context, self.xorbs.items[index]);
@@ -437,6 +450,12 @@ pub const XorbWriter = struct {
 pub const PublisherOptions = struct {
     /// Io used for parallel hashing of large writes
     io: ?std.Io = null,
+    /// Include the optional whole-file SHA-256 in shard metadata
+    sha256: bool = true,
+    /// Append chunk hashes and sizes in file order using the transfer allocator
+    /// The caller owns the list and discards appended entries if the file fails
+    /// Slices passed to reuse must be independent of this list
+    chunks: ?*std.ArrayList(hashing.Node) = null,
     /// Compression applied to every chunk
     compression: xorb.Compression = .lz4,
     /// Size at which a Xorb is finished
@@ -457,6 +476,8 @@ pub const PublisherOptions = struct {
     /// Copies the packing limits and compression
     pub fn fromPack(opts: PackOptions) PublisherOptions {
         return .{
+            .chunks = opts.chunks,
+            .sha256 = opts.sha256,
             .compression = opts.compression,
             .max_xorb_size = opts.max_xorb_size,
             .max_xorb_chunks = opts.max_xorb_chunks,
@@ -505,12 +526,18 @@ pub fn pack(
     const chunks = try chunker.chunkWith(allocator, input, opts.strategy);
     defer allocator.free(chunks);
     var file_nodes: hashing.Aggregator = .{};
+    if (opts.chunks) |list| try list.ensureUnusedCapacity(allocator, chunks.len);
     for (chunks) |chunk| {
-        try file_nodes.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+        const node = hashing.Node{ .hash = chunk.hash, .size = chunk.data.len };
+        try file_nodes.add(node);
+        if (opts.chunks) |list| list.appendAssumeCapacity(node);
     }
     const file_hash = try file_nodes.fileHash();
-    var sha256: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(input, &sha256, .{});
+    const sha256 = if (opts.sha256) digest: {
+        var bytes: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(input, &bytes, .{});
+        break :digest hashing.fromStandard(bytes);
+    } else null;
 
     var objects: std.ArrayList(xorb.Serialized) = .empty;
     errdefer {
@@ -560,7 +587,7 @@ pub fn pack(
         .hash = file_hash,
         .segments = segments.items,
         .verification = checks.items,
-        .sha256 = hashing.fromStandard(sha256),
+        .sha256 = sha256,
     }}, shard_xorbs.items);
     errdefer allocator.free(shard_bytes);
 
@@ -1098,7 +1125,7 @@ pub const Publisher = struct {
     finished: bool = false,
     /// True once the file is terminal
     failed: bool = false,
-    /// False when `reuse` skipped part of the bytes
+    /// True while computing a complete whole-file SHA-256
     has_complete_sha256: bool = true,
     /// Xorb named by the segment that can still be extended
     reused_xorb: ?hashing.Hash = null,
@@ -1136,6 +1163,7 @@ pub const Publisher = struct {
             .allocator = allocator,
             .destination = destination,
             .opts = opts,
+            .has_complete_sha256 = opts.sha256,
             .chunker = chunker.Chunker.init(),
         };
         if (opts.xorb_writer) |writer| {
@@ -1252,6 +1280,11 @@ pub const Publisher = struct {
         if (!self.plan_ready) return error.PlanNotFinished;
         self.claimed = false;
         if (self.shared_writer) |writer| writer.acceptPlan(self.publisher_gen);
+    }
+
+    fn addNode(self: *Publisher, node: hashing.Node) !void {
+        try self.file_nodes.add(node);
+        if (self.opts.chunks) |list| try list.append(self.allocator, node);
     }
 
     fn writeFallible(self: *Publisher, input: []const u8, final: bool) !void {
@@ -1482,7 +1515,7 @@ pub const Publisher = struct {
             self.segment_verification.update(&node.hash);
             self.segments.items[last].unpacked_segment_bytes += @intCast(node.size);
             self.segments.items[last].chunk_index_end += 1;
-            try self.file_nodes.add(node);
+            try self.addNode(node);
         }
         if (self.opts.operation_listener) |listener| {
             _ = try listener.callback(listener.context, .{ .reference = .{
@@ -1609,7 +1642,7 @@ pub const Publisher = struct {
             self.xorb_count += 1;
         }
         self.segment_verification.update(&chunk.hash);
-        try self.file_nodes.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+        try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
         if (writer.count() >= self.opts.max_xorb_chunks or
             writer.rawSize() >= self.opts.max_xorb_size)
         {
@@ -1660,7 +1693,7 @@ pub const Publisher = struct {
         self.segment_verification.update(&node.hash);
         self.segments.items[index].unpacked_segment_bytes = @intCast(bytes);
         self.segments.items[index].chunk_index_end = position + 1;
-        try self.file_nodes.add(node);
+        try self.addNode(node);
         self.held_index = index;
     }
 
