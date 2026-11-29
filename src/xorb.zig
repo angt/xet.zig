@@ -466,6 +466,15 @@ pub fn indexFrames(data: []const u8, offsets: []u32) !void {
     }
 }
 
+/// Borrows an entire uncompressed frame after validating its header and both sizes.
+pub fn rawFrame(data: []const u8) ?[]const u8 {
+    if (data.len <= 8 or data.len - 8 > constants.max_chunk_size) return null;
+    const n = data.len - 8;
+    if (data[0] != 0 or data[4] != 0 or getU24(data[1..4]) != n or
+        getU24(data[5..8]) != n) return null;
+    return data[8..];
+}
+
 fn readExact(source: *std.Io.Reader, output: []u8) !void {
     source.readSliceAll(output) catch |err| switch (err) {
         error.EndOfStream => return error.InvalidXorb,

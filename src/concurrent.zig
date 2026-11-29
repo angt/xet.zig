@@ -202,7 +202,7 @@ pub fn consumeFile(
         plan.locations.len > 0 and plan.locations.len <= 4 and
         plan.terms.len >= 2 * plan.locations.len)
     {
-        if (try consumeShared(allocator, plan, opener, sink, opts)) |n| return n;
+        if (try consumeShared(allocator, io, plan, opener, sink, opts)) |n| return n;
     }
     if (plan.terms.len == 1 and plan.file_hash != null and opts.strategy == null) {
         try plan.validate();
@@ -228,8 +228,16 @@ pub fn consumeFile(
     return consumePass(allocator, io, plan, opener, sink, opts, true);
 }
 
+fn hashRaw(data: []const u8, offsets: []const u32, hashes: []?hashing.Hash) void {
+    for (hashes, 0..) |*slot, i| {
+        const frame = xorb.rawFrame(data[offsets[i]..offsets[i + 1]]) orelse continue;
+        if (chunker.isCompleteChunk(frame)) slot.* = hashing.data(frame);
+    }
+}
+
 fn consumeShared(
     a: std.mem.Allocator,
+    io: std.Io,
     plan: *const recon.Plan,
     opener: stream.Opener,
     sink: *std.Io.Writer,
@@ -249,12 +257,19 @@ fn consumeShared(
             term.range.end > first.range.end) break;
     } else return null;
     try plan.validate();
-    const Range = struct { data: []u8 = &.{}, offsets: []u32 = &.{} };
+    const Range = struct {
+        data: []u8 = &.{},
+        offsets: []u32 = &.{},
+        hashes: []?hashing.Hash = &.{},
+    };
     var ranges: [4]Range = @splat(.{});
     defer for (&ranges) |r| {
+        a.free(r.hashes);
         a.free(r.offsets);
         a.free(r.data);
     };
+    var buf: []u8 = &.{};
+    defer a.free(buf);
     var check = verify.Verifier.initWith(a, sink, null);
     defer check.deinit();
     check.chunks = opts.chunks;
@@ -263,6 +278,8 @@ fn consumeShared(
         const i = recon.findLocationIndex(plan.locations, term) orelse return error.MissingLocation;
         const loc = plan.locations[i];
         const r = &ranges[i];
+        const lo = term.range.start - loc.range.start;
+        const hi = term.range.end - loc.range.start;
         if (r.data.len == 0) {
             r.data = try a.alloc(u8, @intCast(try stream.rangeLength(loc.byte_range.?)));
             const reader = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
@@ -273,12 +290,37 @@ fn consumeShared(
             };
             r.offsets = try a.alloc(u32, 1 + @as(usize, loc.range.end - loc.range.start));
             try xorb.indexFrames(r.data, r.offsets);
+            r.hashes = try a.alloc(?hashing.Hash, r.offsets.len - 1);
+            @memset(r.hashes, null);
+            if (opts.window > 1 and hi - lo >= 4 and
+                chunker.canBatch(r.offsets[hi] - r.offsets[lo]))
+            {
+                var jobs: [3]std.Io.Future(void) = undefined;
+                const workers = @min(opts.window, jobs.len + 1);
+                for (0..workers) |j| {
+                    const start = lo + j * (hi - lo) / workers;
+                    const end = lo + (j + 1) * (hi - lo) / workers;
+                    const args = .{ r.data, r.offsets[start .. end + 1], r.hashes[start..end] };
+                    if (j + 1 == workers) {
+                        @call(.auto, hashRaw, args);
+                    } else jobs[j] = io.async(hashRaw, args);
+                }
+                for (jobs[0 .. workers - 1]) |*job| job.await(io);
+            }
         }
-        const start = r.offsets[term.range.start - loc.range.start];
-        const end = r.offsets[term.range.end - loc.range.start];
-        var src: std.Io.Reader = .fixed(r.data[start..end]);
-        const n = xorb.decodeStream(a, &src, 0, term.range.end - term.range.start, &check.interface) catch |err|
-            return check.failure(err);
+        var n: u64 = 0;
+        for (lo..hi) |k| {
+            const encoded = r.data[r.offsets[k]..r.offsets[k + 1]];
+            const frame = xorb.rawFrame(encoded) orelse blk: {
+                if (buf.len == 0) buf = try a.alloc(u8, constants.max_chunk_size);
+                var src: std.Io.Reader = .fixed(encoded);
+                var dst: std.Io.Writer = .fixed(buf);
+                _ = try xorb.decodeStream(a, &src, 0, 1, &dst);
+                break :blk dst.buffered();
+            };
+            try check.writeFrame(frame, &r.hashes[k]);
+            n += frame.len;
+        }
         if (n != term.unpacked_length) return error.SizeMismatch;
         total += n;
     }

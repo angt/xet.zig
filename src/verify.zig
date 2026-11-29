@@ -149,6 +149,21 @@ pub const Verifier = struct {
         if (self.output) |output| try output.writeAll(input);
     }
 
+    /// Reuses a hash only for the same immutable frame at a canonical chunk boundary.
+    pub fn writeFrame(self: *Verifier, input: []const u8, cached: *?hashing.Hash) !void {
+        if (self.chunker.strategy == null and
+            (self.chunker.pending.items.len == 0 or self.chunker.returned_pending))
+        {
+            if (cached.* == null and chunker.isCompleteChunk(input)) cached.* = hashing.data(input);
+            if (cached.*) |hash| {
+                try self.addNode(.{ .hash = hash, .size = input.len });
+                if (self.output) |sink| try sink.writeAll(input);
+                return;
+            }
+        }
+        try self.write(input);
+    }
+
     /// Adds count copies of a term and forwards their bytes in one writer call
     /// nodes covers a canonical prefix when the term begins at a chunk boundary
     pub fn writeTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node, count: usize) !void {
@@ -233,4 +248,35 @@ test "invalid frame offsets leave the verifier unchanged" {
     for ([_][]const u64{ &.{0}, &.{1}, &.{ 2, 1 }, &.{3} }) |ends|
         try std.testing.expectError(error.SizeMismatch, v.updateFrames(std.testing.io, "ab", ends));
     try v.finish(hashing.zero);
+}
+
+test "cached frames preserve canonical cuts, output and manifest across a partial chunk" {
+    const a = std.testing.allocator;
+    const size = @import("constants.zig").max_chunk_size;
+    const frame = try a.alloc(u8, size);
+    defer a.free(frame);
+    @memset(frame, 0x77);
+    const parts = [_][]const u8{ frame, frame, "prefix", frame, "tail" };
+    const input = try std.mem.concat(a, u8, &parts);
+    defer a.free(input);
+    const chunks = try chunker.chunkBuffer(a, input);
+    defer a.free(chunks);
+    var nodes: std.ArrayList(hashing.Node) = .empty;
+    defer nodes.deinit(a);
+    for (chunks) |c| try nodes.append(a, .{ .hash = c.hash, .size = c.data.len });
+    const buf = try a.alloc(u8, input.len);
+    defer a.free(buf);
+    var out: std.Io.Writer = .fixed(buf);
+    var v = Verifier.initWith(a, &out, null);
+    defer v.deinit();
+    var seen: std.ArrayList(hashing.Node) = .empty;
+    defer seen.deinit(a);
+    v.chunks = &seen;
+    var hash: ?hashing.Hash = null;
+    var short: ?hashing.Hash = null;
+    for (parts) |part| try v.writeFrame(part, if (part.len == size) &hash else &short);
+    try std.testing.expect(hash != null and short == null);
+    try v.finish(try hashing.file(a, nodes.items));
+    try std.testing.expectEqualSlices(u8, input, out.buffered());
+    try std.testing.expectEqualSlices(hashing.Node, nodes.items, seen.items);
 }
