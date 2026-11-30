@@ -64,6 +64,24 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("bench", "Measure offline directory snapshot ingestion").dependOn(&run.step);
 
+    const checkpoint_client = b.addLibrary(.{
+        .name = "checkpoint_client",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/checkpoint/client.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "xet", .module = public }},
+        }),
+    });
+    const checkpoint = b.addSystemCommand(&.{"python3"});
+    checkpoint.addFileArg(b.path("bench/checkpoint/bench.py"));
+    checkpoint.addArg("--lib");
+    checkpoint.addFileArg(checkpoint_client.getEmittedBin());
+    checkpoint.addPassthruArgs();
+    b.step("bench-checkpoint", "Compare checkpoint reads with xet-core").dependOn(&checkpoint.step);
+
     const docs_lib = b.addLibrary(.{
         .name = "xet",
         .root_module = public,

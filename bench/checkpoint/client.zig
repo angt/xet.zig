@@ -1,0 +1,61 @@
+const std = @import("std");
+const xet = @import("xet");
+
+const Context = struct {
+    io: std.Io.Threaded,
+    client: xet.Client,
+};
+
+const allocator = std.heap.smp_allocator;
+
+export fn checkpoint_open(endpoint: [*:0]const u8) ?*Context {
+    const ctx = allocator.create(Context) catch return null;
+    ctx.io = .init(allocator, .{});
+    ctx.client = xet.Client.init(allocator, ctx.io.io(), std.mem.span(endpoint), "fixture") catch {
+        ctx.io.deinit();
+        allocator.destroy(ctx);
+        return null;
+    };
+    return ctx;
+}
+
+export fn checkpoint_close(ctx: *Context) void {
+    ctx.client.deinit();
+    ctx.io.deinit();
+    allocator.destroy(ctx);
+}
+
+export fn checkpoint_read(
+    ctx: *Context,
+    hex: [*:0]const u8,
+    size: u64,
+    start: u64,
+    dest: [*]u8,
+    len: usize,
+) ?[*:0]const u8 {
+    if (start > size or len > size - start) return "InvalidRange";
+    if (len == 0) return null;
+    const id = xet.hash.fromHex(std.mem.span(hex)) catch |err| return @errorName(err).ptr;
+    var sink = std.Io.Writer.fixed(dest[0..len]);
+    const count = ctx.client.download(id, &sink, .{
+        .range = if (len == size) null else .{ .start = start, .end = start + len - 1 },
+    }) catch |err| return @errorName(err).ptr;
+    return if (count == len and sink.end == len) null else "ShortRead";
+}
+
+export fn checkpoint_save(
+    ctx: *Context,
+    hex: [*:0]const u8,
+    size: u64,
+    path: [*:0]const u8,
+) ?[*:0]const u8 {
+    const id = xet.hash.fromHex(std.mem.span(hex)) catch |err| return @errorName(err).ptr;
+    const io = ctx.io.io();
+    const file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch |err| return @errorName(err).ptr;
+    defer file.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var out = file.writer(io, &buf);
+    const count = ctx.client.download(id, &out.interface, .{}) catch |err| return @errorName(err).ptr;
+    out.interface.flush() catch |err| return @errorName(err).ptr;
+    return if (count == size) null else "ShortRead";
+}

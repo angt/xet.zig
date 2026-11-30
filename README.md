@@ -198,28 +198,6 @@ const Stored = struct {
 };
 ```
 
-## Benchmark
-
-```sh
-zig build bench -Doptimize=ReleaseFast
-zig build bench -Doptimize=ReleaseFast -- threaded 1
-zig build bench -Doptimize=ReleaseFast -- uring 1
-zig build bench -Doptimize=ReleaseFast -- serial dir /path/to/tree
-```
-
-The benchmark runs offline and writes every object into one temporary file. The
-optional mode selects how those writes are submitted: positional calls, tasks
-from `std.Io.concurrent`, or `io_uring` on Linux.
-
-For the generated cases, the scale multiplies the file count. They cover empty
-files, tiny unique and duplicate files, one chunk per Xorb, random and zero-filled
-8 MiB files, warm snapshots, one dirty chunk, and a 1,024-file tree with every
-hundredth file replaced. `dir` walks a stable tree instead and streams each file
-through a reusable buffer.
-
-Each case prints one CSV row with wall time, throughput, files/s, and counters
-for Xorbs, shards, references, batches and allocations.
-
 ## Development
 
 ```sh
@@ -227,3 +205,5 @@ zig build test -Doptimize=ReleaseSafe
 zig fmt --check src tests bench build.zig
 zig build docs
 ```
+
+Benchmarks live in [`bench/README.md`](bench/README.md).

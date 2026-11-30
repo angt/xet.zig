@@ -1,0 +1,12 @@
+[package]
+name = "checkpoint-reference"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "client.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+xet = { package = "hf-xet", git = "https://github.com/huggingface/xet-core", rev = "e551f0a75f989b8ee1a474c5f83c80ad4903f84d" }

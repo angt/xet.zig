@@ -1,0 +1,85 @@
+# Benchmark
+
+Two suites live here. The `bench` step measures offline snapshot ingestion, and
+`bench-checkpoint` compares checkpoint reads against xet-core. Run both from the
+repository root with `ReleaseFast`, since debug builds distort the timings.
+
+```sh
+zig build bench -Doptimize=ReleaseFast
+zig build bench -Doptimize=ReleaseFast -- threaded 1
+zig build bench -Doptimize=ReleaseFast -- uring 1
+zig build bench -Doptimize=ReleaseFast -- serial dir /path/to/tree
+```
+
+The benchmark runs offline and writes every object into one temporary file. The
+optional mode selects how those writes are submitted: positional calls, tasks
+from `std.Io.concurrent`, or `io_uring` on Linux.
+
+For the generated cases, the scale multiplies the file count. They cover empty
+files, tiny unique and duplicate files, one chunk per Xorb, random and zero-filled
+8 MiB files, warm snapshots, one dirty chunk, and a 1,024-file tree with every
+hundredth file replaced. `dir` walks a stable tree instead and streams each file
+through a reusable buffer.
+
+Each case prints one CSV row with wall time, throughput, files/s, and counters
+for Xorbs, shards, references, batches and allocations.
+
+## Checkpoint loading
+
+On Linux, `bench-checkpoint` compares the same safetensors reads through xet.zig
+and xet-core. It requires Python 3.10+ and `hf_xet==1.8.0`. Install the wheel in
+a virtual environment and put that environment's Python on `PATH`.
+
+```sh
+zig build bench-checkpoint -Doptimize=ReleaseFast
+zig build bench-checkpoint -Doptimize=ReleaseFast -- --delay-ms 2 --rounds 6
+zig build bench-checkpoint -Doptimize=ReleaseFast -- --input-shards samples/*.safetensors
+```
+
+The fixture uploads four deterministic shards to an in-memory loopback CAS.
+Each contains 64 tensors of 256 KiB. `--input-shards` uses real local shards
+and keeps their encoded Xorbs in server memory. Both clients read the same
+stored objects, with the persistent chunk cache disabled. Each trial alternates
+client order and starts a fresh process per scenario. The loader checks CRC32
+against the original files and tensors. Timings include these checks.
+
+The default Rust client uses the released Python binding. To benchmark native
+xet-core directly, build the small adapter pinned to v1.8.0. Both native clients
+then write into the same Python-owned buffers and use native whole-file downloads
+for cache fills.
+
+```sh
+RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path bench/checkpoint/reference/Cargo.toml
+zig build bench-checkpoint -Doptimize=ReleaseFast -- \
+    --core-lib bench/checkpoint/reference/target/release/libcheckpoint_reference.so
+```
+
+| Scenario | Measured work |
+| --- | --- |
+| `read-full` | Keep all shard bytes alive and sample anonymous RSS before releasing them. Stop before the next shard would exceed `--retain-limit-mib` of retained payload. |
+| `seq-read` | Read each shard in order into one reusable buffer of up to 16 MiB. Remote clients request one range per buffer. |
+| `range-ordered`, `range-scatter` | Fetch the eight-byte length and JSON header for every shard, then read each tensor once in file order or seeded shuffled order. |
+| `cold-file` | Keep the cold foreground handles on remote ranges and concurrently download each complete shard into an empty directory. `--jobs` bounds background fills. |
+| `mmap-scatter` | Reopen all populated files, map them, then copy tensors in the same shuffled order. The `local` row runs the same loop on the original files. |
+| `stage-first` | Download all shards into an empty directory, then reopen and run the mapped scatter. Timing includes both phases. |
+
+CSV reports foreground seconds, seconds until both foreground and fills finish
+(`ready_s`), bytes consumed, end-of-load anonymous RSS growth, process peak RSS,
+reconstruction requests, object GETs and encoded object response bytes. Setup
+and interpreter startup are outside the timer. The host page cache stays active.
+The loopback fixture issues explicit tensor ranges. FUSE page faults,
+hf-mount's adaptive readahead and the production CDN require a runner measurement.
+
+On a runner, replay the filesystem workload directly. Only Python is required.
+The first two passes close and reopen every mapping. Their cache state depends
+on the mount's existing contents and whether its background fills have finished.
+
+```sh
+python3 bench/checkpoint/bench.py --hf-home /mnt/cache \
+    --model Qwen/Qwen3-Omni-30B-A3B-Instruct --rounds 1 --max-shards 2 \
+    --retain-limit-mib 10240 --scenarios mmap-scatter mmap-scatter read-full seq-read
+```
+
+`--files PATH ...` accepts explicit shard paths. `--hf-home` resolves both Hub
+cache layouts and reports which mount actually contains each resolved checkpoint.
+On a real mount the CAS counters are unavailable.
