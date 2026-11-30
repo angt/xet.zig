@@ -297,21 +297,24 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
         try putU32(&output, allocator, file_index);
         file_index += @intCast(file.entryCount());
     }
-    const chunk_locations = try allocator.alloc(ChunkLocation, chunk_count);
-    defer allocator.free(chunk_locations);
     var xorb_index: u32 = 0;
-    var chunk_position: usize = 0;
     for (xorbs) |object| {
         try putU64(&output, allocator, hashing.truncated(object.hash));
         try putU32(&output, allocator, xorb_index);
+        xorb_index += @intCast(1 + object.chunks.len);
+    }
+    const table = output.addManyAsSliceAssumeCapacity(footer_offset - chunk_lookup_offset);
+    const locations = std.mem.bytesAsSlice(ChunkLocation, table);
+    var pos: usize = 0;
+    xorb_index = 0;
+    for (xorbs) |object| {
         for (object.chunks, 0..) |chunk, i| {
-            chunk_locations[chunk_position] = .init(chunk.hash, xorb_index, @intCast(i));
-            chunk_position += 1;
+            locations[pos] = .init(chunk.hash, xorb_index, @intCast(i));
+            pos += 1;
         }
         xorb_index += @intCast(1 + object.chunks.len);
     }
-    std.mem.sort(ChunkLocation, chunk_locations, {}, chunkLess);
-    try output.appendSlice(allocator, std.mem.sliceAsBytes(chunk_locations));
+    std.mem.sort(ChunkLocation, locations, {}, chunkLess);
 
     var stored_on_disk: u64 = 0;
     var stored: u64 = 0;
@@ -332,7 +335,7 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
     try putU64(&output, allocator, xorb_lookup_offset);
     try putU64(&output, allocator, xorbs.len);
     try putU64(&output, allocator, chunk_lookup_offset);
-    try putU64(&output, allocator, chunk_locations.len);
+    try putU64(&output, allocator, chunk_count);
     try output.appendNTimes(allocator, 0, 32);
     try putU64(&output, allocator, 0);
     try putU64(&output, allocator, std.math.maxInt(u64));

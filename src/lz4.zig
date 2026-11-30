@@ -8,6 +8,9 @@ const block_size = 64 * 1024;
 const last_literals = 5;
 const match_end_padding = 12;
 
+/// Size of the frame header, block header and trailer before compressed data.
+pub const overhead = 15 + 4 + 8;
+
 /// Errors a frame can report
 pub const Error = error{
     InvalidFrame,
@@ -319,7 +322,7 @@ fn appendFrame(
 ) !bool {
     const frame_start = output.items.len;
     errdefer output.shrinkRetainingCapacity(frame_start);
-    if (smaller_only and input.len <= 27) return false;
+    if (smaller_only and input.len <= overhead) return false;
     const block_count = (input.len + block_size - 1) / block_size;
     try output.ensureUnusedCapacity(allocator, 15 + input.len + block_count * 4 + 8);
 

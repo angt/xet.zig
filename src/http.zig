@@ -204,20 +204,73 @@ pub const Client = struct {
         var remaining = outputs;
         while (remaining.len != 0) {
             const count = @min(remaining.len, DownloadBatch.limit);
-            try DownloadBatch.run(self, remaining[0..count], false);
+            try DownloadBatch.run(self, remaining[0..count], 0);
             remaining = remaining[count..];
         }
     }
 
     /// Downloads whole files with up to `max_batches` batches at once
     /// Ready files in a batch can be reordered to share contiguous ranges of one Xorb.
-    /// Size hints let large files run independently while consecutive equal IDs share a batch.
+    /// Size hints schedule large files independently. Concurrent windows group up to 4096 outputs
+    /// and stream each distinct file once to its writers.
     /// The writers and chunk lists must be independent and the client allocator thread-safe
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
         if (max_batches == 0) return error.InvalidConcurrency;
         if (outputs.len == 0 or max_batches == 1) return self.downloadMany(outputs);
+        var rest = outputs;
+        while (rest.len != 0) {
+            const n = @min(rest.len, 4096);
+            try self.downloadGroup(rest[0..n], max_batches);
+            rest = rest[n..];
+        }
+    }
+
+    fn downloadGroup(self: *Client, outputs: []const Output, max_batches: usize) !void {
+        if (outputs.len <= 16) {
+            var tags: u64 = 0;
+            for (outputs) |out| {
+                const bit = @as(u64, 1) << @as(u6, @truncate(out.id[0]));
+                if (tags & bit != 0) break;
+                tags |= bit;
+            } else return self.downloadUnique(outputs, max_batches);
+        }
+        var ids: hashing.Map(usize) = .empty;
+        defer ids.deinit(self.allocator);
+        for (outputs) |out| {
+            const slot = try ids.getOrPut(self.allocator, out.id);
+            if (!slot.found_existing) slot.value_ptr.* = ids.count() - 1;
+        }
+        if (ids.count() == outputs.len) return self.downloadUnique(outputs, max_batches);
+
+        const groups = try self.allocator.alloc(Fan, ids.count());
+        defer self.allocator.free(groups);
+        const next = try self.allocator.alloc(usize, outputs.len);
+        defer self.allocator.free(next);
+        const unique = try self.allocator.alloc(Output, groups.len);
+        defer self.allocator.free(unique);
+        for (groups) |*g| g.* = .{ .outs = outputs, .next = next, .head = outputs.len };
+        var i = outputs.len;
+        while (i != 0) {
+            i -= 1;
+            const g = &groups[ids.get(outputs[i].id).?];
+            next[i] = g.head;
+            g.head = i;
+            if (outputs[i].chunks) |list| g.manifest = list;
+        }
+        for (groups, unique) |*g, *out| {
+            out.* = outputs[g.head];
+            if (next[g.head] == outputs.len) continue;
+            out.writer = &g.writer;
+            out.chunks = g.manifest;
+            if (g.manifest) |list| g.start = list.items.len;
+        }
+        try self.downloadUnique(unique, max_batches);
+        for (groups) |*g| try g.finish(self.allocator);
+    }
+
+    fn downloadUnique(self: *Client, outputs: []const Output, max_batches: usize) !void {
         if (DownloadBatch.nextBatchSize(outputs) == outputs.len)
-            return DownloadBatch.run(self, outputs, true);
+            return DownloadBatch.run(self, outputs, max_batches);
         const Completion = union(enum) { batch: anyerror!void };
         var batches: usize = 0;
         var uncounted = outputs;
@@ -234,7 +287,7 @@ pub const Client = struct {
         while (remaining.len != 0 or pending != 0) {
             while (pending < window and remaining.len != 0) {
                 const count = DownloadBatch.nextBatchSize(remaining);
-                const args = .{ self, remaining[0..count], true };
+                const args = .{ self, remaining[0..count], max_batches / window };
                 jobs.concurrent(.batch, DownloadBatch.run, args) catch jobs.async(.batch, DownloadBatch.run, args);
                 remaining = remaining[count..];
                 pending += 1;
@@ -493,6 +546,37 @@ pub const Client = struct {
     }
 };
 
+const Fan = struct {
+    outs: []const Client.Output,
+    next: []const usize,
+    head: usize,
+    manifest: ?*std.ArrayList(hashing.Node) = null,
+    start: usize = 0,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
+        var i = self.head;
+        while (i < self.outs.len) : (i = self.next[i]) {
+            const dst = self.outs[i].writer;
+            for (data[0 .. data.len - 1]) |part| try dst.writeAll(part);
+            var tail = [_][]const u8{data[data.len - 1]};
+            try dst.writeSplatAll(&tail, splat);
+        }
+        return std.Io.Writer.countSplat(data, splat);
+    }
+
+    fn finish(self: *const @This(), a: std.mem.Allocator) !void {
+        const list = self.manifest orelse return;
+        var i = self.head;
+        while (i < self.outs.len) : (i = self.next[i]) {
+            if (self.outs[i].chunks) |other| {
+                if (other != list) try other.appendSlice(a, list.items[self.start..]);
+            }
+        }
+    }
+};
+
 /// Batches up to 48 file IDs and checks every file against its trusted root
 /// A shared GET keeps one signed URL and one Xorb for eligible files
 const DownloadBatch = struct {
@@ -567,7 +651,7 @@ const DownloadBatch = struct {
         };
     }
 
-    fn run(client: *Client, outputs: []const Client.Output, reorder: bool) anyerror!void {
+    fn run(client: *Client, outputs: []const Client.Output, workers: usize) anyerror!void {
         if (outputs.len == 1) {
             _ = try client.download(outputs[0].id, outputs[0].writer, .{ .chunks = outputs[0].chunks });
             return;
@@ -596,8 +680,8 @@ const DownloadBatch = struct {
         const body = if (reply == .ok) reply.ok else {
             if (split and n > 1 and outputs.len > 2) {
                 const half = outputs.len / 2;
-                try run(client, outputs[0..half], reorder);
-                return run(client, outputs[half..], reorder);
+                try run(client, outputs[0..half], workers);
+                return run(client, outputs[half..], workers);
             }
             for (outputs) |output| _ = try client.download(output.id, output.writer, .{ .chunks = output.chunks });
             return;
@@ -627,8 +711,40 @@ const DownloadBatch = struct {
                 if (loc.byte_range != null) f.loc = loc;
             }
         }
-        if (reorder) std.mem.sort(File, files, {}, File.less);
+        if (workers == 0) return readFiles(client, files);
+        std.mem.sort(File, files, {}, File.less);
+        const io = client.http_client.io;
+        var jobs: [limit - 1]std.Io.Future(anyerror!void) = undefined;
+        var rest = files;
+        var used: usize = 0;
+        const lanes = @min(workers, files.len);
+        while (used + 1 < lanes) {
+            var end = std.math.divCeil(usize, rest.len, lanes - used) catch unreachable;
+            while (end < rest.len and share(rest[end - 1], rest[end])) end += 1;
+            if (end == rest.len) break;
+            const args = .{ client, rest[0..end] };
+            jobs[used] = io.concurrent(readFiles, args) catch io.async(readFiles, args);
+            used += 1;
+            rest = rest[end..];
+        }
+        var failure: ?anyerror = null;
+        readFiles(client, rest) catch |err| {
+            failure = err;
+        };
+        for (jobs[0..used]) |*job| job.await(io) catch |err| {
+            if (failure == null) failure = err;
+        };
+        if (failure) |err| return err;
+    }
 
+    fn share(a: File, b: File) bool {
+        if (hashing.eql(a.out.id, b.out.id)) return true;
+        const x = a.loc orelse return false;
+        const y = b.loc orelse return false;
+        return hashing.eql(x.hash, y.hash) and std.mem.eql(u8, x.url, y.url);
+    }
+
+    fn readFiles(client: *Client, files: []const File) anyerror!void {
         var i: usize = 0;
         while (i < files.len) {
             const count = try readRangeRun(client, files[i..]);
@@ -1076,7 +1192,7 @@ const GlobalDedup = struct {
     client: *Client,
     io: std.Io,
     index: dedup.SessionIndex,
-    missed_remote: std.AutoHashMapUnmanaged(hashing.Hash, void) = .empty,
+    missed_remote: hashing.Map(void) = .empty,
     point: ?dedup.SessionIndex.Checkpoint = null,
     first_query: bool = true,
 
@@ -1509,7 +1625,9 @@ fn parsePlan(
         @min(length, available - plan.offset_into_first_range)
     else
         null;
-    try plan.validate();
+    var locator = recon.Locator.init(allocator, plan.locations);
+    defer locator.deinit();
+    _ = try plan.indexedLength(&locator);
     return plan;
 }
 

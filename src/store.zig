@@ -156,9 +156,9 @@ pub const XorbWriter = struct {
     /// Metadata of the Xorbs stored so far
     xorbs: std.ArrayList(shard.Xorb) = .empty,
     /// Position in `xorbs` of every stored hash
-    stored: std.AutoHashMapUnmanaged(hashing.Hash, usize) = .empty,
+    stored: hashing.Map(usize) = .empty,
     /// Position of every chunk in the open Xorb, so a repeat can reference the first copy
-    open: std.AutoHashMapUnmanaged(hashing.Hash, u32) = .empty,
+    open: hashing.Map(u32) = .empty,
     /// State a rollback returns to
     marked: Checkpoint = .{},
     /// True when the latest flush also carried committed chunks
@@ -601,8 +601,11 @@ pub fn pack(
 
 /// Stores the Xorbs of a package before its shard
 pub fn publish(allocator: std.mem.Allocator, package: *const Package, store: Store) !void {
-    for (package.objects, 0..) |object, index| {
-        if (hasHash(package.objects[0..index], object.hash)) continue;
+    var seen: hashing.Map(void) = .empty;
+    defer seen.deinit(allocator);
+    for (package.objects) |object| {
+        if (package.objects.len > 1 and (try seen.getOrPut(allocator, object.hash)).found_existing)
+            continue;
         try store.put(.{
             .kind = .xorb,
             .hash = object.hash,
@@ -734,11 +737,6 @@ fn flushFiles(
 fn freeDecodedFile(allocator: std.mem.Allocator, file: shard.File) void {
     allocator.free(file.segments);
     allocator.free(file.verification);
-}
-
-fn hasHash(objects: anytype, hash: hashing.Hash) bool {
-    for (objects) |object| if (hashing.eql(object.hash, hash)) return true;
-    return false;
 }
 
 /// What publishing one file reports
@@ -882,7 +880,7 @@ pub const BatchPublisher = struct {
         defer new_xorbs.deinit(self.allocator);
         var raw_size: u64 = 0;
         {
-            var hashes: std.AutoHashMapUnmanaged(hashing.Hash, void) = .empty;
+            var hashes: hashing.Map(void) = .empty;
             defer hashes.deinit(self.allocator);
             for (self.plans.items) |plan| {
                 try new_xorbs.appendSlice(self.allocator, plan.new_xorbs);
@@ -1324,6 +1322,48 @@ pub const Publisher = struct {
         return self.writeChunks(input, null, final);
     }
 
+    fn equalRun(a: []const u8, b: []const u8) bool {
+        const V = @Vector(32, u8);
+        var i: usize = 0;
+        while (a.len - i >= 128) : (i += 128) {
+            var diff: V = @splat(0);
+            inline for (0..4) |lane| {
+                const j = i + lane * 32;
+                const x: V = a[j..][0..32].*;
+                const y: V = b[j..][0..32].*;
+                diff |= x ^ y;
+            }
+            if (@reduce(.Or, diff) != 0) return false;
+        }
+        return std.mem.eql(u8, a[i..], b[i..]);
+    }
+
+    fn collectNext(
+        dst: *chunker.Batch,
+        io: std.Io,
+        input: []const u8,
+        previous: []const chunker.Chunk,
+    ) []const chunker.Chunk {
+        for (previous, 0..) |first, start| {
+            const end = first.data.len;
+            if (input.len < end or !std.mem.eql(u8, input[0..16], first.data[0..16]) or
+                !std.mem.eql(u8, input[end - 16 ..][0..16], first.data[end - 16 ..])) continue;
+            var tail = input;
+            var n: usize = 0;
+            for (previous[start..]) |chunk| {
+                if (tail.len < chunk.data.len) break;
+                const bytes = tail[0..chunk.data.len];
+                if (!equalRun(bytes, chunk.data)) break;
+                dst.chunks[n] = .{ .data = bytes, .hash = chunk.hash };
+                tail = tail[chunk.data.len..];
+                n += 1;
+            }
+            if (n != 0) return dst.chunks[0..n];
+            break;
+        }
+        return dst.collect(io, input);
+    }
+
     fn packBatches(self: *Publisher, io: std.Io, input: []const u8) ![]const u8 {
         var rest = input;
         const c = &self.chunker;
@@ -1341,7 +1381,7 @@ pub const Publisher = struct {
             rest = rest[@intFromPtr(last.ptr) - @intFromPtr(rest.ptr) + last.len ..];
             slot ^= 1;
             var job = if (chunker.canBatch(rest.len))
-                io.async(chunker.Batch.collect, .{ &buf[slot], io, rest })
+                io.async(collectNext, .{ &buf[slot], io, rest, chunks })
             else
                 null;
             defer chunks = if (job) |*f| f.await(io) else &.{};
@@ -2720,4 +2760,24 @@ test "a shard whose wire records fit is published with its original lookup table
     try publishShardLimited(a, bytes, 1, destination.store(), try wireShardSize(bytes));
     try std.testing.expectEqual(@as(usize, 1), destination.objects.items.len);
     try std.testing.expectEqualSlices(u8, bytes, destination.objects.items[0].data);
+}
+
+test "batch reuse borrows the new bytes and checks the middle of a candidate" {
+    const a = std.testing.allocator;
+    const src = try a.alloc(u8, 512 * 1024);
+    defer a.free(src);
+    var rng = std.Random.DefaultPrng.init(16);
+    rng.random().bytes(src);
+    const dup = try a.dupe(u8, src);
+    defer a.free(dup);
+    var old: chunker.Batch = undefined;
+    var new: chunker.Batch = undefined;
+    const prev = old.collect(std.testing.io, src);
+    const hit = Publisher.collectNext(&new, std.testing.io, dup, prev);
+    try std.testing.expectEqual(prev.len, hit.len);
+    try std.testing.expectEqual(dup.ptr, hit[0].data.ptr);
+    for (prev, hit) |x, y| try std.testing.expectEqual(x.hash, y.hash);
+    dup[prev[0].data.len / 2] ^= 1;
+    const fresh = Publisher.collectNext(&new, std.testing.io, dup, prev);
+    for (fresh) |c| try std.testing.expectEqual(hashing.data(c.data), c.hash);
 }

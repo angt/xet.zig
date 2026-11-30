@@ -80,40 +80,34 @@ fn putU32(output: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) 
     try output.appendSlice(allocator, &bytes);
 }
 
-fn group4(input: []const u8, output: []u8) void {
-    std.debug.assert(output.len == input.len);
-    const split = input.len / 4;
-    const remainder = input.len % 4;
-    const g1 = split + @as(usize, @intFromBool(remainder >= 1));
-    const g2 = g1 + split + @as(usize, @intFromBool(remainder >= 2));
-    const g3 = g2 + split + @as(usize, @intFromBool(remainder >= 3));
-    for (0..split) |i| {
-        output[i] = input[4 * i];
-        output[g1 + i] = input[4 * i + 1];
-        output[g2 + i] = input[4 * i + 2];
-        output[g3 + i] = input[4 * i + 3];
+fn shuffle4(comptime pack: bool, input: []const u8, output: []u8) void {
+    std.debug.assert(input.len == output.len);
+    const n = input.len / 4;
+    const extra = input.len % 4;
+    const starts = [4]usize{ 0, n + @min(extra, 1), 2 * n + @min(extra, 2), 3 * n + extra };
+    const V = @Vector(16, u8);
+    var i: usize = 0;
+    while (n - i >= 16) : (i += 16) {
+        if (pack) {
+            const v: @Vector(64, u8) = input[4 * i ..][0..64].*;
+            inline for (0..4) |k| {
+                const mask = comptime std.simd.iota(i32, 16) * @as(@Vector(16, i32), @splat(4)) +
+                    @as(@Vector(16, i32), @splat(k));
+                output[starts[k] + i ..][0..16].* = @shuffle(u8, v, undefined, mask);
+            }
+        } else {
+            var v: [4]V = undefined;
+            inline for (0..4) |k| v[k] = input[starts[k] + i ..][0..16].*;
+            output[4 * i ..][0..64].* = std.simd.interlace(v);
+        }
     }
-    for (0..remainder) |i| {
-        const starts = [_]usize{ 0, g1, g2 };
-        output[starts[i] + split] = input[4 * split + i];
+    for (i..n) |j| {
+        inline for (0..4) |k| {
+            if (pack) output[starts[k] + j] = input[4 * j + k] else output[4 * j + k] = input[starts[k] + j];
+        }
     }
-}
-
-fn ungroup4(input: []const u8, output: []u8) void {
-    const split = input.len / 4;
-    const remainder = input.len % 4;
-    const g1 = split + @as(usize, @intFromBool(remainder >= 1));
-    const g2 = g1 + split + @as(usize, @intFromBool(remainder >= 2));
-    const g3 = g2 + split + @as(usize, @intFromBool(remainder >= 3));
-    for (0..split) |i| {
-        output[4 * i] = input[i];
-        output[4 * i + 1] = input[g1 + i];
-        output[4 * i + 2] = input[g2 + i];
-        output[4 * i + 3] = input[g3 + i];
-    }
-    for (0..remainder) |i| {
-        const starts = [_]usize{ 0, g1, g2 };
-        output[4 * split + i] = input[starts[i] + split];
+    for (0..extra) |k| {
+        if (pack) output[starts[k] + n] = input[4 * n + k] else output[4 * n + k] = input[starts[k] + n];
     }
 }
 
@@ -132,7 +126,7 @@ fn compressChunk(
     const compressed = if (compression != .none) compressed: {
         const source = if (compression == .bg4_lz4) source: {
             try transformed.resize(allocator, input.len);
-            group4(input, transformed.items);
+            shuffle4(true, input, transformed.items);
             break :source transformed.items;
         } else input;
         break :compressed try lz4.compressIfSmaller(
@@ -216,13 +210,14 @@ pub const Serializer = struct {
             .unpacked_segment_bytes = @intCast(chunk.data.len),
         });
         try self.nodes.append(allocator, .{ .hash = chunk.hash, .size = chunk.data.len });
-        if (self.compression != .none and self.scratch == null) {
+        const codec = if (chunk.data.len <= lz4.overhead) .none else self.compression;
+        if (codec != .none and self.scratch == null) {
             self.scratch = try allocator.create(lz4.Scratch);
         }
         try compressChunk(
             allocator,
             chunk.data,
-            self.compression,
+            codec,
             &self.output,
             self.scratch,
             &self.transformed,
@@ -434,7 +429,7 @@ pub fn decodeRange(
                 } else {
                     try scratch.resize(allocator, raw_size);
                     lz4.decompressInto(payload, scratch.items) catch return error.InvalidXorb;
-                    ungroup4(scratch.items, decoded);
+                    shuffle4(false, scratch.items, decoded);
                 }
             },
         }
@@ -591,11 +586,11 @@ pub fn decodeFrames(
                         try sink.writeAll(decoded.items);
                     } else {
                         if (sink.buffer.len - sink.end >= raw_size) {
-                            ungroup4(decoded.items, sink.buffer[sink.end..][0..raw_size]);
+                            shuffle4(false, decoded.items, sink.buffer[sink.end..][0..raw_size]);
                             sink.end += raw_size;
                         } else {
                             try compressed.resize(allocator, raw_size);
-                            ungroup4(decoded.items, compressed.items);
+                            shuffle4(false, decoded.items, compressed.items);
                             try sink.writeAll(compressed.items);
                         }
                     }
@@ -660,7 +655,7 @@ fn verifyChunks(allocator: std.mem.Allocator, input: []const u8, footer: Frames)
                 } else {
                     try scratch.resize(allocator, raw_size);
                     lz4.decompressInto(payload, scratch.items) catch return error.InvalidXorb;
-                    ungroup4(scratch.items, decoded.items);
+                    shuffle4(false, scratch.items, decoded.items);
                 }
                 break :blk decoded.items;
             },
@@ -810,7 +805,8 @@ test "incremental serialization is identical and retryable after allocation fail
 
 test "Serializer is unmanaged and allocates scratch only for compression" {
     const allocator = std.testing.allocator;
-    const chunk = Chunk{ .data = "chunk", .hash = hashing.data("chunk") };
+    const bytes: [256]u8 = @splat(7);
+    const chunk = Chunk{ .data = &bytes, .hash = hashing.data(&bytes) };
     var plain: Serializer = .init(.none);
     defer plain.deinit(allocator);
     try std.testing.expect(plain.scratch == null);
@@ -1190,4 +1186,36 @@ test "V1 footer trailer counts and section offsets agree with the headers" {
     }
     obj.bytes[obj.bytes.len - 20] = 1;
     try verifyHash(a, obj.bytes, obj.hash);
+}
+
+test "BG4 groups match byte-stride order across vector and tail lengths" {
+    var src: [193]u8 = undefined;
+    var packed_bytes: [src.len]u8 = undefined;
+    var restored: [src.len]u8 = undefined;
+    for (&src, 0..) |*b, i| b.* = @intCast(i);
+    for (0..src.len + 1) |n| {
+        shuffle4(true, src[0..n], packed_bytes[0..n]);
+        var pos: usize = 0;
+        for (0..4) |lane| {
+            var i = lane;
+            while (i < n) : (i += 4) {
+                try std.testing.expectEqual(src[i], packed_bytes[pos]);
+                pos += 1;
+            }
+        }
+        shuffle4(false, packed_bytes[0..n], restored[0..n]);
+        try std.testing.expectEqualSlices(u8, src[0..n], restored[0..n]);
+    }
+}
+
+test "tiny chunks in either compressed format need no codec scratch" {
+    const a = std.testing.allocator;
+    const data: [lz4.overhead]u8 = @splat(1);
+    for ([_]Compression{ .lz4, .bg4_lz4 }) |codec| {
+        var s = Serializer.init(codec);
+        defer s.deinit(a);
+        try s.add(a, .{ .data = &data, .hash = hashing.data(&data) });
+        try std.testing.expect(s.scratch == null and s.transformed.capacity == 0);
+        try std.testing.expectEqualSlices(u8, &data, rawFrame(s.output.items).?);
+    }
 }

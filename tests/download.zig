@@ -942,3 +942,42 @@ test "a GET-only reconstruction endpoint is remembered across batches" {
     try std.testing.expectEqualStrings(req[1].body, req[2].body);
     try std.testing.expectEqual(0, client.uploadedBytes());
 }
+
+test "equal concurrent outputs share one transfer across batch boundaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const data = "tile";
+    const chunks = [_]xet.xorb.Chunk{.{ .data = data, .hash = xet.hash.data(data) }};
+    var obj = try xet.xorb.serialize(a, &chunks, .none);
+    defer obj.deinit(a);
+    const node: xet.hash.Node = .{ .hash = chunks[0].hash, .size = data.len };
+    const id = try xet.hash.file(a, &.{node});
+    var replies = [_]support.HttpResponse{ .{ .status = .not_found }, .{}, .{ .body = obj.bytes } };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const body = try makeReconJson(a, url, &obj, data.len, 0);
+    defer a.free(body);
+    replies[1].body = body;
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var outputs: [51]xet.Client.Output = undefined;
+    var writers: [outputs.len]std.Io.Writer = undefined;
+    var bufs: [outputs.len][data.len]u8 = undefined;
+    var lists: [2]std.ArrayList(xet.hash.Node) = @splat(.empty);
+    defer for (&lists) |*list| list.deinit(a);
+    try lists[0].append(a, node);
+    for (&outputs, &writers, &bufs) |*out, *w, *buf| {
+        w.* = .fixed(buf);
+        out.* = .{ .id = id, .writer = w };
+    }
+    outputs[2].chunks = &lists[0];
+    outputs[50].chunks = &lists[1];
+    try client.downloadManyConcurrent(&outputs, 4);
+    try server.finish();
+    for (&writers) |*w| try std.testing.expectEqualStrings(data, w.buffered());
+    try std.testing.expectEqualSlices(xet.hash.Node, &.{ node, node }, lists[0].items);
+    try std.testing.expectEqualSlices(xet.hash.Node, &.{node}, lists[1].items);
+}

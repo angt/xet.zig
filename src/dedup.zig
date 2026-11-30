@@ -167,31 +167,13 @@ pub fn eligible(chunk_hash: hashing.Hash) bool {
     return std.mem.readInt(u64, chunk_hash[24..32], .little) % 1024 == 0;
 }
 
-/// HashMap context that keys chunks by their first hash word
-const HashContext = struct {
-    /// Hashes one hash, so lookups only compare the first word
-    pub fn hash(_: @This(), key: hashing.Hash) u64 {
-        return hashing.truncated(key);
-    }
-
-    /// Compares two hashes byte by byte
-    pub fn eql(_: @This(), a: hashing.Hash, b: hashing.Hash) bool {
-        return hashing.eql(a, b);
-    }
-};
-
 /// Chunk lookup for one upload session
 /// Local metadata uses raw hashes while global shards keep their HMAC keys
 pub const SessionIndex = struct {
     /// Allocator for every owned list
     allocator: std.mem.Allocator,
     /// Latest chunk with a given hash
-    entries: std.HashMapUnmanaged(
-        hashing.Hash,
-        *const Chunk,
-        HashContext,
-        std.hash_map.default_max_load_percentage,
-    ) = .empty,
+    entries: hashing.Map(*const Chunk) = .empty,
     /// Xorbs added to this session
     xorbs: std.ArrayList(Xorb) = .empty,
     /// Cached global shards

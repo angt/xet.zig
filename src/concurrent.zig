@@ -198,11 +198,14 @@ pub fn consumeFile(
     opts: ConsumeOptions,
 ) !u64 {
     if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
-    if (plan.file_hash != null and opts.strategy == null and plan.terms.len >= 4 and
-        plan.locations.len > 0 and plan.locations.len <= 4 and
-        plan.terms.len >= 2 * plan.locations.len)
-    {
-        if (try consumeShared(allocator, io, plan, opener, sink, opts)) |n| return n;
+    if (plan.file_hash != null and opts.strategy == null and plan.terms.len >= 4) {
+        var grants: [8]recon.Location = undefined;
+        if (sharedLocations(plan, &grants)) |locs| {
+            var shared = plan.*;
+            shared.locations = locs;
+            const preload = locs.ptr != plan.locations.ptr and opts.window > 1;
+            if (try consumeShared(allocator, io, &shared, opener, sink, opts, preload)) |n| return n;
+        }
     }
     if (plan.terms.len == 1 and plan.file_hash != null and opts.strategy == null) {
         try plan.validate();
@@ -228,6 +231,36 @@ pub fn consumeFile(
     return consumePass(allocator, io, plan, opener, sink, opts, true);
 }
 
+fn sharedLocations(plan: *const recon.Plan, grants: *[8]recon.Location) ?[]recon.Location {
+    const locs = plan.locations;
+    if (locs.len == 0) return null;
+    if (locs.len <= 4) return if (plan.terms.len >= 2 * locs.len) locs else null;
+    if (locs.len > 64 or plan.terms.len > 128) return null;
+    for (locs) |loc| {
+        const bytes = loc.byte_range orelse return null;
+        if (bytes.start > bytes.end or loc.range.start >= loc.range.end) return null;
+        for (plan.terms) |term| {
+            if (hashing.eql(loc.hash, term.hash) and std.meta.eql(loc.range, term.range)) break;
+        } else return null;
+    }
+    var n: usize = 0;
+    outer: for (locs, 0..) |loc, i| {
+        const bytes = loc.byte_range.?;
+        for (locs, 0..) |other, j| {
+            if (i == j or !hashing.eql(loc.hash, other.hash)) continue;
+            const span = other.byte_range.?;
+            if (other.range.start > loc.range.start or other.range.end < loc.range.end or
+                span.start > bytes.start or span.end < bytes.end) continue;
+            if (j < i or !std.meta.eql(other.range, loc.range) or !std.meta.eql(span, bytes))
+                continue :outer;
+        }
+        if (n == grants.len) return null;
+        grants[n] = loc;
+        n += 1;
+    }
+    return if (n != 0 and plan.terms.len >= 2 * n) grants[0..n] else null;
+}
+
 fn hashRaw(data: []const u8, offsets: []const u32, hashes: []?hashing.Hash) void {
     for (hashes, 0..) |*slot, i| {
         const frame = xorb.rawFrame(data[offsets[i]..offsets[i + 1]]) orelse continue;
@@ -242,6 +275,7 @@ fn consumeShared(
     opener: stream.Opener,
     sink: *std.Io.Writer,
     opts: ConsumeOptions,
+    preload: bool,
 ) !?u64 {
     var budget: u64 = @min(16 << 20, opts.max_term_size);
     for (plan.locations) |loc| {
@@ -261,16 +295,93 @@ fn consumeShared(
         data: []u8 = &.{},
         offsets: []u32 = &.{},
         hashes: []?hashing.Hash = &.{},
+        decoded: [][]u8 = &.{},
+
+        fn load(
+            r: *@This(),
+            alloc: std.mem.Allocator,
+            source: stream.Opener,
+            loc: recon.Location,
+        ) anyerror!void {
+            r.data = try alloc.alloc(u8, @intCast(try stream.rangeLength(loc.byte_range.?)));
+            const reader = try source.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
+            defer source.close(reader);
+            reader.readSliceAll(r.data) catch |err| switch (err) {
+                error.ReadFailed => return source.readError(reader, err),
+                error.EndOfStream => return error.InvalidSize,
+            };
+        }
+
+        fn join(io_: std.Io, jobs: []std.Io.Future(anyerror!void)) !void {
+            var failure: ?anyerror = null;
+            for (jobs) |*job| job.await(io_) catch |err| {
+                if (failure == null) failure = err;
+            };
+            if (failure) |err| return err;
+        }
+
+        fn frame(
+            r: *@This(),
+            alloc: std.mem.Allocator,
+            k: usize,
+            buf: *[]u8,
+            left: *u64,
+        ) ![]const u8 {
+            const enc = r.data[r.offsets[k]..r.offsets[k + 1]];
+            if (xorb.rawFrame(enc)) |raw| return raw;
+            if (r.decoded.len != 0 and r.decoded[k].len != 0) return r.decoded[k];
+            const size = std.mem.readInt(u24, enc[5..8], .little);
+            const keep = r.hashes[k] != null and size != 0 and
+                size <= constants.max_chunk_size and size <= left.*;
+            if (keep and r.decoded.len == 0) {
+                r.decoded = try alloc.alloc([]u8, r.hashes.len);
+                @memset(r.decoded, &.{});
+            }
+            const dst = if (keep) dst: {
+                r.decoded[k] = try alloc.alloc(u8, size);
+                left.* -= size;
+                break :dst r.decoded[k];
+            } else dst: {
+                if (buf.len == 0) buf.* = try alloc.alloc(u8, constants.max_chunk_size);
+                break :dst buf.*;
+            };
+            var src: std.Io.Reader = .fixed(enc);
+            var out: std.Io.Writer = .fixed(dst);
+            _ = try xorb.decodeStream(alloc, &src, 0, 1, &out);
+            return out.buffered();
+        }
     };
-    var ranges: [4]Range = @splat(.{});
+    var ranges: [8]Range = @splat(.{});
     defer for (&ranges) |r| {
+        for (r.decoded) |frame| a.free(frame);
+        a.free(r.decoded);
         a.free(r.hashes);
         a.free(r.offsets);
         a.free(r.data);
     };
+    if (preload) {
+        var need: [8]bool = @splat(false);
+        for (plan.terms) |term| {
+            const i = recon.findLocationIndex(plan.locations, term) orelse return error.MissingLocation;
+            need[i] = true;
+        }
+        var jobs: [8]std.Io.Future(anyerror!void) = undefined;
+        var n: usize = 0;
+        for (plan.locations, 0..) |loc, i| {
+            if (!need[i]) continue;
+            const args = .{ &ranges[i], a, opener, loc };
+            jobs[n] = io.concurrent(Range.load, args) catch io.async(Range.load, args);
+            n += 1;
+            if (n == opts.window) {
+                try Range.join(io, jobs[0..n]);
+                n = 0;
+            }
+        }
+        try Range.join(io, jobs[0..n]);
+    }
     var buf: []u8 = &.{};
     defer a.free(buf);
-    var check = verify.Verifier.initWith(a, sink, null);
+    var check = verify.Verifier.initWith(a, null, null);
     defer check.deinit();
     check.chunks = opts.chunks;
     var total: u64 = 0;
@@ -280,14 +391,8 @@ fn consumeShared(
         const r = &ranges[i];
         const lo = term.range.start - loc.range.start;
         const hi = term.range.end - loc.range.start;
-        if (r.data.len == 0) {
-            r.data = try a.alloc(u8, @intCast(try stream.rangeLength(loc.byte_range.?)));
-            const reader = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
-            defer opener.close(reader);
-            reader.readSliceAll(r.data) catch |err| switch (err) {
-                error.ReadFailed => return opener.readError(reader, err),
-                error.EndOfStream => return error.InvalidSize,
-            };
+        if (r.offsets.len == 0) {
+            if (r.data.len == 0) try r.load(a, opener, loc);
             r.offsets = try a.alloc(u32, 1 + @as(usize, loc.range.end - loc.range.start));
             try xorb.indexFrames(r.data, r.offsets);
             r.hashes = try a.alloc(?hashing.Hash, r.offsets.len - 1);
@@ -309,18 +414,20 @@ fn consumeShared(
             }
         }
         var n: u64 = 0;
+        var parts: [verify.frame_group][]const u8 = undefined;
+        var len: usize = 0;
         for (lo..hi) |k| {
-            const encoded = r.data[r.offsets[k]..r.offsets[k + 1]];
-            const frame = xorb.rawFrame(encoded) orelse blk: {
-                if (buf.len == 0) buf = try a.alloc(u8, constants.max_chunk_size);
-                var src: std.Io.Reader = .fixed(encoded);
-                var dst: std.Io.Writer = .fixed(buf);
-                _ = try xorb.decodeStream(a, &src, 0, 1, &dst);
-                break :blk dst.buffered();
-            };
+            const frame = try r.frame(a, k, &buf, &budget);
             try check.writeFrame(frame, &r.hashes[k]);
             n += frame.len;
+            parts[len] = frame;
+            len += 1;
+            if (len == parts.len or (buf.len != 0 and frame.ptr == buf.ptr)) {
+                try sink.writeVecAll(parts[0..len]);
+                len = 0;
+            }
         }
+        if (len != 0) try sink.writeVecAll(parts[0..len]);
         if (n != term.unpacked_length) return error.SizeMismatch;
         total += n;
     }
@@ -415,12 +522,9 @@ fn consumePass(
     repeatable: bool,
 ) !u64 {
     if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
-    try plan.validate();
-    const wanted = plan.output_length orelse blk: {
-        var total: u64 = 0;
-        for (plan.terms) |term| total += term.unpacked_length;
-        break :blk total - plan.offset_into_first_range;
-    };
+    var locator = recon.Locator.init(allocator, plan.locations);
+    defer locator.deinit();
+    const wanted = try plan.indexedLength(&locator);
     if (wanted == 0)
         return recon.consumeRecording(allocator, plan, opener, sink, opts.strategy, opts.chunks);
     const end = plan.offset_into_first_range + wanted;
@@ -433,8 +537,6 @@ fn consumePass(
     var hash_terms = plan.file_hash != null and opts.strategy == null and
         plan.offset_into_first_range == 0 and plan.output_length == null and
         wanted >= verify.parallel_threshold;
-    var locator = recon.Locator.init(allocator, plan.locations);
-    defer locator.deinit();
     for (plan.terms[0..needed]) |term| {
         const location = try locator.find(term) orelse return error.MissingLocation;
         const byte_range = location.byte_range orelse
@@ -2194,4 +2296,72 @@ test "interleaved file terms read a common signed range once and verify the resu
     obj.bytes[1] = 255;
     out.end = 0;
     try std.testing.expectError(error.InvalidXorb, consumeFile(a, std.testing.io, &plan, op, &out, .{}));
+}
+
+test "contained signed grants only reuse a fully requested outer range" {
+    var terms: [6]recon.Term = undefined;
+    var locs: [6]recon.Location = undefined;
+    const hash = hashing.data("one object");
+    for (&terms, &locs, 0..) |*term, *loc, i| {
+        const end: u32 = @intCast(i + 1);
+        term.* = .{ .hash = hash, .range = .{ .start = 0, .end = end }, .unpacked_length = end };
+        loc.* = .{
+            .hash = hash,
+            .range = term.range,
+            .url = "small",
+            .byte_range = .{ .start = 0, .end = end * 10 - 1 },
+        };
+    }
+    locs[5].url = "large";
+    var grants: [8]recon.Location = undefined;
+    const plan: recon.Plan = .{ .terms = &terms, .locations = &locs };
+    const kept = sharedLocations(&plan, &grants).?;
+    try std.testing.expectEqual(1, kept.len);
+    try std.testing.expectEqualStrings("large", kept[0].url);
+    try std.testing.expectEqual(59, kept[0].byte_range.?.end);
+    locs[0].byte_range.?.end = 70;
+    try std.testing.expectEqual(2, sharedLocations(&plan, &grants).?.len);
+    terms[5].range.end = 1;
+    try std.testing.expect(sharedLocations(&plan, &grants) == null);
+}
+
+test "a failing signed grant joins the other selected reads" {
+    const State = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn open(raw: *anyopaque, _: stream.Request) !*std.Io.Reader {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            return error.GrantFailed;
+        }
+
+        fn close(_: *anyopaque, _: *std.Io.Reader) void {
+            unreachable;
+        }
+    };
+    var state: State = .{};
+    var terms: [6]recon.Term = undefined;
+    var locs: [6]recon.Location = undefined;
+    for (&terms, &locs, 0..) |*term, *loc, i| {
+        const hash = hashing.data(if (i < 3) "first" else "second");
+        const end: u32 = @intCast(i % 3 + 1);
+        term.* = .{ .hash = hash, .range = .{ .start = 0, .end = end }, .unpacked_length = end };
+        loc.* = .{
+            .hash = hash,
+            .range = term.range,
+            .url = "memory://grant",
+            .byte_range = .{ .start = 0, .end = end * 10 - 1 },
+        };
+    }
+    const plan: recon.Plan = .{ .terms = &terms, .locations = &locs, .file_hash = hashing.zero };
+    var out: std.Io.Writer = .fixed(&.{});
+    try std.testing.expectError(error.GrantFailed, consumeFile(
+        std.testing.allocator,
+        std.testing.io,
+        &plan,
+        .{ .context = &state, .open_fn = State.open, .close_fn = State.close },
+        &out,
+        .{ .window = 2 },
+    ));
+    try std.testing.expectEqual(2, state.calls.load(.monotonic));
 }

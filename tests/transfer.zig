@@ -2499,14 +2499,16 @@ const TwoChunkPlan = struct {
             .unpacked_length = 2,
             .range = .{ .start = 0, .end = 2 },
         }};
-        const locations = [_]xet.recon.Location{.{
+        const location: xet.recon.Location = .{
             .hash = hash,
             .range = .{ .start = 0, .end = 2 },
             .url = "memory://object",
             .byte_range = null,
-        }};
+        };
+        var mirror = location;
+        mirror.url = "memory://mirror";
         return .{
-            .plan = try xet.recon.Plan.init(allocator, &terms, &locations),
+            .plan = try xet.recon.Plan.init(allocator, &terms, &.{ location, mirror }),
             .chunks = .{
                 .{ .hash = xet.hash.data("a"), .size = 1 },
                 .{ .hash = xet.hash.data("b"), .size = 1 },

@@ -93,6 +93,19 @@ pub fn truncated(value: Hash) u64 {
     return std.mem.readInt(u64, value[0..8], .little);
 }
 
+/// A table for Xet digests. The first word selects the bucket and all 32 bytes identify the key.
+pub fn Map(comptime V: type) type {
+    return std.HashMapUnmanaged(Hash, V, struct {
+        pub fn hash(_: @This(), key: Hash) u64 {
+            return truncated(key);
+        }
+
+        pub fn eql(_: @This(), a: Hash, b: Hash) bool {
+            return std.mem.eql(u8, &a, &b);
+        }
+    }, std.hash_map.default_max_load_percentage);
+}
+
 fn naturalCut(value: Hash) bool {
     return std.mem.readInt(u64, value[24..32], .little) % 4 == 0;
 }
@@ -351,4 +364,16 @@ test "Merkle size overflow preserves the incremental root" {
     try tree.add(first);
     try std.testing.expectError(error.SizeOverflow, tree.add(next));
     try std.testing.expectEqual(first.hash, try tree.root());
+}
+
+test "table entries sharing a digest prefix remain distinct" {
+    const a = std.testing.allocator;
+    var m: Map(u8) = .empty;
+    defer m.deinit(a);
+    var h = zero;
+    try m.put(a, h, 1);
+    h[8] = 1;
+    try m.put(a, h, 2);
+    try std.testing.expectEqual(1, m.get(zero).?);
+    try std.testing.expectEqual(2, m.get(h).?);
 }

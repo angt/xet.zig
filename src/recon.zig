@@ -105,15 +105,25 @@ pub const Plan = struct {
 
     /// Checks ranges, sizes and locations without reading anything
     pub fn validate(self: *const Plan) !void {
-        _ = try self.checkedLength();
+        _ = try self.checkedLength(null);
     }
 
-    fn checkedLength(self: *const Plan) !u64 {
+    /// Validates all terms, using a matching index for large plans.
+    pub fn indexedLength(self: *const Plan, locator: *Locator) !u64 {
+        const indexed = self.terms.len >= 8 and self.locations.len >= 32 and
+            self.locations.ptr == locator.locations.ptr and self.locations.len == locator.locations.len;
+        return self.checkedLength(if (indexed) locator else null);
+    }
+
+    fn checkedLength(self: *const Plan, locator: ?*Locator) !u64 {
         if (self.file_hash != null and
             (self.offset_into_first_range != 0 or self.output_length != null))
             return error.UnsupportedRange;
         for (self.terms) |term| {
             try validateTermRange(term);
+            if (locator) |cache| {
+                if (try cache.find(term) != null) continue;
+            }
             try checkLocation(self.locations, term);
         }
         return self.decodedLength();
@@ -367,13 +377,13 @@ fn consumeUnverified(
     sink: *std.Io.Writer,
     chunks: ?[]const ExpectedChunk,
 ) !u64 {
-    const wanted = try plan.checkedLength();
+    var locator = Locator.init(allocator, plan.locations);
+    defer locator.deinit();
+    const wanted = try plan.indexedLength(&locator);
     if (wanted == 0) return 0;
     var skip = plan.offset_into_first_range;
     var written: u64 = 0;
     var next_chunk: usize = 0;
-    var locator = Locator.init(allocator, plan.locations);
-    defer locator.deinit();
     for (plan.terms) |term| {
         if (written == wanted) break;
         const location = try locator.find(term) orelse return error.MissingLocation;
@@ -738,7 +748,9 @@ fn covers(location: Location, term: Term) bool {
 pub const Locator = struct {
     allocator: std.mem.Allocator,
     locations: []const Location,
-    entries: std.AutoHashMapUnmanaged(Key, ?Location) = .empty,
+    entries: std.AutoHashMapUnmanaged(Key, ?usize) = .empty,
+    heads: hashing.Map(usize) = .empty,
+    next: []usize = &.{},
     scans: usize = 0,
 
     const Key = struct {
@@ -754,17 +766,52 @@ pub const Locator = struct {
     /// Releases the cache
     pub fn deinit(self: *Locator) void {
         self.entries.deinit(self.allocator);
+        self.heads.deinit(self.allocator);
+        self.allocator.free(self.next);
         self.* = undefined;
     }
 
-    /// Returns the best location for `term`, scanning only once per query
+    fn index(self: *Locator) !void {
+        const next = try self.allocator.alloc(usize, self.locations.len);
+        errdefer self.allocator.free(next);
+        var heads: hashing.Map(usize) = .empty;
+        errdefer heads.deinit(self.allocator);
+        var i = next.len;
+        while (i != 0) {
+            i -= 1;
+            const e = try heads.getOrPut(self.allocator, self.locations[i].hash);
+            next[i] = if (e.found_existing) e.value_ptr.* else next.len;
+            e.value_ptr.* = i;
+        }
+        self.heads = heads;
+        self.next = next;
+    }
+
+    fn ranked(self: *const Locator, term: Term) ?usize {
+        if (self.next.len == 0) return findLocationIndex(self.locations, term);
+        var i = self.heads.get(term.hash) orelse return null;
+        var best: ?usize = null;
+        while (i < self.next.len) : (i = self.next[i]) {
+            const loc = self.locations[i];
+            if (!covers(loc, term) or !hasUsableRange(loc)) continue;
+            if (best == null or betterRequest(loc, self.locations[best.?])) best = i;
+        }
+        return best;
+    }
+
+    /// Ranks only locations for this Xorb once the index sees several distinct queries.
     pub fn find(self: *Locator, term: Term) !?Location {
+        if (self.locations.len <= 1) return findLocation(self.locations, term);
         const key = Key{ .hash = term.hash, .range = term.range };
         const entry = try self.entries.getOrPut(self.allocator, key);
-        if (entry.found_existing) return entry.value_ptr.*;
-        self.scans += 1;
-        entry.value_ptr.* = findLocation(self.locations, term);
-        return entry.value_ptr.*;
+        if (!entry.found_existing) {
+            errdefer _ = self.entries.remove(key);
+            if (self.scans != 0 and self.locations.len >= 32 and self.next.len == 0)
+                try self.index();
+            entry.value_ptr.* = self.ranked(term);
+            self.scans += 1;
+        }
+        return self.locations[entry.value_ptr.* orelse return null];
     }
 };
 
