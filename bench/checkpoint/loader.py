@@ -4,6 +4,7 @@ import mmap
 import os
 import random
 import struct
+import sys
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -113,8 +114,16 @@ class HfXet:
 
 
 def rss_kib():
-    fields = {}
-    for line in Path("/proc/self/status").read_text().splitlines():
+    fields = dict(RssAnon=None, VmHWM=None)
+    try:
+        lines = Path("/proc/self/status").read_text().splitlines()
+    except OSError:
+        if sys.platform == "darwin" or sys.platform.startswith("freebsd"):
+            import resource
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            fields["VmHWM"] = peak // 1024 if sys.platform == "darwin" else peak
+        return fields
+    for line in lines:
         key, _, value = line.partition(":")
         if key in ("RssAnon", "VmHWM"):
             fields[key] = int(value.split()[0])
@@ -329,7 +338,7 @@ def measure(job):
             seconds=foreground if foreground is not None else elapsed,
             ready_s=elapsed,
             logical_bytes=done,
-            anon_delta_kib=rss["RssAnon"] - before,
+            anon_delta_kib=rss["RssAnon"] - before if before is not None and rss["RssAnon"] is not None else None,
             peak_rss_kib=rss["VmHWM"],
             retained_bytes=sum(map(len, kept)),
             stopped=stopped,

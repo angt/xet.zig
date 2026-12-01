@@ -70,6 +70,11 @@ const pack = try xet.Pack.open(mapped_bytes);
 const shard = try pack.get(file_id) orelse return error.CacheMiss;
 ```
 
+Use `pack.getMany(ids, results)` for a batch. Each result borrows from the same
+mapping and a missing ID returns null. To overlap whole-file downloads, use
+`xet.Pack.createConcurrent(&client, dir, "checkpoint.pack", entries, jobs)` with
+a thread-safe client allocator. `create` downloads one file at a time.
+
 ## Upload a set of files
 
 Use one session so the files share Xorbs and dedup metadata. `.per_file` asks the

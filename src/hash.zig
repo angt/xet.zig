@@ -49,7 +49,14 @@ pub fn verification(hashes: []const Hash) Hash {
 /// Hashes the child hashes of `nodes` without their sizes
 pub fn verificationNodes(nodes: []const Node) Hash {
     var hasher = std.crypto.hash.Blake3.init(.{ .key = constants.verification_key });
-    for (nodes) |node| hasher.update(&node.hash);
+    var rest = nodes;
+    var batch: [64]Hash = undefined;
+    while (rest.len >= batch.len) {
+        for (rest[0..batch.len], &batch) |node, *h| h.* = node.hash;
+        hasher.update(std.mem.asBytes(&batch));
+        rest = rest[batch.len..];
+    }
+    for (rest) |node| hasher.update(&node.hash);
     var out: Hash = undefined;
     hasher.final(&out);
     return out;
@@ -67,9 +74,15 @@ pub fn toHex(value: Hash) [64]u8 {
 /// Parses 64 hexadecimal characters into a hash
 pub fn fromHex(text: []const u8) error{InvalidHash}!Hash {
     if (text.len != 64) return error.InvalidHash;
-    var digest: Hash = undefined;
-    _ = std.fmt.hexToBytes(&digest, text) catch return error.InvalidHash;
-    return fromStandard(digest);
+    const Bytes = @Vector(64, u8);
+    const c: Bytes = text[0..64].*;
+    const digit = c -% @as(Bytes, @splat('0'));
+    const letter = (c | @as(Bytes, @splat(0x20))) -% @as(Bytes, @splat('a'));
+    const decimal = digit < @as(Bytes, @splat(10));
+    if (!@reduce(.And, decimal | (letter < @as(Bytes, @splat(6))))) return error.InvalidHash;
+    const nibbles = @select(u8, decimal, digit, letter +% @as(Bytes, @splat(10)));
+    const pair = std.simd.deinterlace(2, nibbles);
+    return fromStandard((pair[0] << @splat(4)) | pair[1]);
 }
 
 /// Returns true when both hashes hold the same bytes
@@ -143,19 +156,21 @@ pub fn aggregate(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
 
     var size: u64 = 0;
     for (nodes) |node| size = std.math.add(u64, size, node.size) catch return error.SizeOverflow;
-    const work = try allocator.dupe(Node, nodes);
-    defer allocator.free(work);
-    var len = work.len;
-    while (len > 1) {
-        var src: usize = 0;
-        var dst: usize = 0;
-        while (src < len) {
-            const end = src + nextCut(work[src..len]);
-            work[dst] = merge(work[src..end]);
-            src = end;
-            dst += 1;
+    const capacity = (nodes.len - 1) / 3 + 1;
+    var local: [16]Node = undefined;
+    const work = if (capacity <= local.len) local[0..capacity] else try allocator.alloc(Node, capacity);
+    defer if (capacity > local.len) allocator.free(work);
+    var level = nodes;
+    while (level.len > 1) {
+        var rest = level;
+        var parents: usize = 0;
+        while (rest.len > 0) {
+            const n = nextCut(rest);
+            work[parents] = merge(rest[0..n]);
+            rest = rest[n..];
+            parents += 1;
         }
-        len = dst;
+        level = work[0..parents];
     }
     return work[0].hash;
 }
@@ -376,4 +391,31 @@ test "table entries sharing a digest prefix remain distinct" {
     try m.put(a, h, 2);
     try std.testing.expectEqual(1, m.get(zero).?);
     try std.testing.expectEqual(2, m.get(h).?);
+}
+
+test "hex decoder accepts exactly ASCII hex in either nibble of each word" {
+    var text: [64]u8 = @splat('0');
+    for (0..256) |byte| {
+        for ([_]usize{ 0, 1, 15, 16, 31, 32, 47, 48, 62, 63 }) |i| {
+            text[i] = @intCast(byte);
+            defer text[i] = '0';
+            var bytes: Hash = undefined;
+            if (std.fmt.hexToBytes(&bytes, &text)) |_| {
+                try std.testing.expectEqual(fromStandard(bytes), try fromHex(&text));
+            } else |_| {
+                try std.testing.expectError(error.InvalidHash, fromHex(&text));
+            }
+        }
+    }
+}
+
+test "finalizing a partial Merkle tree preserves the next content-defined cuts" {
+    var nodes: [2049]Node = undefined;
+    for (&nodes, 0..) |*n, i| n.* = .{ .hash = data(std.mem.asBytes(&i)), .size = i };
+    var tree: Aggregator = .{};
+    for (nodes, 1..) |n, count| {
+        try tree.add(n);
+        if (count < 12 or count % 97 == 0 or count == nodes.len)
+            try std.testing.expectEqual(try aggregate(std.testing.allocator, nodes[0..count]), try tree.root());
+    }
 }

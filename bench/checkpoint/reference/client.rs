@@ -1,4 +1,5 @@
 use std::ffi::{CStr, c_char};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::{ptr, slice};
@@ -102,7 +103,11 @@ unsafe extern "C" fn checkpoint_save(
 ) -> *const c_char {
     status((|| {
         let info = XetFileInfo::new(unsafe { CStr::from_ptr(hash) }.to_str()?.to_owned(), size);
-        let path = std::ffi::OsStr::from_bytes(unsafe { CStr::from_ptr(path) }.to_bytes());
+        let path = unsafe { CStr::from_ptr(path) };
+        #[cfg(unix)]
+        let path = std::ffi::OsStr::from_bytes(path.to_bytes());
+        #[cfg(windows)]
+        let path = path.to_str()?;
         client
             .files
             .download_file_to_path_blocking(info, Path::new(path).to_owned())?

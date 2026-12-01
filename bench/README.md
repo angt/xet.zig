@@ -26,9 +26,10 @@ for Xorbs, shards, references, batches and allocations.
 
 ## Checkpoint loading
 
-On Linux, `bench-checkpoint` compares the same safetensors reads through xet.zig
+`bench-checkpoint` compares the same safetensors reads through xet.zig
 and xet-core. It requires Python 3.10+ and `hf_xet==1.8.0`. Install the wheel in
-a virtual environment and put that environment's Python on `PATH`.
+a virtual environment and put that environment's Python on `PATH`, or pass
+`-Dpython=/path/to/python`.
 
 ```sh
 zig build bench-checkpoint -Doptimize=ReleaseFast
@@ -95,7 +96,7 @@ On a real mount the CAS counters are unavailable.
 ## Mapped checkpoint cache
 
 `bench-cache` compares one immutable pack per checkpoint with one file per
-unique shard. Both Linux backends stream identical, verified xet.zig downloads
+unique shard. Both layouts stream identical, verified xet.zig downloads
 into temporary files and publish by rename. The pack contains a little-endian
 header, a linear-probing table of 32-bit slots, 48-byte records (full
 Xet ID, offset, length), and contiguous uncompressed shard payloads. Each slot
@@ -116,9 +117,12 @@ parsing, first traversal, repeated traversal on live mappings, and unmapping.
 Each traversal checks the source CRC32. The sparse case rotates the selected
 shard and tensor and compares default readahead with `MADV_RANDOM` plus
 page-aligned `MADV_WILLNEED` for exactly the required index, header and tensor
-ranges. Warm trials prime the page cache. Eviction trials sync the relevant
-files and ask Linux to discard their clean pages before the timer starts.
-Process block-read bytes and major faults are reported for the fresh traversal.
+ranges on POSIX. Windows uses a read-only file mapping with the system's default
+readahead. Warm trials prime the page cache on Linux, macOS, FreeBSD and Windows.
+Use `--states evict` where Python exposes `POSIX_FADV_DONTNEED`. This asks the OS
+to discard the clean pages after syncing the files. Unavailable counters are
+reported as null. Both fills are serial by default. Set `--pack-jobs N` to
+measure concurrent downloads into the pack and compare the reported job counts.
 Cache fills time buffered publication and exclude a durability sync. The pack
 is a regenerable snapshot. Publication exposes the complete generation and
 pinned readers keep their previous generation.

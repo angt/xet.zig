@@ -212,36 +212,36 @@ pub const Client = struct {
     /// On failure some buffers may be partially filled.
     pub fn readRanges(self: *Client, ranges: []const ReadRange, concurrency: usize) !void {
         if (concurrency == 0) return error.InvalidConcurrency;
-        const sorted = try self.allocator.alloc(ReadRange, ranges.len);
-        defer self.allocator.free(sorted);
-        var n: usize = 0;
-        for (ranges) |r| {
+        var count: usize = 0;
+        var ordered = true;
+        var prev: ?*const ReadRange = null;
+        for (ranges) |*r| {
             if (r.dest.len == 0) continue;
             if (r.dest.len - 1 > std.math.maxInt(u64) - r.start) return error.InvalidRange;
-            sorted[n] = r;
-            n += 1;
+            if (prev) |p| ordered = ordered and !ReadRange.less({}, r.*, p.*);
+            prev = r;
+            count += 1;
         }
-        if (n == 0) return;
-        std.mem.sort(ReadRange, sorted[0..n], {}, ReadRange.less);
+        if (count == 0) return;
+        const owned = if (ordered and count == ranges.len) null else try self.allocator.alloc(ReadRange, count);
+        defer if (owned) |items| self.allocator.free(items);
+        if (owned) |items| {
+            var n: usize = 0;
+            for (ranges) |r| {
+                if (r.dest.len == 0) continue;
+                items[n] = r;
+                n += 1;
+            }
+            if (!ordered) std.mem.sort(ReadRange, items, {}, ReadRange.less);
+        }
+        const sorted: []const ReadRange = owned orelse ranges;
         var workers: usize = 0;
         var i: usize = 0;
-        while (workers < concurrency and i < n) : (workers += 1)
-            i = rangeRunEnd(sorted[0..n], i);
+        while (workers < concurrency and i < count) : (workers += 1)
+            i = rangeRunEnd(sorted, i);
+        if (workers == 1 and i == count) return self.readRun(sorted);
         var next: std.atomic.Value(usize) = .init(0);
-        if (workers == 1) {
-            if (i == n) return self.readRun(sorted[0..n]);
-            return self.readRuns(sorted[0..n], &next);
-        }
-        const Completion = union(enum) { done: anyerror!void };
-        const slots = try self.allocator.alloc(Completion, workers);
-        defer self.allocator.free(slots);
-        var jobs = std.Io.Select(Completion).init(self.http_client.io, slots);
-        defer jobs.cancelDiscard();
-        for (0..workers) |_| {
-            const args = .{ self, sorted[0..n], &next };
-            jobs.concurrent(.done, readRuns, args) catch jobs.async(.done, readRuns, args);
-        }
-        for (0..workers) |_| try (try jobs.await()).done;
+        try concurrent.runWorkers(self.allocator, self.http_client.io, workers, readRuns, .{ self, sorted, &next });
     }
 
     fn rangeRunEnd(ranges: []const ReadRange, start: usize) usize {
@@ -806,6 +806,8 @@ const DownloadBatch = struct {
             try object(try field(root, "fetch_info")),
             1,
         );
+        var locator = recon.Locator.init(client.allocator, locations);
+        defer locator.deinit();
         var buf: [limit]File = undefined;
         const files = buf[0..outputs.len];
         for (outputs, files) |out, *f| {
@@ -817,7 +819,7 @@ const DownloadBatch = struct {
                 .plan = .{ .terms = terms, .locations = locations, .file_hash = out.id },
                 .loc = null,
             };
-            try f.plan.validate();
+            _ = try f.plan.indexedLength(&locator);
             if (terms.len == 1) {
                 const loc = recon.findLocation(locations, terms[0]) orelse return error.MissingLocation;
                 if (loc.byte_range != null) f.loc = loc;
@@ -1726,20 +1728,15 @@ fn parsePlan(
     const fetches = try object(try field(root, if (version == 2) "xorbs" else "fetch_info"));
     plan.locations = try parseLocations(allocator, fetches, version);
 
-    if (root.get("offset_into_first_range") != null)
-        plan.offset_into_first_range = try integer(u64, root, "offset_into_first_range");
-    const requested_length = if (range) |requested| try rangeLength(requested) else null;
-    var available: u64 = 0;
-    for (plan.terms) |term| available = std.math.add(u64, available, term.unpacked_length) catch
-        return error.InvalidResponse;
-    if (plan.offset_into_first_range > available) return error.InvalidResponse;
-    plan.output_length = if (requested_length) |length|
-        @min(length, available - plan.offset_into_first_range)
-    else
-        null;
+    const offset = if (root.get("offset_into_first_range") != null) try integer(u64, root, "offset_into_first_range") else 0;
     var locator = recon.Locator.init(allocator, plan.locations);
     defer locator.deinit();
-    _ = try plan.indexedLength(&locator);
+    const total = try plan.indexedLength(&locator);
+    if (offset > total) return error.InvalidResponse;
+    if (range) |requested| {
+        plan.offset_into_first_range = offset;
+        plan.output_length = @min(try rangeLength(requested), total - offset);
+    } else if (offset != 0) return error.UnsupportedRange;
     return plan;
 }
 
@@ -1995,6 +1992,7 @@ test "parse a CAS recon plan strictly" {
     try json.endObject();
     try json.endObject();
 
+    try std.testing.expectError(error.UnsupportedRange, parsePlan(allocator, out.written(), null, 1));
     var plan = try parsePlan(allocator, out.written(), .{ .start = 2, .end = 6 }, 1);
     defer plan.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 2), plan.offset_into_first_range);

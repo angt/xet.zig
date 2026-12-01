@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Compare verified checkpoint cache fills and reads on Linux using the same native client."""
+"""Compare verified checkpoint cache fills and reads using the same native client."""
 import argparse
 import ctypes as C
 import itertools
 import json
 import os
 import random
-import resource
+import sys
 import tempfile
 import time
 import zlib
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 from bench import checkpoint_files, positive, seeded_cas
 from loader import Native, tensor_ranges
@@ -48,6 +53,8 @@ class Cache(Native):
         self.lib.checkpoint_unpin.restype = None
         self.lib.checkpoint_populate.argtypes = [C.c_void_p, C.c_char_p, C.c_bool, C.POINTER(Entry), C.c_size_t]
         self.lib.checkpoint_populate.restype = C.c_char_p
+        self.lib.checkpoint_populate_pack.argtypes = [C.c_void_p, C.c_char_p, C.POINTER(Entry), C.c_size_t, C.c_size_t]
+        self.lib.checkpoint_populate_pack.restype = C.c_char_p
 
 
 view_from_memory = C.pythonapi.PyMemoryView_FromMemory
@@ -57,10 +64,14 @@ clock = time.perf_counter_ns
 
 
 def read_bytes():
-    for line in Path("/proc/self/io").read_text().splitlines():
+    try:
+        lines = Path("/proc/self/io").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
         if line.startswith("read_bytes:"):
             return int(line.split()[1])
-    raise RuntimeError("missing process I/O accounting")
+    return None
 
 
 def measure(client, path, layout, files, pattern, consumer, trial, state, seed, targeted):
@@ -68,7 +79,7 @@ def measure(client, path, layout, files, pattern, consumer, trial, state, seed, 
     spans = (Span * len(files))()
     handle = C.c_void_p()
     disk_before = read_bytes()
-    before = resource.getrusage(resource.RUSAGE_SELF)
+    before = resource.getrusage(resource.RUSAGE_SELF) if resource else None
     start = clock()
     ok(client.lib.checkpoint_pin(client.ctx, os.fsencode(path), layout == "pack", targeted, request, len(request),
                                  spans, C.byref(handle)))
@@ -105,8 +116,9 @@ def measure(client, path, layout, files, pattern, consumer, trial, state, seed, 
                     ok(client.lib.checkpoint_prefetch(spans[i].ptr + off, size))
         scan()
         end = clock()
-        after = resource.getrusage(resource.RUSAGE_SELF)
-        disk_bytes = read_bytes() - disk_before
+        after = resource.getrusage(resource.RUSAGE_SELF) if resource else None
+        disk_after = read_bytes()
+        disk_bytes = disk_after - disk_before if disk_after is not None and disk_before is not None else None
         again = clock()
         scan()
         resident = clock() - again
@@ -119,7 +131,8 @@ def measure(client, path, layout, files, pattern, consumer, trial, state, seed, 
     return dict(kind="read", trial=trial, state=state, policy="targeted" if targeted else "default", layout=layout, pattern=pattern, consumer=consumer,
                 shards=len(files), tensors=len(work), bytes=sum(t[2] for t in work), pin_ns=pinned-start,
                 header_ns=parsed-pinned, scan_ns=end-parsed, ready_ns=end-start, resident_ns=resident,
-                unpin_ns=closed-close, disk_bytes=disk_bytes, minor=after.ru_minflt-before.ru_minflt, major=after.ru_majflt-before.ru_majflt)
+                unpin_ns=closed-close, disk_bytes=disk_bytes, minor=after.ru_minflt-before.ru_minflt if after else None,
+                major=after.ru_majflt-before.ru_majflt if after else None)
 
 
 def advise(path, layout, files, state):
@@ -154,20 +167,23 @@ def run(args, root, server, client, files):
                 path.unlink(missing_ok=True)
             counts = server.counts.copy()
             start = clock()
-            ok(client.lib.checkpoint_populate(client.ctx, os.fsencode(path), layout == "pack", packed, len(packed)))
+            if layout == "pack":
+                ok(client.lib.checkpoint_populate_pack(client.ctx, os.fsencode(path), packed, len(packed), args.pack_jobs))
+            else:
+                ok(client.lib.checkpoint_populate(client.ctx, os.fsencode(path), False, packed, len(packed)))
             elapsed = clock() - start
             if trial == 0:
                 continue
             disk = list(path.iterdir()) if layout == "loose" else [path]
-            output(dict(kind="fill", trial=trial, layout=layout, fill_ns=elapsed,
+            output(dict(kind="fill", trial=trial, layout=layout, fill_ns=elapsed, jobs=args.pack_jobs if layout == "pack" else 1,
                         bytes=sum(f["size"] for f in unique), files=len(disk),
-                        allocated=sum(p.stat().st_blocks * 512 for p in disk), **(server.counts - counts)))
+                        allocated=sum(p.stat().st_blocks * 512 for p in disk) if hasattr(os.stat_result, "st_blocks") else None, **(server.counts - counts)))
 
     before = server.counts.copy()
     for trial in range(1, args.rounds + 1):
         cases = [(state, pattern, consumer, layout, targeted)
                  for state, pattern, consumer, layout in itertools.product(args.states, ("one", "all"), ("view", "copy"), layouts)
-                 for targeted in ((False, True) if pattern == "one" else (False,))]
+                 for targeted in ((False, True) if pattern == "one" and sys.platform != "win32" else (False,))]
         random.Random(2026 + trial).shuffle(cases)
         for state, pattern, consumer, layout, targeted in cases:
             path = root / layout
@@ -186,11 +202,14 @@ def main():
     ap.add_argument("--shards", type=positive, default=4)
     ap.add_argument("--tensors", type=positive, default=64)
     ap.add_argument("--tensor-kib", type=positive, default=256)
+    ap.add_argument("--pack-jobs", type=positive, default=1, help="simultaneous whole-file downloads during pack fill")
     ap.add_argument("--rounds", type=positive, default=9)
     ap.add_argument("--fill-rounds", type=positive, default=3)
     ap.add_argument("--states", nargs="+", choices=("warm", "evict"), default=["warm"])
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
+    if "evict" in args.states and not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        ap.error("--states evict requires POSIX_FADV_DONTNEED on this host")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         files, paths = checkpoint_files(root, args)

@@ -119,27 +119,19 @@ pub const Plan = struct {
         if (self.file_hash != null and
             (self.offset_into_first_range != 0 or self.output_length != null))
             return error.UnsupportedRange;
+        var total: u64 = 0;
         for (self.terms) |term| {
             try validateTermRange(term);
+            total = std.math.add(u64, total, term.unpacked_length) catch return error.InvalidSize;
             if (locator) |cache| {
                 if (try cache.find(term) != null) continue;
             }
             try checkLocation(self.locations, term);
         }
-        return self.decodedLength();
-    }
-
-    fn decodedLength(self: *const Plan) !u64 {
-        var total: u64 = 0;
-        for (self.terms) |term| total = std.math.add(u64, total, term.unpacked_length) catch
-            return error.InvalidSize;
-        if (self.offset_into_first_range > total) return error.InvalidRange;
-        if (self.output_length) |length| {
-            const end = std.math.add(u64, self.offset_into_first_range, length) catch
-                return error.InvalidRange;
-            if (end > total) return error.InvalidRange;
-        }
-        return self.output_length orelse total - self.offset_into_first_range;
+        const available = std.math.sub(u64, total, self.offset_into_first_range) catch return error.InvalidRange;
+        const length = self.output_length orelse available;
+        if (length > available) return error.InvalidRange;
+        return length;
     }
 };
 
@@ -380,6 +372,12 @@ fn consumeUnverified(
     var locator = Locator.init(allocator, plan.locations);
     defer locator.deinit();
     const wanted = try plan.indexedLength(&locator);
+    if (chunks) |expected| {
+        try validatePlanChunks(plan, expected);
+        if (plan.file_hash) |root| {
+            if (!hashing.eql(root, try expectedFileHash(expected))) return error.HashMismatch;
+        }
+    }
     if (wanted == 0) return 0;
     var skip = plan.offset_into_first_range;
     var written: u64 = 0;
@@ -625,11 +623,6 @@ pub fn consumeVerified(
     sink: ?*std.Io.Writer,
 ) !u64 {
     if (plan.offset_into_first_range != 0 or plan.output_length != null) return error.UnsupportedRange;
-    try plan.validate();
-    try validatePlanChunks(plan, expected);
-    if (plan.file_hash) |root| {
-        if (!hashing.eql(root, try expectedFileHash(expected))) return error.HashMismatch;
-    }
     var verifier = ChunkVerifier{ .allocator = allocator, .expected = expected, .output = sink };
     defer verifier.pending.deinit(allocator);
     const count = consumeUnverified(allocator, plan, opener.verified(), &verifier.writer, expected) catch |err|

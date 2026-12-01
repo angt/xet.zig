@@ -94,7 +94,10 @@ def mount_source(path):
     def unescape(s):
         return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), s)
 
-    mounts = [line.split()[:2] for line in Path("/proc/self/mounts").read_text().splitlines()]
+    try:
+        mounts = [line.split()[:2] for line in Path("/proc/self/mounts").read_text().splitlines()]
+    except OSError:
+        return "unknown"
     path = path.resolve()
     return next(
         (
@@ -146,7 +149,7 @@ def seeded_cas(root, paths, entries, delay_ms=0):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Replay safetensors checkpoint reads on Linux.")
+    ap = argparse.ArgumentParser(description="Replay safetensors checkpoint reads.")
     ap.add_argument("--lib", type=Path)
     ap.add_argument(
         "--core-lib", type=Path, help="compare the native Rust reference in place of the Python binding"

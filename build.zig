@@ -64,26 +64,32 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("bench", "Measure offline directory snapshot ingestion").dependOn(&run.step);
 
+    const cache_supported = switch (target.result.os.tag) {
+        .linux, .macos, .windows, .freebsd => true,
+        else => false,
+    };
+    const python = b.option([]const u8, "python", "Python interpreter for checkpoint benchmarks") orelse
+        if (@import("builtin").os.tag == .windows) "python" else "python3";
     const checkpoint_client = b.addLibrary(.{
         .name = "checkpoint_client",
         .linkage = .dynamic,
         .root_module = b.createModule(.{
-            .root_source_file = b.path(if (target.result.os.tag == .linux) "bench/checkpoint/cache_client.zig" else "bench/checkpoint/client.zig"),
+            .root_source_file = b.path(if (cache_supported) "bench/checkpoint/cache_client.zig" else "bench/checkpoint/client.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
             .imports = &.{.{ .name = "xet", .module = public }},
         }),
     });
-    const checkpoint = b.addSystemCommand(&.{"python3"});
+    const checkpoint = b.addSystemCommand(&.{python});
     checkpoint.addFileArg(b.path("bench/checkpoint/bench.py"));
     checkpoint.addArg("--lib");
     checkpoint.addFileArg(checkpoint_client.getEmittedBin());
     checkpoint.addPassthruArgs();
     b.step("bench-checkpoint", "Compare checkpoint reads with xet-core").dependOn(&checkpoint.step);
 
-    if (target.result.os.tag == .linux) {
-        const cache_bench = b.addSystemCommand(&.{"python3"});
+    if (cache_supported) {
+        const cache_bench = b.addSystemCommand(&.{python});
         cache_bench.addFileArg(b.path("bench/checkpoint/cache_bench.py"));
         cache_bench.addArg("--lib");
         cache_bench.addFileArg(checkpoint_client.getEmittedBin());

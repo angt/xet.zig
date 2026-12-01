@@ -14,6 +14,24 @@ const xorb = @import("xorb.zig");
 const UploadCompletion = union(enum) { result: *UploadTask };
 const TermCompletion = union(enum) { result: ?*TermTask };
 
+/// Runs identical workers and joins every task before releasing its arguments.
+pub fn runWorkers(a: std.mem.Allocator, io: std.Io, count: usize, comptime worker: anytype, args: anytype) !void {
+    std.debug.assert(count != 0);
+    const Task = struct {
+        fn run(parameters: @TypeOf(args)) anyerror!void {
+            return @call(.auto, worker, parameters);
+        }
+    };
+    if (count == 1) return Task.run(args);
+    const Completion = union(enum) { done: anyerror!void };
+    const slots = try a.alloc(Completion, count);
+    defer a.free(slots);
+    var jobs = std.Io.Select(Completion).init(io, slots);
+    defer jobs.cancelDiscard();
+    for (0..count) |_| jobs.concurrent(.done, Task.run, .{args}) catch jobs.async(.done, Task.run, .{args});
+    for (0..count) |_| try (try jobs.await()).done;
+}
+
 /// Store wrapper that sends up to `window` Xorbs at once
 /// Shards wait for the outstanding Xorbs and then go out in order
 /// Needs a thread-safe allocator and a thread-safe downstream store
