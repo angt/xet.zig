@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
         .name = "checkpoint_client",
         .linkage = .dynamic,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/checkpoint/client.zig"),
+            .root_source_file = b.path(if (target.result.os.tag == .linux) "bench/checkpoint/cache_client.zig" else "bench/checkpoint/client.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -81,6 +81,15 @@ pub fn build(b: *std.Build) void {
     checkpoint.addFileArg(checkpoint_client.getEmittedBin());
     checkpoint.addPassthruArgs();
     b.step("bench-checkpoint", "Compare checkpoint reads with xet-core").dependOn(&checkpoint.step);
+
+    if (target.result.os.tag == .linux) {
+        const cache_bench = b.addSystemCommand(&.{"python3"});
+        cache_bench.addFileArg(b.path("bench/checkpoint/cache_bench.py"));
+        cache_bench.addArg("--lib");
+        cache_bench.addFileArg(checkpoint_client.getEmittedBin());
+        cache_bench.addPassthruArgs();
+        b.step("bench-cache", "Compare loose and packed checkpoint mappings").dependOn(&cache_bench.step);
+    }
 
     const docs_lib = b.addLibrary(.{
         .name = "xet",

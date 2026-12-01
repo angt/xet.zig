@@ -9,6 +9,8 @@ pub const Upload = @import("upload.zig").Session;
 pub const Download = @import("delta.zig").Cursor;
 /// Destination for Xorbs and shards
 pub const Store = @import("store.zig").Store;
+/// Immutable image of verified files, indexed by binary Xet ID
+pub const Pack = @import("pack.zig");
 /// A 32-byte Xet hash
 pub const Hash = hash.Hash;
 /// Canonical streaming chunker and parallel buffer iterator

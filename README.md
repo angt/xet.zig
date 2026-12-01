@@ -56,6 +56,20 @@ through the writer but never flushes it, and a failed whole-file check can arriv
 after bytes reached it, so call `flush()` on success and treat partial output as
 disposable.
 
+## Read a local checkpoint pack
+
+`xet.Pack.create` downloads a set of unique binary file IDs into one temporary
+file and atomically replaces the named pack after whole-file verification.
+Pass a caller-owned immutable mapping to `open` and keep it alive while using
+the returned slices. The index is checked once per open. The payload is trusted
+local cache data. The caller chooses where to store the pack and when to evict it.
+
+```zig
+try xet.Pack.create(&client, dir, "checkpoint.pack", entries);
+const pack = try xet.Pack.open(mapped_bytes);
+const shard = try pack.get(file_id) orelse return error.CacheMiss;
+```
+
 ## Upload a set of files
 
 Use one session so the files share Xorbs and dedup metadata. `.per_file` asks the

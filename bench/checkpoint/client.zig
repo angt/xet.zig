@@ -1,7 +1,7 @@
 const std = @import("std");
 const xet = @import("xet");
 
-const Context = struct {
+pub const Context = struct {
     io: std.Io.Threaded,
     client: xet.Client,
 };

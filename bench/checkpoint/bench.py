@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 from loader import MIB, measure, tensor_ranges
@@ -103,6 +104,45 @@ def mount_source(path):
         ),
         "unknown",
     )
+
+
+def checkpoint_files(root, args):
+    if args.input_shards:
+        return [index_shard(p, i) for i, p in enumerate(args.input_shards)], args.input_shards
+    files = fixture(root, args.shards, args.tensors, args.tensor_kib * 1024, args.seed)
+    return files, [root / f["name"] for f in files]
+
+
+@contextmanager
+def seeded_cas(root, paths, entries, delay_ms=0):
+    from cas import CAS
+
+    os.environ.update(
+        HF_XET_CACHE=str(root / "seed-cache"),
+        HF_XET_CHUNK_CACHE_SIZE_BYTES="0",
+        HF_XET_SHARD_CACHE_SIZE_LIMIT="0",
+        NO_PROXY="127.0.0.1",
+        no_proxy="127.0.0.1",
+    )
+    import hf_xet
+
+    with CAS(delay_ms) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            session = hf_xet.XetSession()
+            with session.new_upload_commit(
+                endpoint=server.url, token="fixture", token_expiry_unix_secs=4102444800
+            ) as commit:
+                uploads = [
+                    commit.start_upload_file(str(p), sha256=hf_xet.SKIP_SHA256) for p in paths
+                ]
+            for e, upload in zip(entries, uploads, strict=True):
+                e["id"] = upload.result().xet_info.hash
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def main():
@@ -223,70 +263,39 @@ def main():
                     run("local", mode, entries, Path("."), trial)
         return
 
-    from cas import CAS
-
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        if args.input_shards:
-            paths = args.input_shards
-            entries = [index_shard(p, i) for i, p in enumerate(paths)]
-        else:
-            entries = fixture(root, args.shards, args.tensors, args.tensor_kib * 1024, args.seed)
-            paths = [root / e["name"] for e in entries]
+        entries, paths = checkpoint_files(root, args)
         originals = [dict(e, path=str(p.resolve())) for e, p in zip(entries, paths, strict=True)]
-        os.environ.update(
-            HF_XET_CACHE=str(root / "seed-cache"),
-            HF_XET_CHUNK_CACHE_SIZE_BYTES="0",
-            HF_XET_SHARD_CACHE_SIZE_LIMIT="0",
-            NO_PROXY="127.0.0.1",
-            no_proxy="127.0.0.1",
-        )
-        import hf_xet
-
-        with CAS(args.delay_ms) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
-            thread.start()
-            try:
-                session = hf_xet.XetSession()
-                with session.new_upload_commit(
-                    endpoint=server.url, token="fixture", token_expiry_unix_secs=4102444800
-                ) as commit:
-                    uploads = [
-                        commit.start_upload_file(str(p), sha256=hf_xet.SKIP_SHA256) for p in paths
-                    ]
-                for e, upload in zip(entries, uploads, strict=True):
-                    e["id"] = upload.result().xet_info.hash
-                for trial in range(1, args.rounds + 1):
-                    for mode in ("read-full", "seq-read", "mmap-scatter"):
-                        run("local", mode, originals, root, trial)
-                    engines = ("zig", "xet-core" if args.core_lib else "hf_xet")
-                    for engine in engines if trial % 2 else reversed(engines):
-                        for mode in (
-                            "read-full",
-                            "seq-read",
-                            "range-ordered",
-                            "range-scatter",
-                            "batch-ordered",
-                            "batch-scatter",
-                            "cold-file-batch",
-                            "cold-file",
-                            "stage-first",
-                        ):
-                            with tempfile.TemporaryDirectory(dir=root) as cache:
-                                run(engine, mode, entries, Path(cache), trial, server)
-                                if mode == "cold-file":
-                                    run(
-                                        "local",
-                                        "mmap-scatter",
-                                        entries,
-                                        Path(cache),
-                                        trial,
-                                        server,
-                                        engine,
-                                    )
-            finally:
-                server.shutdown()
-                thread.join()
+        with seeded_cas(root, paths, entries, args.delay_ms) as server:
+            for trial in range(1, args.rounds + 1):
+                for mode in ("read-full", "seq-read", "mmap-scatter"):
+                    run("local", mode, originals, root, trial)
+                engines = ("zig", "xet-core" if args.core_lib else "hf_xet")
+                for engine in engines if trial % 2 else reversed(engines):
+                    for mode in (
+                        "read-full",
+                        "seq-read",
+                        "range-ordered",
+                        "range-scatter",
+                        "batch-ordered",
+                        "batch-scatter",
+                        "cold-file-batch",
+                        "cold-file",
+                        "stage-first",
+                    ):
+                        with tempfile.TemporaryDirectory(dir=root) as cache:
+                            run(engine, mode, entries, Path(cache), trial, server)
+                            if mode == "cold-file":
+                                run(
+                                    "local",
+                                    "mmap-scatter",
+                                    entries,
+                                    Path(cache),
+                                    trial,
+                                    server,
+                                    engine,
+                                )
 
 
 if __name__ == "__main__":

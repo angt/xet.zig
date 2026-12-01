@@ -1,8 +1,8 @@
 # Benchmark
 
-Two suites live here. The `bench` step measures offline snapshot ingestion, and
-`bench-checkpoint` compares checkpoint reads against xet-core. Run both from the
-repository root with `ReleaseFast`, since debug builds distort the timings.
+The `bench` step measures offline snapshot ingestion, `bench-checkpoint` compares
+checkpoint reads against xet-core, and `bench-cache` compares mapped cache layouts.
+Run them from the repository root with `ReleaseFast`.
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
@@ -91,3 +91,34 @@ python3 bench/checkpoint/bench.py --hf-home /mnt/cache \
 `--files PATH ...` accepts explicit shard paths. `--hf-home` resolves both Hub
 cache layouts and reports which mount actually contains each resolved checkpoint.
 On a real mount the CAS counters are unavailable.
+
+## Mapped checkpoint cache
+
+`bench-cache` compares one immutable pack per checkpoint with one file per
+unique shard. Both Linux backends stream identical, verified xet.zig downloads
+into temporary files and publish by rename. The pack contains a little-endian
+header, a linear-probing table of 32-bit slots, 48-byte records (full
+Xet ID, offset, length), and contiguous uncompressed shard payloads. Each slot
+packs a one-based record number and a short fingerprint into the same word. A hit
+compares the full ID. The index has a BLAKE3 checksum. The first payload starts
+on a 4 KiB boundary and each shard starts on a 64-byte boundary. The mapping owns
+all borrowed tensor views.
+
+```sh
+zig build bench-cache -Doptimize=ReleaseFast -- --states warm evict --rounds 9
+zig build bench-cache -Doptimize=ReleaseFast -- --input-shards samples/*.safetensors
+zig build bench-cache -Doptimize=ReleaseFast -- --shards 1024 --tensors 1 --tensor-kib 64
+```
+
+Use the same Python environment as `bench-checkpoint`. Set `TMPDIR` to the
+filesystem under test. JSONL separates verified fill, map and ID lookup, header
+parsing, first traversal, repeated traversal on live mappings, and unmapping.
+Each traversal checks the source CRC32. The sparse case rotates the selected
+shard and tensor and compares default readahead with `MADV_RANDOM` plus
+page-aligned `MADV_WILLNEED` for exactly the required index, header and tensor
+ranges. Warm trials prime the page cache. Eviction trials sync the relevant
+files and ask Linux to discard their clean pages before the timer starts.
+Process block-read bytes and major faults are reported for the fresh traversal.
+Cache fills time buffered publication and exclude a durability sync. The pack
+is a regenerable snapshot. Publication exposes the complete generation and
+pinned readers keep their previous generation.
