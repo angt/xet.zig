@@ -59,9 +59,17 @@ zig build bench-checkpoint -Doptimize=ReleaseFast -- \
 | `read-full` | Keep all shard bytes alive and sample anonymous RSS before releasing them. Stop before the next shard would exceed `--retain-limit-mib` of retained payload. |
 | `seq-read` | Read each shard in order into one reusable buffer of up to 16 MiB. Remote clients request one range per buffer. |
 | `range-ordered`, `range-scatter` | Fetch the eight-byte length and JSON header for every shard, then read each tensor once in file order or seeded shuffled order. |
+| `batch-ordered`, `batch-scatter` | Read shard headers concurrently, group adjacent tensor ranges within each window, then check tensors in file or shuffled order. |
+| `cold-file-batch` | Run batched scatter while complete shards download in the background. |
 | `cold-file` | Keep the cold foreground handles on remote ranges and concurrently download each complete shard into an empty directory. `--jobs` bounds background fills. |
 | `mmap-scatter` | Reopen all populated files, map them, then copy tensors in the same shuffled order. The `local` row runs the same loop on the original files. |
 | `stage-first` | Download all shards into an empty directory, then reopen and run the mapped scatter. Timing includes both phases. |
+
+Batched reads use up to `--range-jobs` concurrent ranges (4 by default).
+Each window holds up to `--batch-tensors` tensors (64) and `--batch-mib` MiB
+of tensor payload (16). A larger tensor runs alone. The loader reads up to
+8 KiB of each header first and fetches any missing suffix. The Rust controls
+use the same windows and merge rules with a worker pool.
 
 CSV reports foreground seconds, seconds until both foreground and fills finish
 (`ready_s`), bytes consumed, end-of-load anonymous RSS growth, process peak RSS,

@@ -13,6 +13,15 @@ from pathlib import Path
 MIB = 1 << 20
 
 
+class ReadRange(C.Structure):
+    _fields_ = [
+        ("id", C.c_char_p),
+        ("start", C.c_uint64),
+        ("dest", C.c_void_p),
+        ("length", C.c_size_t),
+    ]
+
+
 class Native:
     def __init__(self, url, lib):
         self.lib = C.CDLL(lib)
@@ -31,6 +40,10 @@ class Native:
         self.lib.checkpoint_save.restype = C.c_char_p
         self.lib.checkpoint_close.argtypes = [C.c_void_p]
         self.lib.checkpoint_close.restype = None
+        self.read_ranges = getattr(self.lib, "checkpoint_read_ranges", None)
+        if self.read_ranges:
+            self.read_ranges.argtypes = [C.c_void_p, C.POINTER(ReadRange), C.c_size_t, C.c_size_t]
+            self.read_ranges.restype = C.c_char_p
         self.ctx = self.lib.checkpoint_open(url.encode())
         if not self.ctx:
             raise RuntimeError("could not create native client")
@@ -43,6 +56,17 @@ class Native:
             )
             if error:
                 raise RuntimeError(error.decode())
+
+    def read_batch(self, work, jobs):
+        buffers = [bytearray(size) for _, _, _, size in work]
+        ranges = (ReadRange * len(work))()
+        for i, ((entry, _, pos, _), buf) in enumerate(zip(work, buffers, strict=True)):
+            address = C.addressof(C.c_char.from_buffer(buf)) if buf else None
+            ranges[i] = ReadRange(entry["id"].encode(), pos, address, len(buf))
+        error = self.read_ranges(self.ctx, ranges, len(work), jobs)
+        if error:
+            raise RuntimeError(error.decode())
+        return buffers
 
     def save(self, entry, path):
         error = self.lib.checkpoint_save(
@@ -135,6 +159,71 @@ def scatter(entries, get, seed):
     return total
 
 
+def reference_batch(client, work, pool):
+    # Give reference clients the same adjacent runs, in flight together.
+    buffers = [b""] * len(work)
+    runs = []
+    for i in sorted(range(len(work)), key=lambda i: (work[i][0]["id"], work[i][2])):
+        entry, _, pos, size = work[i]
+        if not size:
+            continue
+        if not runs or runs[-1][0]["id"] != entry["id"] or runs[-1][2] != pos:
+            runs.append([entry, pos, pos, []])
+        runs[-1][2] += size
+        runs[-1][3].append(i)
+
+    def read(run):
+        entry, start, end, indices = run
+        data = memoryview(read_at(client.read, entry, start, end - start))
+        for i in indices:
+            _, _, pos, size = work[i]
+            buffers[i] = data[pos - start : pos - start + size]
+
+    list(pool.map(read, runs))
+    return buffers
+
+
+def batched_scatter(entries, client, get, seed, job):
+    def header(entry):
+        prefix = get(entry, 0, min(8192, entry["size"]))
+
+        def read_prefix(entry, pos, n):
+            data = prefix[pos : pos + n]
+            if len(data) < n:
+                data += get(entry, pos + len(data), n - len(data))
+            return data
+
+        return list(tensor_ranges(entry, read_prefix))
+
+    jobs = job["range_jobs"]
+    read_batch = getattr(client, "read_ranges", None)
+    total = 0
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        work = [item for shard in pool.map(header, entries) for item in shard]
+        if seed is not None:
+            random.Random(seed).shuffle(work)
+        start = 0
+        while start < len(work):
+            end, size = start, 0
+            while end < min(len(work), start + job["batch_tensors"]):
+                n = work[end][3]
+                if end > start and size + n > job["batch_bytes"]:
+                    break
+                end += 1
+                size += n
+            window = work[start:end]
+            if read_batch:
+                buffers = client.read_batch(window, jobs)
+            else:
+                buffers = reference_batch(client, window, pool)
+            for (entry, name, _, _), data in zip(window, buffers, strict=True):
+                check(zlib.crc32(data), entry["tensors"][name])
+            del data, buffers
+            total += size
+            start = end
+    return total
+
+
 def mapped_scatter(entries, paths, seed):
     with ExitStack() as stack:
         maps = {}
@@ -165,7 +254,7 @@ def measure(job):
     if engine in ("zig", "xet-core"):
         client = Native(job["url"], job["lib"])
     elif engine == "hf_xet":
-        client = HfXet(job["url"], mode in ("cold-file", "stage-first"))
+        client = HfXet(job["url"], mode in ("cold-file", "cold-file-batch", "stage-first"))
     else:
         client = None
     files = {e["name"]: p for e, p in zip(entries, paths, strict=True)}
@@ -184,13 +273,19 @@ def measure(job):
             done = mapped_scatter(entries, paths, job["seed"])
         elif mode in ("range-ordered", "range-scatter"):
             done = scatter(entries, remote_get, job["seed"] if mode == "range-scatter" else None)
-        elif mode in ("cold-file", "stage-first"):
+        elif mode in ("batch-ordered", "batch-scatter"):
+            seed = job["seed"] if mode == "batch-scatter" else None
+            done = batched_scatter(entries, client, remote_get, seed, job)
+        elif mode in ("cold-file", "cold-file-batch", "stage-first"):
             with ThreadPoolExecutor(max_workers=job["jobs"]) as pool:
                 fills = [
                     pool.submit(populate, client, e, p) for e, p in zip(entries, paths, strict=True)
                 ]
-                if mode == "cold-file":
+                if mode == "cold-file-batch":
+                    done = batched_scatter(entries, client, remote_get, job["seed"], job)
+                elif mode == "cold-file":
                     done = scatter(entries, remote_get, job["seed"])
+                if mode != "stage-first":
                     foreground = time.monotonic() - start
                 for fill in fills:
                     fill.result()

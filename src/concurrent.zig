@@ -837,6 +837,8 @@ fn decode(task: *TermTask, context: *Context) !u64 {
         .wanted = context.wanted,
         .written = &context.written,
     };
+    output.borrow();
+    defer output.commit();
     return recon.decodeLocatedTerm(
         context.allocator,
         context.plan.terms[task.index],

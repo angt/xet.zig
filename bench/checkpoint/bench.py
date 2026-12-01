@@ -117,6 +117,9 @@ def main():
     ap.add_argument("--tensor-kib", type=positive, default=256)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--jobs", type=positive, default=2, help="concurrent whole-file fills")
+    ap.add_argument("--range-jobs", type=positive, default=4, help="concurrent batched ranges")
+    ap.add_argument("--batch-tensors", type=positive, default=64)
+    ap.add_argument("--batch-mib", type=positive, default=16, help="batch payload budget; larger tensors run alone")
     ap.add_argument("--delay-ms", type=float, default=0, help="extra delay per CAS GET")
     ap.add_argument(
         "--retain-limit-mib", type=positive, default=512, help="cap on retained shard payload"
@@ -157,6 +160,9 @@ def main():
             dir=str(root),
             seed=args.seed,
             jobs=args.jobs,
+            range_jobs=args.range_jobs,
+            batch_tensors=args.batch_tensors,
+            batch_bytes=args.batch_mib * MIB,
             limit=args.retain_limit_mib * MIB,
             url=server.url if server else None,
             lib=str((args.core_lib if engine == "xet-core" else args.lib).resolve())
@@ -260,6 +266,9 @@ def main():
                             "seq-read",
                             "range-ordered",
                             "range-scatter",
+                            "batch-ordered",
+                            "batch-scatter",
+                            "cold-file-batch",
                             "cold-file",
                             "stage-first",
                         ):

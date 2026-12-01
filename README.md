@@ -84,6 +84,19 @@ fit. With independent writers and a thread-safe client allocator,
 `downloadManyConcurrent(outputs, 4)` keeps up to four batches in flight, and
 repeated IDs within a window share one verified stream.
 
+For independent byte ranges with known offsets, pass the destination slices in
+any order. The client joins adjacent ranges of the same file and fetches up to
+the requested number of runs concurrently. Each range uses the same integrity
+semantics as a partial `download`. The caller controls the payload memory by
+choosing how many slices to submit together.
+
+```zig
+try client.readRanges(&.{
+    .{ .id = shard_b, .start = expert_b_offset, .dest = expert_b },
+    .{ .id = shard_a, .start = expert_a_offset, .dest = expert_a },
+}, 4);
+```
+
 ## Keep a chunk manifest
 
 Pass a caller-owned list to record one entry per chunk, including reused

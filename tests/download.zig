@@ -981,3 +981,58 @@ test "equal concurrent outputs share one transfer across batch boundaries" {
     try std.testing.expectEqualSlices(xet.hash.Node, &.{ node, node }, lists[0].items);
     try std.testing.expectEqualSlices(xet.hash.Node, &.{node}, lists[1].items);
 }
+
+test "readRanges joins adjacent offsets into disjoint buffers and detects short reads" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const id = xet.hash.data("file");
+    const chunks = [_]xet.xorb.Chunk{.{ .data = "0123456789", .hash = xet.hash.data("0123456789") }};
+    var object = try xet.xorb.serialize(a, &chunks, .lz4);
+    defer object.deinit(a);
+    var responses = [_]support.HttpResponse{ .{ .status = .not_found }, .{}, .{}, .{}, .{} };
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const body = try makeReconJson(a, url, &object, 10, 1);
+    defer a.free(body);
+    const content_range = try std.fmt.allocPrint(a, "bytes 0-{d}/{d}", .{ object.bytes.len - 1, object.bytes.len });
+    defer a.free(content_range);
+    responses[1].body = body;
+    responses[2] = .{ .status = .partial_content, .body = object.bytes, .content_range = content_range };
+    responses[3] = responses[1];
+    responses[4] = responses[2];
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var buf: [12]u8 = @splat('!');
+    const ranges = [_]xet.Client.ReadRange{
+        .{ .id = id, .start = 3, .dest = buf[0..4] },
+        .{ .id = id, .start = 1, .dest = buf[8..10] },
+        .{ .id = id, .start = std.math.maxInt(u64), .dest = buf[0..0] },
+        .{ .id = id, .start = 7, .dest = buf[5..6] },
+    };
+    try std.testing.expectError(error.InvalidConcurrency, client.readRanges(&ranges, 0));
+    try client.readRanges(&ranges, 4);
+    try std.testing.expectEqualStrings("3456!7!!12!!", &buf);
+    try std.testing.expectError(error.InvalidRange, client.readRanges(&.{.{ .id = id, .start = std.math.maxInt(u64), .dest = buf[0..2] }}, 1));
+    try std.testing.expectError(error.SizeMismatch, client.readRanges(&.{.{ .id = id, .start = 1, .dest = &buf }}, 1));
+    try server.finish();
+    try std.testing.expectEqualStrings("bytes=1-7", server.exchanges.items[1].range.?);
+    try std.testing.expectEqualStrings("bytes=1-12", server.exchanges.items[3].range.?);
+}
+
+test "readRanges joins workers before returning a failed transfer" {
+    const a = std.testing.allocator;
+    const responses: [3]support.HttpResponse = @splat(.{ .status = .bad_request });
+    var server = try support.Loopback.init(a, std.testing.io, &responses);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    var buf: [3]u8 = @splat('!');
+    var ranges: [3]xet.Client.ReadRange = undefined;
+    for (&ranges, 0..) |*r, i| r.* = .{ .id = xet.hash.zero, .start = 2 * i, .dest = buf[i..][0..1] };
+    try std.testing.expectError(error.BadRequest, client.readRanges(&ranges, 3));
+    try std.testing.expectEqualStrings("!!!", &buf);
+}

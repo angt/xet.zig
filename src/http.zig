@@ -187,6 +187,95 @@ pub const Client = struct {
         return self.downloadPlan(&plan, sink, opts);
     }
 
+    /// A nonempty or empty file range and its caller-owned destination.
+    pub const ReadRange = struct {
+        id: hashing.Hash,
+        start: u64,
+        dest: []u8,
+
+        fn less(_: void, a: ReadRange, b: ReadRange) bool {
+            return switch (std.mem.order(u8, &a.id, &b.id)) {
+                .lt => true,
+                .eq => a.start < b.start,
+                .gt => false,
+            };
+        }
+
+        fn last(self: ReadRange) u64 {
+            return self.start + (self.dest.len - 1);
+        }
+    };
+
+    /// Fills independent buffers in any input order. Adjacent ranges share a download.
+    /// Partial reads have the same integrity contract as download with a range.
+    /// Use disjoint destinations and a thread-safe allocator when concurrency exceeds one.
+    /// On failure some buffers may be partially filled.
+    pub fn readRanges(self: *Client, ranges: []const ReadRange, concurrency: usize) !void {
+        if (concurrency == 0) return error.InvalidConcurrency;
+        const sorted = try self.allocator.alloc(ReadRange, ranges.len);
+        defer self.allocator.free(sorted);
+        var n: usize = 0;
+        for (ranges) |r| {
+            if (r.dest.len == 0) continue;
+            if (r.dest.len - 1 > std.math.maxInt(u64) - r.start) return error.InvalidRange;
+            sorted[n] = r;
+            n += 1;
+        }
+        if (n == 0) return;
+        std.mem.sort(ReadRange, sorted[0..n], {}, ReadRange.less);
+        var workers: usize = 0;
+        var i: usize = 0;
+        while (workers < concurrency and i < n) : (workers += 1)
+            i = rangeRunEnd(sorted[0..n], i);
+        var next: std.atomic.Value(usize) = .init(0);
+        if (workers == 1) {
+            if (i == n) return self.readRun(sorted[0..n]);
+            return self.readRuns(sorted[0..n], &next);
+        }
+        const Completion = union(enum) { done: anyerror!void };
+        const slots = try self.allocator.alloc(Completion, workers);
+        defer self.allocator.free(slots);
+        var jobs = std.Io.Select(Completion).init(self.http_client.io, slots);
+        defer jobs.cancelDiscard();
+        for (0..workers) |_| {
+            const args = .{ self, sorted[0..n], &next };
+            jobs.concurrent(.done, readRuns, args) catch jobs.async(.done, readRuns, args);
+        }
+        for (0..workers) |_| try (try jobs.await()).done;
+    }
+
+    fn rangeRunEnd(ranges: []const ReadRange, start: usize) usize {
+        var end = start + 1;
+        while (end < ranges.len and hashing.eql(ranges[start].id, ranges[end].id) and
+            ranges[end].start != 0 and ranges[end].start - 1 == ranges[end - 1].last()) end += 1;
+        return end;
+    }
+
+    fn readRuns(self: *Client, ranges: []const ReadRange, next: *std.atomic.Value(usize)) !void {
+        var start = next.load(.monotonic);
+        while (start < ranges.len) {
+            const end = rangeRunEnd(ranges, start);
+            if (next.cmpxchgStrong(start, end, .monotonic, .monotonic)) |other| {
+                start = other;
+                continue;
+            }
+            try self.readRun(ranges[start..end]);
+            start = next.load(.monotonic);
+        }
+    }
+
+    fn readRun(self: *Client, ranges: []const ReadRange) !void {
+        var out = RangeOutput{
+            .writer = .{ .buffer = ranges[0].dest, .vtable = &.{ .drain = RangeOutput.drain } },
+            .remaining = ranges[1..],
+        };
+        _ = try self.download(ranges[0].id, &out.writer, .{
+            .range = .{ .start = ranges[0].start, .end = ranges[ranges.len - 1].last() },
+            .window = 1,
+        });
+        if (out.remaining.len != 0 or out.writer.end != out.writer.buffer.len) return error.SizeMismatch;
+    }
+
     /// One file and the writer that receives it
     pub const Output = struct {
         id: hashing.Hash,
@@ -574,6 +663,29 @@ const Fan = struct {
                 if (other != list) try other.appendSlice(a, list.items[self.start..]);
             }
         }
+    }
+};
+
+const RangeOutput = struct {
+    writer: std.Io.Writer,
+    remaining: []const Client.ReadRange,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *RangeOutput = @alignCast(@fieldParentPtr("writer", w));
+        if (w.end == w.buffer.len) {
+            if (self.remaining.len == 0) return error.WriteFailed;
+            w.buffer = self.remaining[0].dest;
+            w.end = 0;
+            self.remaining = self.remaining[1..];
+        }
+        for (data, 0..) |part, i| {
+            if (part.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+            const n = @min(w.buffer.len - w.end, part.len);
+            @memcpy(w.buffer[w.end..][0..n], part[0..n]);
+            w.end += n;
+            return n;
+        }
+        return 0;
     }
 };
 

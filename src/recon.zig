@@ -400,6 +400,8 @@ fn consumeUnverified(
             .wanted = wanted,
             .written = &written,
         };
+        context.borrow();
+        defer context.commit();
         const count = try termChunkCount(term);
         const term_chunks = takeTermChunks(chunks, &next_chunk, count);
         const decoded = decodeTermAt(
@@ -431,14 +433,33 @@ pub const RangeWriter = struct {
     written: *u64,
     writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
+    direct: bool = false,
+
+    /// Exposes only the selected part of the caller's writable buffer to the decoder.
+    pub fn borrow(self: *RangeWriter) void {
+        self.direct = true;
+        if (self.skip.* != 0) return;
+        const free = self.output.buffer[self.output.end..];
+        self.writer.buffer = free[0..@intCast(@min(free.len, self.wanted - self.written.*))];
+    }
+
+    pub fn commit(self: *RangeWriter) void {
+        self.output.end += self.writer.end;
+        self.written.* += self.writer.end;
+        self.writer.end = 0;
+        self.writer.buffer = &.{};
+    }
+
     fn drain(
         writer: *std.Io.Writer,
         data: []const []const u8,
         splat: usize,
     ) std.Io.Writer.Error!usize {
         const self: *RangeWriter = @alignCast(@fieldParentPtr("writer", writer));
+        self.commit();
         for (data[0 .. data.len - 1]) |bytes| try self.write(bytes);
         for (0..splat) |_| try self.write(data[data.len - 1]);
+        if (self.direct) self.borrow();
         return std.Io.Writer.countSplat(data, splat);
     }
 
@@ -2514,4 +2535,23 @@ test "verified consumption rejects expected chunks the plan does not select" {
     );
     try std.testing.expectEqual(@as(usize, 0), context.opens);
     try std.testing.expectEqual(@as(usize, 0), output.written().len);
+}
+
+test "range writer lends only the selected bytes and commits before a drain" {
+    var buf: [9]u8 = @splat('!');
+    var sink: std.Io.Writer = .fixed(&buf);
+    try sink.writeByte('>');
+    var skip: u64 = 2;
+    var written: u64 = 0;
+    var range = RangeWriter{ .output = &sink, .skip = &skip, .wanted = 6, .written = &written };
+    range.borrow();
+    try range.writer.writeAll("__a");
+    try std.testing.expectEqual(@intFromPtr(&buf[2]), @intFromPtr(range.writer.buffer.ptr));
+    try std.testing.expectEqual(5, range.writer.buffer.len);
+    try range.writer.writeAll("bc");
+    try range.writer.writeAll("def_");
+    range.commit();
+    try std.testing.expectEqualStrings(">abcdef!!", &buf);
+    try std.testing.expectEqual(6, written);
+    try std.testing.expectEqualStrings(">abcdef", sink.buffered());
 }

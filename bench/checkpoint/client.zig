@@ -59,3 +59,22 @@ export fn checkpoint_save(
     out.interface.flush() catch |err| return @errorName(err).ptr;
     return if (count == size) null else "ShortRead";
 }
+
+const Range = extern struct {
+    id: [*:0]const u8,
+    start: u64,
+    dest: ?[*]u8,
+    len: usize,
+};
+
+export fn checkpoint_read_ranges(ctx: *Context, requests: [*]const Range, n: usize, jobs: usize) ?[*:0]const u8 {
+    const ranges = allocator.alloc(xet.Client.ReadRange, n) catch |err| return @errorName(err).ptr;
+    defer allocator.free(ranges);
+    for (requests[0..n], ranges) |r, *out| out.* = .{
+        .id = xet.hash.fromHex(std.mem.span(r.id)) catch |err| return @errorName(err).ptr,
+        .start = r.start,
+        .dest = if (r.len == 0) &.{} else (r.dest orelse return "InvalidDestination")[0..r.len],
+    };
+    ctx.client.readRanges(ranges, jobs) catch |err| return @errorName(err).ptr;
+    return null;
+}

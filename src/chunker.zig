@@ -215,8 +215,45 @@ pub const Chunker = struct {
 /// Returns whether these bytes end at the first canonical chunk boundary.
 pub fn isCompleteChunk(input: []const u8) bool {
     if (input.len < constants.min_chunk_size or input.len > constants.max_chunk_size) return false;
-    var current = Chunker.init();
-    return current.findDefault(input) == input.len;
+    const end = input.len;
+    const mask = constants.gear_mask;
+    if (end != constants.max_chunk_size and gearHash(input[end - 64 .. end]) & mask != 0) return false;
+
+    const first = constants.min_chunk_size - 1;
+    const width = (end - 1 - first) / 4;
+    const initial = gearHash(input[first - 64 .. first]);
+    if (initial == 0 -% constants.gear_table[input[first]]) {
+        var current = Chunker.init();
+        return current.findDefault(input) == end;
+    }
+    // A byte older than 64 shifts cannot affect the rolling hash.
+    var lanes_hash: [4]u64 = undefined;
+    lanes_hash[0] = initial;
+    inline for (1..4) |lane| {
+        const pos = first + lane * width;
+        lanes_hash[lane] = gearHash(input[pos - 64 .. pos]);
+    }
+    for (0..width) |i| {
+        var cut: u8 = 0;
+        inline for (0..4) |lane| {
+            const h = lanes_hash[lane] *% 2 +% constants.gear_table[input[first + lane * width + i]];
+            lanes_hash[lane] = h;
+            cut |= @intFromBool(h & mask == 0);
+        }
+        if (cut != 0) return false;
+    }
+    var h = lanes_hash[3];
+    for (input[first + 4 * width .. end - 1]) |b| {
+        h = h *% 2 +% constants.gear_table[b];
+        if (h & mask == 0) return false;
+    }
+    return true;
+}
+
+fn gearHash(bytes: []const u8) u64 {
+    var h: u64 = 0;
+    for (bytes) |b| h = h *% 2 +% constants.gear_table[b];
+    return h;
 }
 
 /// Splits a complete buffer into chunks
@@ -883,5 +920,29 @@ test "periodic batches check every byte before reusing a chunk hash" {
             try std.testing.expectEqual(expected.consumed, chunk.data.len);
             rest = rest[expected.consumed..];
         }
+    }
+}
+
+test "frame boundary check agrees with the first canonical cut" {
+    const a = std.testing.allocator;
+    const data = try a.alloc(u8, 3 * constants.max_chunk_size);
+    defer a.free(data);
+    for (0..4) |seed| {
+        fillRandom(data, seed);
+        if (seed == 1) @memset(data, 0);
+        if (seed == 2) @memset(data[4096..64000], 0xaa);
+        for (0..16) |shift| {
+            const buf = data[shift * 711 ..][0..constants.max_chunk_size];
+            var c = Chunker.init();
+            const cut = c.findDefault(buf).?;
+            for ([_]usize{ constants.min_chunk_size - 1, constants.min_chunk_size, cut - 1, cut, cut + 1, constants.max_chunk_size }) |n| {
+                const frame = data[shift * 711 ..][0..n];
+                try std.testing.expectEqual(n == cut, isCompleteChunk(frame));
+            }
+        }
+        const chunks = try chunkBuffer(a, data);
+        defer a.free(chunks);
+        if (chunks.len >= 2 and chunks[0].data.len + chunks[1].data.len <= constants.max_chunk_size)
+            try std.testing.expect(!isCompleteChunk(data[0 .. chunks[0].data.len + chunks[1].data.len]));
     }
 }
