@@ -44,6 +44,14 @@ extra_aliases: usize = 0,
 const Bucket = struct {
     xorbs: ?*Entry = null,
     files: FileIndex = .{},
+
+    fn find(b: *const Bucket, term: recon.Term) ?*Entry {
+        var it = b.xorbs;
+        while (it) |e| : (it = e.next_xorb) {
+            if (!e.failed and covers(e.term, term)) return e;
+        }
+        return null;
+    }
 };
 
 const FileIndex = std.Treap(*const Alias, Alias.order);
@@ -89,7 +97,7 @@ const Entry = struct {
     node: std.DoublyLinkedList.Node = .{},
 
     fn attach(e: *Entry, c: *Cache, file: Alias) void {
-        const files = &c.bucket(file.id).files;
+        const files = &c.bucketAt(file.id, 0).files;
         var position = files.getEntryFor(&file);
         if (position.node != null) return;
         const node = if (e.aliases == null) &e.first else node: {
@@ -305,7 +313,7 @@ const Cursor = struct {
 fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor) !?View {
     const start = if (range) |r| r.start else 0;
     var it = if (cursor) |p| p.next(id, start) else null;
-    if (it == null) it = Alias.atOrBefore(&c.bucket(id).files, start);
+    if (it == null) it = Alias.atOrBefore(&c.bucketAt(id, 0).files, start);
     while (it) |node| : (it = node.prev()) {
         const f = node.key;
         const e = f.entry;
@@ -329,8 +337,15 @@ fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor) !
     return null;
 }
 
-fn bucket(c: *Cache, id: Hash) *Bucket {
-    return &c.buckets[std.mem.readInt(usize, id[0..@sizeOf(usize)], .little) % c.buckets.len];
+fn bucketAt(c: *Cache, id: Hash, offset: usize) *Bucket {
+    const key = std.mem.readInt(usize, id[0..@sizeOf(usize)], .little);
+    return &c.buckets[(key +% offset) % c.buckets.len];
+}
+
+/// Spread single chunks from a packed Xorb across buckets. A longer run can
+/// cover any of them, so it stays in the Xorb's home bucket.
+fn runBucket(c: *Cache, term: recon.Term) *Bucket {
+    return c.bucketAt(term.hash, if (term.range.end - term.range.start == 1) term.range.start else 0);
 }
 
 fn pin(c: *Cache, e: *Entry) void {
@@ -347,12 +362,12 @@ fn unpin(c: *Cache, e: *Entry) void {
 }
 
 fn destroy(c: *Cache, e: *Entry) void {
-    var link = &c.bucket(e.term.hash).xorbs;
+    var link = &c.runBucket(e.term).xorbs;
     while (link.* != e) link = &link.*.?.next_xorb;
     link.* = e.next_xorb;
     while (e.aliases) |f| {
         e.aliases = f.next_entry;
-        var position = c.bucket(f.id).files.getEntryForExisting(&f.node);
+        var position = c.bucketAt(f.id, 0).files.getEntryForExisting(&f.node);
         position.set(null);
         if (f != &e.first) {
             c.allocator.destroy(f);
@@ -405,10 +420,10 @@ const Batch = struct {
         defer c.mutex.unlock(c.io);
         var offset: u64 = 0;
         for (terms, b.parts) |term, *part| {
-            const bucket_ = c.bucket(term.hash);
-            var it = bucket_.xorbs;
-            while (it) |e| : (it = e.next_xorb) {
-                if (e.failed or !covers(e.term, term)) continue;
+            const home = c.bucketAt(term.hash, 0);
+            const bucket = c.runBucket(term);
+            const match = home.find(term) orelse if (bucket != home) bucket.find(term) else null;
+            if (match) |e| {
                 c.pin(e);
                 c.counters.xorb_hits += 1;
                 if (e.pending != null and e.pending.?.producer == b) {
@@ -417,7 +432,6 @@ const Batch = struct {
                     b.joined = true;
                 }
                 part.* = .{ .entry = e };
-                break;
             } else {
                 const size = charge(term);
                 while (c.counters.entries == c.options.max_entries or size > c.options.max_bytes - c.counters.bytes) {
@@ -430,9 +444,9 @@ const Batch = struct {
                 e.* = .{
                     .term = term,
                     .pending = part,
-                    .next_xorb = bucket_.xorbs,
+                    .next_xorb = bucket.xorbs,
                 };
-                bucket_.xorbs = e;
+                bucket.xorbs = e;
                 if (root) |id| e.attach(c, .{
                     .id = id,
                     .offset = offset,
@@ -573,9 +587,8 @@ pub fn tryConsumeOpened(
     const n = @import("xorb.zig").decodeFrames(a, reader, term.range.start - base, term.range.end - base, null, &out, e.ends()) catch |err|
         return if (err == error.WriteFailed) error.SizeMismatch else err;
     if (n != data.len or out.end != data.len) return error.SizeMismatch;
-    var verifier = verify.Verifier.initWith(a, null, null);
+    var verifier: verify.Verifier = .{ .allocator = a, .chunks = chunks };
     defer verifier.deinit();
-    verifier.chunks = chunks;
     try verifier.finishWith(data, id);
     b.publish(&.{term}, id, n);
     try sink.writeAll(data);
@@ -654,13 +667,12 @@ pub fn borrowPlan(
     if (!try batch.reserve(terms, plan.file_hash, length)) return null;
     var misses: usize = 0;
     for (parts) |part| misses += @intFromBool(part.location != null);
-    var verifier = verify.Verifier.initWith(a, null, null);
-    defer verifier.deinit();
-    verifier.chunks = opts.chunks;
+    var check: ?verify.Verifier = if (plan.file_hash != null) .{ .allocator = a, .chunks = opts.chunks } else null;
+    defer if (check) |*v| v.deinit();
     const start = if (opts.chunks) |list| list.items.len else 0;
-    if (plan.file_hash != null and parts.len == 1 and misses == 1 and opts.window > 1 and
+    if (check != null and parts.len == 1 and misses == 1 and opts.window > 1 and
         length >= verify.parallel_threshold and parts[0].location.?.byte_range != null)
-        batch.verifier = &verifier;
+        batch.verifier = &check.?;
     if (misses != 0) {
         const source = if (plan.file_hash != null) opener.verified() else opener;
         try concurrent.runWorkers(a, c.io, @min(opts.window, misses), Batch.load, .{ &batch, source });
@@ -674,6 +686,7 @@ pub fn borrowPlan(
         }
     }
     if (plan.file_hash) |root| {
+        const verifier = &check.?;
         if (batch.verifier == null) for (parts, terms) |part, term| {
             const e = part.entry;
             const first = term.range.start - e.term.range.start;

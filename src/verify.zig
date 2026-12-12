@@ -17,12 +17,12 @@ pub const Verifier = struct {
     /// Allocator used for buffered chunk tails
     allocator: std.mem.Allocator,
     /// Chunker that walks the input in canonical or caller boundaries
-    chunker: chunker.Chunker,
+    chunker: chunker.Chunker = .init(),
     /// Merkle root of the chunks seen so far
     nodes: hashing.Aggregator = .{},
     chunks: ?*std.ArrayList(hashing.Node) = null,
     /// Optional writer that receives every forwarded byte
-    output: ?*std.Io.Writer,
+    output: ?*std.Io.Writer = null,
     interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
     /// First error raised inside the writer interface
     error_value: ?anyerror = null,

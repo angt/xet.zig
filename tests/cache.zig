@@ -529,3 +529,79 @@ test "a verified whole run and a split layout can share file offsets" {
     defer range.release();
     try std.testing.expectEqualStrings("aBBBBc", range.bytes);
 }
+
+test "packed chunks reuse covering runs and survive collisions and eviction" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var one = try s.plan(1, 2, "chunk");
+    defer one.deinit(a);
+    var whole = try s.plan(0, 3, "whole");
+    defer whole.deinit(a);
+    whole.file_hash = try fileId("aaaBBBBcc");
+    var other = try s.plan(2, 3, "other");
+    defer other.deinit(a);
+    other.terms[0].hash[31] ^= 1;
+    other.locations[0].hash = other.terms[0].hash;
+    var c = try Cache.init(a, io, .{ .max_entries = 2 });
+    defer c.deinit();
+
+    var buf: [4]u8 = undefined;
+    try read(&c, &s, &one, &buf);
+    try read(&c, &s, &one, &buf);
+    try std.testing.expectEqual(1, s.opens.load(.monotonic));
+    var full = (try c.borrowPlan(a, &whole, s.opener(), .{})).?;
+    defer full.release();
+    {
+        var sub = (try c.borrowPlan(a, &one, s.opener(), .{})).?;
+        defer sub.release();
+        try std.testing.expect(!sub.verified);
+        try std.testing.expectEqual(full.buffers()[0].ptr + 3, sub.buffers()[0].ptr);
+    }
+    try read(&c, &s, &other, buf[0..2]);
+    try read(&c, &s, &one, &buf);
+    try std.testing.expectEqualStrings("BBBB", &buf);
+    try std.testing.expectEqual(3, s.opens.load(.monotonic));
+    try std.testing.expectEqual(1, c.stats().evictions);
+}
+
+test "concurrent single reads and batch releases share pins under eviction pressure" {
+    const Worker = struct {
+        fn run(c: *Cache, s: *Source, plans: *const [3]xet.recon.Plan) !void {
+            for (0..256) |i| {
+                const plan = &plans[i % plans.len];
+                const id = plan.file_hash.?;
+                var r = try c.borrow(id, null) orelse
+                    try c.borrowPlan(a, plan, s.opener(), .{}) orelse continue;
+                defer r.release();
+                var views: [2]Cache.View = undefined;
+                const hits = try c.getPrefix(&.{ id, id }, &views);
+                try std.testing.expectEqual(2, hits.len);
+                if (i % 2 == 0) {
+                    Cache.View.releaseAll(hits);
+                } else {
+                    for (hits) |*v| v.release();
+                }
+                try std.testing.expectEqualStrings(Source.parts[i % plans.len], r.buffers()[0]);
+            }
+        }
+    };
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var plans: [3]xet.recon.Plan = undefined;
+    plans[0] = try s.plan(0, 1, "a");
+    defer plans[0].deinit(a);
+    plans[1] = try s.plan(1, 2, "b");
+    defer plans[1].deinit(a);
+    plans[2] = try s.plan(2, 3, "c");
+    defer plans[2].deinit(a);
+    for (&plans, 0..) |*plan, i| plan.file_hash = try fileId(Source.parts[i]);
+    var c = try Cache.init(a, io, .{ .max_entries = 2 });
+    defer c.deinit();
+    try xet.concurrent.runWorkers(a, io, 4, Worker.run, .{ &c, &s, &plans });
+    var last = try s.plan(0, 3, "all");
+    defer last.deinit(a);
+    var buf: [9]u8 = undefined;
+    try read(&c, &s, &last, &buf);
+    try std.testing.expectEqualStrings("aaaBBBBcc", &buf);
+    try std.testing.expect(c.stats().evictions != 0);
+}
