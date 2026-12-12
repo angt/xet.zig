@@ -285,7 +285,6 @@ fn openXorbPlan(allocator: std.mem.Allocator, tag: []const u8) !xet.store.Plan {
     return .{
         .file = .{ .hash = xet.hash.data(tag), .segments = segments, .verification = checks },
         .size = 6,
-        .xorb_count = 2,
     };
 }
 
@@ -1143,6 +1142,102 @@ fn compareMaxChunkEntryPoints(allocator: std.mem.Allocator) !MaxChunkComparison 
     try reconstructCapturedPackage(allocator, &result.packed_store, result.package.file_hash, data);
     try reconstructCapturedPackage(allocator, &result.streamed, result.result.file_hash, data);
     return result;
+}
+
+test "packed file records survive batch growth and resolve in order" {
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var packing = xet.store.Packing.init(a, destination.store(), destination.store(), .none);
+    defer packing.deinit();
+
+    for (0..2) |round| {
+        var ids: [128]xet.Hash = undefined;
+        for (&ids, 0..) |*id, i| {
+            var file = try packing.begin(.{ .compression = .none }, null);
+            defer file.deinit();
+            try file.writeLast(&.{ @intCast(round), @intCast(i) });
+            id.* = (try packing.endFile(&file)).file_hash;
+        }
+        try packing.seal();
+        try packing.publish();
+        const reader = try xet.shard.Reader.init(destination.objects.items[round * 2 + 1].data);
+        for (ids, 0..) |id, i| {
+            const file = (try reader.findFile(id)).?;
+            const segment = try file.segment(0);
+            try std.testing.expectEqual(destination.objects.items[round * 2].hash, segment.xorb_hash);
+            try std.testing.expectEqual(i, segment.chunk_index_start);
+            const hash = xet.hash.data(&.{ @intCast(round), @intCast(i) });
+            try std.testing.expectEqual(xet.hash.verification(&.{hash}), try file.verification(0));
+        }
+        packing.nextBatch();
+    }
+}
+
+test "an open Xorb can surround a stored run" {
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var index = xet.dedup.SessionIndex.init(a);
+    defer index.deinit();
+    var fixed = try xet.chunker.Fixed.init(1);
+    var file = try xet.store.Publisher.init(a, destination.store(), .{
+        .strategy = fixed.strategy(),
+        .dedup_source = index.source(),
+    });
+    defer file.deinit();
+
+    const stored = xet.hash.data("stored");
+    try file.write("aa");
+    try file.reuse(stored, 7, &.{.{ .hash = xet.hash.data("b"), .size = 1 }});
+    try file.write("c");
+    var plan = try file.finishPlan();
+    defer plan.deinit(a);
+    try std.testing.expectEqual(1, plan.new_xorbs.len);
+    const open = plan.new_xorbs[0].hash;
+    try std.testing.expectEqual(4, plan.file.segments.len);
+    for (plan.file.segments, [_]xet.Hash{ open, open, stored, open }, [_]u32{ 0, 0, 7, 1 }) |segment, hash, start| {
+        try std.testing.expectEqual(hash, segment.xorb_hash);
+        try std.testing.expectEqual(start, segment.chunk_index_start);
+    }
+}
+
+test "incremental dedup bounds copied bytes and releases the input after each write" {
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var index = xet.dedup.SessionIndex.init(a);
+    defer index.deinit();
+    var file = try xet.store.Publisher.init(a, destination.store(), .{
+        .dedup_source = index.source(),
+    });
+    defer file.deinit();
+    const buf = try a.alloc(u8, 128 * 1024);
+    defer a.free(buf);
+    var expected: xet.hash.Aggregator = .{};
+    for (0..70) |i| {
+        @memset(buf, @intCast(i));
+        try expected.add(.{ .hash = xet.hash.data(buf), .size = buf.len });
+        try file.write(buf[0..32000]);
+        try file.write(buf[32000..]);
+        @memset(buf, 0xff);
+        try std.testing.expect(file.pending_bytes <= 1024 * 1024);
+    }
+    var plan = try file.finishPlan();
+    defer plan.deinit(a);
+    try std.testing.expectEqual(0, file.pending_bytes);
+    try std.testing.expectEqual(try expected.fileHash(), plan.file.hash);
+    var count: usize = 0;
+    for (destination.objects.items, plan.new_xorbs) |stored, object| {
+        var decoded = try xet.xorb.decodeRange(a, stored.data, 0, @intCast(object.chunks.len));
+        defer decoded.deinit(a);
+        for (0..object.chunks.len) |i| {
+            const bytes = decoded.bytes[i * buf.len ..][0..buf.len];
+            try std.testing.expect(std.mem.allEqual(u8, bytes, @intCast(count)));
+            count += 1;
+        }
+    }
+    try std.testing.expectEqual(70, count);
 }
 
 test "a flush resolves only the segment the open Xorb owns" {

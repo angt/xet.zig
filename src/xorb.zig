@@ -69,10 +69,8 @@ fn getU24(input: []const u8) usize {
     return std.mem.readInt(u24, input[0..3], .little);
 }
 
-fn putU32(output: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
-    var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &bytes, value, .little);
-    try output.appendSlice(allocator, &bytes);
+fn putU32(output: *std.ArrayList(u8), value: u32) void {
+    std.mem.writeInt(u32, output.addManyAsSliceAssumeCapacity(4)[0..4], value, .little);
 }
 
 fn shuffle4(comptime pack: bool, input: []const u8, output: []u8) void {
@@ -156,8 +154,6 @@ pub const Serializer = struct {
     output: std.ArrayList(u8) = .empty,
     /// Per-chunk byte ranges
     chunks: std.ArrayList(shard.Chunk) = .empty,
-    /// Per-chunk hash and size
-    nodes: std.ArrayList(hashing.Node) = .empty,
     /// End offset of each encoded chunk
     packed_boundaries: std.ArrayList(u32) = .empty,
     /// Total decoded size of the chunks added so far
@@ -176,7 +172,6 @@ pub const Serializer = struct {
     pub fn deinit(self: *Serializer, allocator: std.mem.Allocator) void {
         self.output.deinit(allocator);
         self.chunks.deinit(allocator);
-        self.nodes.deinit(allocator);
         self.packed_boundaries.deinit(allocator);
         if (self.scratch) |scratch| allocator.destroy(scratch);
         self.transformed.deinit(allocator);
@@ -195,16 +190,13 @@ pub const Serializer = struct {
 
         const output_length = self.output.items.len;
         const chunk_count = self.chunks.items.len;
-        const node_count = self.nodes.items.len;
         errdefer self.output.shrinkRetainingCapacity(output_length);
         errdefer self.chunks.shrinkRetainingCapacity(chunk_count);
-        errdefer self.nodes.shrinkRetainingCapacity(node_count);
         try self.chunks.append(allocator, .{
             .hash = chunk.hash,
             .byte_range_start = @intCast(self.raw_size),
             .unpacked_segment_bytes = @intCast(chunk.data.len),
         });
-        try self.nodes.append(allocator, .{ .hash = chunk.hash, .size = chunk.data.len });
         const codec = if (chunk.data.len <= lz4.overhead) .none else self.compression;
         if (codec != .none and self.scratch == null) {
             self.scratch = try allocator.create(lz4.Scratch);
@@ -226,42 +218,39 @@ pub const Serializer = struct {
     pub fn finish(self: *Serializer, allocator: std.mem.Allocator) !Serialized {
         const chunk_count = self.chunks.items.len;
         if (chunk_count == 0) return error.InvalidRange;
-        const object_hash = try hashing.xorb(allocator, self.nodes.items);
+        const nodes = try allocator.alloc(hashing.Node, chunk_count);
+        errdefer allocator.free(nodes);
+        for (nodes, self.chunks.items) |*node, chunk| {
+            node.* = .{ .hash = chunk.hash, .size = chunk.unpacked_segment_bytes };
+        }
+        const object_hash = try hashing.xorb(allocator, nodes);
         const body_length = self.output.items.len;
         errdefer self.output.shrinkRetainingCapacity(body_length);
-        try self.output.appendSlice(allocator, "XETBLOB");
-        try self.output.append(allocator, 1);
-        try self.output.appendSlice(allocator, &object_hash);
-        try self.output.appendSlice(allocator, "XBLBHSH");
-        try self.output.append(allocator, 0);
-        try putU32(&self.output, allocator, @intCast(chunk_count));
-        for (self.nodes.items) |node| try self.output.appendSlice(allocator, &node.hash);
-        try self.output.appendSlice(allocator, "XBLBBND");
-        try self.output.append(allocator, 1);
-        try putU32(&self.output, allocator, @intCast(chunk_count));
-        for (self.packed_boundaries.items) |boundary| try putU32(&self.output, allocator, boundary);
-        for (self.chunks.items) |entry| try putU32(
-            &self.output,
-            allocator,
-            entry.byte_range_start + entry.unpacked_segment_bytes,
-        );
-        try putU32(&self.output, allocator, @intCast(chunk_count));
-        try putU32(&self.output, allocator, @intCast(52 + 40 * chunk_count));
-        try putU32(&self.output, allocator, @intCast(40 + 8 * chunk_count));
-        try self.output.appendNTimes(allocator, 0, 16);
         const info_length = footerLength(chunk_count);
-        if (self.output.items.len - body_length != info_length) return error.InvalidXorb;
-        try putU32(&self.output, allocator, info_length);
+        const out = &self.output;
+        try out.ensureUnusedCapacity(allocator, info_length + 4);
+        out.appendSliceAssumeCapacity("XETBLOB\x01");
+        out.appendSliceAssumeCapacity(&object_hash);
+        out.appendSliceAssumeCapacity("XBLBHSH\x00");
+        putU32(out, @intCast(chunk_count));
+        for (nodes) |node| out.appendSliceAssumeCapacity(&node.hash);
+        out.appendSliceAssumeCapacity("XBLBBND\x01");
+        putU32(out, @intCast(chunk_count));
+        for (self.packed_boundaries.items) |boundary| putU32(out, boundary);
+        for (self.chunks.items) |entry| putU32(out, entry.byte_range_start + entry.unpacked_segment_bytes);
+        putU32(out, @intCast(chunk_count));
+        putU32(out, @intCast(52 + 40 * chunk_count));
+        putU32(out, @intCast(40 + 8 * chunk_count));
+        @memset(out.addManyAsSliceAssumeCapacity(16), 0);
+        std.debug.assert(out.items.len - body_length == info_length);
+        putU32(out, info_length);
 
         const chunks = try allocator.dupe(shard.Chunk, self.chunks.items);
         errdefer allocator.free(chunks);
-        const nodes = try allocator.dupe(hashing.Node, self.nodes.items);
-        errdefer allocator.free(nodes);
         const bytes = try self.output.toOwnedSlice(allocator);
 
         const raw_size = self.raw_size;
         self.chunks.clearRetainingCapacity();
-        self.nodes.clearRetainingCapacity();
         self.packed_boundaries.clearRetainingCapacity();
         self.raw_size = 0;
         return .{
@@ -767,7 +756,6 @@ test "incremental serialization is identical and retryable after allocation fail
                 );
                 try std.testing.expectEqual(@as(usize, 0), serializer.output.items.len);
                 try std.testing.expectEqual(@as(usize, 0), serializer.chunks.items.len);
-                try std.testing.expectEqual(@as(usize, 0), serializer.nodes.items.len);
                 tracker.fail_at = null;
                 try serializer.add(tracker.allocator(), chunk);
             } else {
@@ -782,7 +770,6 @@ test "incremental serialization is identical and retryable after allocation fail
                     serializer.output.items,
                 );
                 try std.testing.expectEqual(@as(usize, 1), serializer.chunks.items.len);
-                try std.testing.expectEqual(@as(usize, 1), serializer.nodes.items.len);
                 try std.testing.expectEqual(@as(usize, 1), serializer.packed_boundaries.items.len);
                 try std.testing.expectEqual(@as(u64, input.len), serializer.raw_size);
                 tracker.fail_at = null;

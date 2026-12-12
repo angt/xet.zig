@@ -110,6 +110,11 @@ in place and provide `write`, `reuse`, `finish` and a standard writer in
 `interface`. Check `file.err` after a writer failure and release the file
 with `file.deinit()`. Wait for publication before updating bucket paths.
 
+Deduplication looks ahead up to 64 chunks. Incremental writes retain at most
+1 MiB of copied chunks for lookup, so a long stored run may take several
+queries. Contiguous chunks can borrow the input until the call returns.
+The chunker, open Xorb, queued operations and index use separate storage.
+
 Call `flushBatch()` between files to publish each batch and release its file
 plans. A flushed batch is visible immediately and survives a later failure. The
 session keeps its chunk index and ordered results across flushes.
@@ -118,6 +123,8 @@ Set `session.dedup_source` to an `xet.Upload.Source` to reuse a caller-owned
 index of chunks known to exist at the destination. The session checks its own
 index and shard hints first, then the caller index, then the remote probe policy.
 Keep the source alive throughout the session. Return null for a miss.
+Use the query allocator for temporary storage and the returned nodes only.
+Keep long-lived index data on your own allocator.
 
 ## Download a set of files
 

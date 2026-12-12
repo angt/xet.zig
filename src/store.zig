@@ -178,7 +178,6 @@ pub const XorbWriter = struct {
     pub const Checkpoint = struct {
         output: usize = 0,
         chunks: usize = 0,
-        nodes: usize = 0,
         boundaries: usize = 0,
         raw_size: u64 = 0,
     };
@@ -230,7 +229,6 @@ pub const XorbWriter = struct {
         return .{
             .output = self.serializer.output.items.len,
             .chunks = self.serializer.chunks.items.len,
-            .nodes = self.serializer.nodes.items.len,
             .boundaries = self.serializer.packed_boundaries.items.len,
             .raw_size = self.serializer.raw_size,
         };
@@ -284,7 +282,6 @@ pub const XorbWriter = struct {
         const point = self.marked;
         self.serializer.output.shrinkRetainingCapacity(point.output);
         self.serializer.chunks.shrinkRetainingCapacity(point.chunks);
-        self.serializer.nodes.shrinkRetainingCapacity(point.nodes);
         self.serializer.packed_boundaries.shrinkRetainingCapacity(point.boundaries);
         self.serializer.raw_size = point.raw_size;
         if (!keep_stored) {
@@ -755,12 +752,12 @@ pub const Plan = struct {
     origin: ?*const XorbWriter = null,
     /// The file record
     file: shard.File = .{ .hash = hashing.zero, .segments = &.{} },
+    /// Single-segment records held in the batch pool
+    pooled: bool = false,
     /// Xorb metadata this file created
     new_xorbs: []shard.Xorb = &.{},
     /// File size in bytes
     size: u64 = 0,
-    /// Number of segments in the file
-    xorb_count: u64 = 0,
 
     /// Wraps a file record and the Xorbs it created
     pub fn fromFile(file: shard.File, new_xorbs: []shard.Xorb, size: u64) Plan {
@@ -768,32 +765,35 @@ pub const Plan = struct {
             .file = file,
             .new_xorbs = new_xorbs,
             .size = size,
-            .xorb_count = file.segments.len,
         };
     }
 
     /// Releases the file record and the new Xorb metadata
     pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
-        freeDecodedFile(allocator, self.file);
+        if (!self.pooled) freeDecodedFile(allocator, self.file);
         for (self.new_xorbs) |object| allocator.free(object.chunks);
         allocator.free(self.new_xorbs);
         self.* = undefined;
     }
 
+    fn result(self: *const Plan) PublishResult {
+        return .{
+            .file_hash = self.file.hash,
+            .size = self.size,
+            .xorb_count = self.file.segments.len,
+        };
+    }
+
     /// Publishes the plan and returns what it reports
     /// Consumes the plan metadata, even on failure
     pub fn publish(self: *Plan, allocator: std.mem.Allocator, destination: Store) !PublishResult {
-        const result = PublishResult{
-            .file_hash = self.file.hash,
-            .size = self.size,
-            .xorb_count = self.xorb_count,
-        };
+        const info = self.result();
         defer self.deinit(allocator);
         var batch = BatchPublisher.init(allocator, destination);
         defer batch.deinit();
         try batch.append(self);
         try batch.finish();
-        return result;
+        return info;
     }
 };
 
@@ -966,8 +966,18 @@ pub const Packing = struct {
     writer: XorbWriter,
     /// Metadata of the files accepted so far
     batch: BatchPublisher,
+    /// Single-segment records stay at stable addresses until publication
+    records: std.heap.MemoryPool(Record) = .empty,
+    /// First segment and verification buffers reused by the next file
+    segments: std.ArrayList(shard.Segment) = .empty,
+    checks: std.ArrayList(hashing.Hash) = .empty,
     /// Files whose segments still await the open Xorb
     files_in_tail: usize = 0,
+
+    const Record = struct {
+        segment: [1]shard.Segment,
+        check: [1]hashing.Hash,
+    };
 
     /// Creates a packer over a data store and a metadata store
     pub fn init(
@@ -985,6 +995,9 @@ pub const Packing = struct {
 
     /// Releases the batch and the writer
     pub fn deinit(self: *Packing) void {
+        self.segments.deinit(self.batch.allocator);
+        self.checks.deinit(self.batch.allocator);
+        self.records.deinit(self.batch.allocator);
         self.batch.deinit();
         self.writer.deinit();
     }
@@ -1012,6 +1025,10 @@ pub const Packing = struct {
         opts.xorb_writer = &self.writer;
         self.writer.flush_listener = .{ .context = self, .callback = resolve };
         try file.initInto(self.batch.allocator, self.writer.destination, opts);
+        file.segments = self.segments;
+        file.checks = self.checks;
+        self.segments = .empty;
+        self.checks = .empty;
     }
 
     /// Finishes one file and adds its plan to the batch
@@ -1019,14 +1036,22 @@ pub const Packing = struct {
         if (file.shared_writer != &self.writer) return error.WrongWriter;
         var plan = try file.finishPlan();
         errdefer plan.deinit(self.batch.allocator);
-        const result = PublishResult{
-            .file_hash = plan.file.hash,
-            .size = plan.size,
-            .xorb_count = plan.xorb_count,
-        };
-        try self.batch.append(&plan);
+        const result = plan.result();
+        if (plan.file.segments.len == 1 and self.batch.plans.items.len != 0 and self.segments.capacity == 0) {
+            const record = try self.records.create(self.batch.allocator);
+            errdefer self.records.destroy(record);
+            record.* = .{ .segment = .{plan.file.segments[0]}, .check = .{plan.file.verification[0]} };
+            self.segments = .fromOwnedSlice(@constCast(plan.file.segments));
+            self.checks = .fromOwnedSlice(@constCast(plan.file.verification));
+            self.segments.clearRetainingCapacity();
+            self.checks.clearRetainingCapacity();
+            plan.file.segments = &record.segment;
+            plan.file.verification = &record.check;
+            plan.pooled = true;
+            try self.batch.append(&plan);
+        } else try self.batch.append(&plan);
         try file.acceptPlan();
-        if (file.awaiting.items.len != 0) self.files_in_tail += 1;
+        if (file.first_unresolved != null) self.files_in_tail += 1;
         return result;
     }
 
@@ -1047,6 +1072,7 @@ pub const Packing = struct {
         const next = BatchPublisher.init(self.batch.allocator, self.batch.destination);
         self.batch.deinit();
         self.batch = next;
+        _ = self.records.reset(self.batch.allocator, .free_all);
         self.writer.clearXorbs();
         self.files_in_tail = 0;
     }
@@ -1060,6 +1086,9 @@ pub const Packing = struct {
 
 /// Most chunks one publisher buffers while waiting for a dedup answer
 pub const dedup_window = 64;
+
+/// Only chunks that must outlive a write count against this limit.
+const dedup_buffer_size = 1024 * 1024;
 
 /// Packs one file into a Xorb and its shard record
 /// Buffers the file metadata, its chunker and up to `dedup_window` dedup chunks
@@ -1101,14 +1130,14 @@ pub const Publisher = struct {
     open_index: ?usize = null,
     /// Segment that repeated chunks still extend
     held_index: ?usize = null,
-    /// Segments whose Xorb hash stays unknown until the open Xorb closes
-    awaiting: std.ArrayList(usize) = .empty,
+    /// First segment waiting for the open Xorb. Stored runs may follow it.
+    first_unresolved: ?usize = null,
     /// Segments inspected while closing a Xorb
     resolve_visits: usize = 0,
     /// Verification hash of the segment being filled
     segment_verification: std.crypto.hash.Blake3 = undefined,
     /// Chunks of the file, used for the file ID
-    file_nodes: hashing.Aggregator = .{},
+    file_nodes: hashing.Aggregator = undefined,
     /// Whole-file SHA-256 of the bytes written
     file_sha256: std.crypto.hash.sha2.Sha256 = .init(.{}),
     /// Segments in file order
@@ -1117,8 +1146,6 @@ pub const Publisher = struct {
     checks: std.ArrayList(hashing.Hash) = .empty,
     /// File size in bytes
     size: u64 = 0,
-    /// Number of segments
-    xorb_count: u64 = 0,
     /// True once the plan has been built
     finished: bool = false,
     /// True once the file is terminal
@@ -1132,7 +1159,9 @@ pub const Publisher = struct {
     /// Chunks waiting for a dedup answer
     pending_chunks: [dedup_window]chunker.Chunk = undefined,
     /// True when a waiting chunk borrows the caller's buffer
-    pending_borrowed: [dedup_window]bool = @splat(false),
+    pending_borrowed: [dedup_window]bool = undefined,
+    /// Bytes copied across writes for deduplication
+    pending_bytes: usize = 0,
     /// Oldest waiting chunk
     pending_head: usize = 0,
     /// Number of waiting chunks
@@ -1164,6 +1193,7 @@ pub const Publisher = struct {
             .has_complete_sha256 = opts.sha256,
             .chunker = chunker.Chunker.init(),
         };
+        publisher.file_nodes.reset();
         if (opts.xorb_writer) |writer| {
             publisher.publisher_gen = try writer.claimPublisher();
             publisher.claimed = true;
@@ -1194,7 +1224,6 @@ pub const Publisher = struct {
         }
         self.segments.deinit(self.allocator);
         self.checks.deinit(self.allocator);
-        self.awaiting.deinit(self.allocator);
         self.dropPending(self.pending_len);
     }
 
@@ -1471,7 +1500,6 @@ pub const Publisher = struct {
             },
             .new_xorbs = xorbs,
             .size = self.size,
-            .xorb_count = self.xorb_count,
         };
         self.plan_ready = true;
         return plan;
@@ -1592,7 +1620,6 @@ pub const Publisher = struct {
             });
             self.beginSegment();
             self.reuse_index = self.segments.items.len - 1;
-            self.xorb_count += 1;
         }
         const last = self.reuse_index.?;
         self.size += byte_total;
@@ -1642,12 +1669,17 @@ pub const Publisher = struct {
 
     fn queueChunk(self: *Publisher, chunk: chunker.Chunk, borrow: bool) !void {
         const source = self.opts.dedup_source orelse return self.addNew(chunk);
-        if (self.pending_len == dedup_window) try self.processOne(source);
+        while (self.pending_len == dedup_window or
+            (!borrow and self.pending_bytes + chunk.data.len > dedup_buffer_size))
+        {
+            try self.processOne(source);
+        }
         const index = (self.pending_head + self.pending_len) % dedup_window;
         self.pending_chunks[index] = .{
             .data = if (borrow) chunk.data else try self.allocator.dupe(u8, chunk.data),
             .hash = chunk.hash,
         };
+        if (!borrow) self.pending_bytes += chunk.data.len;
         self.pending_borrowed[index] = borrow;
         self.pending_len += 1;
     }
@@ -1655,7 +1687,11 @@ pub const Publisher = struct {
     fn dropPending(self: *Publisher, count: usize) void {
         for (0..count) |index| {
             const slot = (self.pending_head + index) % dedup_window;
-            if (!self.pending_borrowed[slot]) self.allocator.free(self.pending_chunks[slot].data);
+            if (!self.pending_borrowed[slot]) {
+                const bytes = self.pending_chunks[slot].data;
+                self.pending_bytes -= bytes.len;
+                self.allocator.free(bytes);
+            }
         }
         self.pending_head = (self.pending_head + count) % dedup_window;
         self.pending_len -= count;
@@ -1671,9 +1707,12 @@ pub const Publisher = struct {
         for (0..self.pending_len) |index| {
             hashes[index] = self.pending_chunks[(self.pending_head + index) % dedup_window].hash;
         }
-        if (try source.query(self.allocator, hashes[0..self.pending_len])) |found| {
+        var node: hashing.Node = undefined;
+        var scratch = std.heap.BufferFirstAllocator.init(std.mem.asBytes(&node), self.allocator);
+        const allocator = scratch.allocator();
+        if (try source.query(allocator, hashes[0..self.pending_len])) |found| {
             var match = found;
-            defer match.deinit(self.allocator);
+            defer match.deinit(allocator);
             try self.requireLive();
             try self.validatePendingSizes(match.nodes);
             try self.appendReuse(match.xorb_hash, match.chunk_index_start, match.nodes);
@@ -1715,7 +1754,6 @@ pub const Publisher = struct {
             self.segments.items[index].chunk_index_end += 1;
         } else {
             try self.reserveReuseSegments(1);
-            try self.awaiting.ensureUnusedCapacity(self.allocator, 1);
             const index = self.segments.items.len;
             self.segments.appendAssumeCapacity(.{
                 .xorb_hash = hashing.zero,
@@ -1724,9 +1762,8 @@ pub const Publisher = struct {
                 .chunk_index_end = start + 1,
             });
             self.beginSegment();
-            self.awaiting.appendAssumeCapacity(index);
+            if (self.first_unresolved == null) self.first_unresolved = index;
             self.open_index = index;
-            self.xorb_count += 1;
         }
         self.segment_verification.update(&chunk.hash);
         try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
@@ -1745,10 +1782,8 @@ pub const Publisher = struct {
                 return self.referenceHold(index, chunk, position);
         }
         try self.reserveReuseSegments(1);
-        try self.awaiting.ensureUnusedCapacity(self.allocator, 1);
         self.resetReuse();
         try self.referenceHold(self.segments.items.len, chunk, position);
-        self.xorb_count += 1;
     }
 
     /// `index` is either the open segment or a segment about to be appended
@@ -1773,7 +1808,7 @@ pub const Publisher = struct {
                 .chunk_index_end = position,
             });
             self.beginSegment();
-            self.awaiting.appendAssumeCapacity(index);
+            if (self.first_unresolved == null) self.first_unresolved = index;
             self.open_index = null;
         }
         self.size = size;
@@ -1792,11 +1827,12 @@ pub const Publisher = struct {
         if (writer.count() == 0) return;
         const hash = try writer.flushActive();
         try self.requireLive();
-        for (self.awaiting.items) |index| {
+        const first = self.first_unresolved orelse return;
+        for (self.segments.items[first..]) |*segment| {
             self.resolve_visits += 1;
-            self.segments.items[index].xorb_hash = hash;
+            if (hashing.eql(segment.xorb_hash, hashing.zero)) segment.xorb_hash = hash;
         }
-        self.awaiting.clearRetainingCapacity();
+        self.first_unresolved = null;
     }
 };
 
@@ -2193,7 +2229,6 @@ fn exerciseReuseAllocationFailure(comptime failure: ReuseAllocationFailure) !voi
             plan.file.verification[segment_count],
         );
         try std.testing.expectEqual(@as(u64, @intCast(segment_count + 1)) * 3, plan.size);
-        try std.testing.expectEqual(@as(u64, segment_count + 1), plan.xorb_count);
         try std.testing.expectEqual(@as(usize, 0), plan.new_xorbs.len);
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
@@ -2299,7 +2334,6 @@ test "reuse rejects file size overflow without mutation" {
 
     try std.testing.expectError(error.FileTooLarge, publisher.reuse(object_hash, 1, &.{node}));
     try std.testing.expectEqual(std.math.maxInt(u64) - 2, publisher.size);
-    try std.testing.expectEqual(@as(u64, 1), publisher.xorb_count);
     try std.testing.expectEqual(@as(usize, 1), publisher.segments.items.len);
     try std.testing.expectEqual(before, publisher.segments.items[0]);
 }
@@ -2310,7 +2344,6 @@ fn checkReusePendingOverflow(
 ) !void {
     publisher.size = std.math.maxInt(u64) - 4;
     const size_before = publisher.size;
-    const xorb_count_before = publisher.xorb_count;
     const puts_before = destination.puts;
     const segment_count_before = publisher.segments.items.len;
     const pending_len_before = publisher.pending_len;
@@ -2337,7 +2370,6 @@ fn checkReusePendingOverflow(
         &.{node},
     ));
     try std.testing.expectEqual(size_before, publisher.size);
-    try std.testing.expectEqual(xorb_count_before, publisher.xorb_count);
     try std.testing.expectEqual(puts_before, destination.puts);
     try std.testing.expectEqual(segment_count_before, publisher.segments.items.len);
     try std.testing.expectEqual(pending_len_before, publisher.pending_len);

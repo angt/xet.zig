@@ -35,6 +35,8 @@ pub const Source = struct {
     /// Caller state passed to `query_fn`
     context: *anyopaque,
     /// Finds a match for the given chunk hashes
+    /// Use the supplied allocator only for scratch and the returned nodes.
+    /// The caller may discard it as soon as the match is consumed.
     query_fn: *const fn (
         context: *anyopaque,
         allocator: std.mem.Allocator,

@@ -1297,7 +1297,7 @@ const GlobalDedup = struct {
             if (try source.query(allocator, hashes)) |match| return match;
         }
         if (!allow_remote) return null;
-        const bytes = self.fetch(allocator, hashes[0]) catch |err| switch (err) {
+        const bytes = self.fetch(hashes[0]) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,
         };
@@ -1320,7 +1320,7 @@ const GlobalDedup = struct {
         };
     }
 
-    fn fetch(self: *GlobalDedup, allocator: std.mem.Allocator, hash: hashing.Hash) !?[]u8 {
+    fn fetch(self: *GlobalDedup, hash: hashing.Hash) !?[]u8 {
         if (self.missed_remote.contains(hash)) return null;
         const hex = hashing.toHex(hash);
         const target = try self.client.url("/v1/chunks/default-merkledb/{s}", .{hex});
@@ -1334,7 +1334,7 @@ const GlobalDedup = struct {
             return null;
         }
         if (response.head.status != .ok) return statusError(response.head.status);
-        return try Client.readResponse(allocator, &response, 80 * 1024 * 1024);
+        return try Client.readResponse(self.index.allocator, &response, 80 * 1024 * 1024);
     }
 };
 
@@ -1978,12 +1978,12 @@ test "GlobalDedup caches remote misses but retries errors for the same hash" {
 
     const missed_hash = hashing.data("missed");
     const failed_hash = hashing.data("failed");
-    try std.testing.expect((try global.fetch(allocator, missed_hash)) == null);
+    try std.testing.expect((try global.fetch(missed_hash)) == null);
     try std.testing.expect(global.missed_remote.contains(missed_hash));
-    try std.testing.expect((try global.fetch(allocator, missed_hash)) == null);
-    try std.testing.expectError(error.ServerError, global.fetch(allocator, failed_hash));
+    try std.testing.expect((try global.fetch(missed_hash)) == null);
+    try std.testing.expectError(error.ServerError, global.fetch(failed_hash));
     try std.testing.expect(!global.missed_remote.contains(failed_hash));
-    try std.testing.expectError(error.ServerError, global.fetch(allocator, failed_hash));
+    try std.testing.expectError(error.ServerError, global.fetch(failed_hash));
     try server.finish();
     try std.testing.expectEqual(@as(usize, 3), server.exchanges.items.len);
 }

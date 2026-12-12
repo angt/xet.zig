@@ -201,6 +201,13 @@ pub const Aggregator = struct {
 
     const max_levels = 32;
 
+    /// Starts an empty tree without clearing unused node storage.
+    pub fn reset(self: *Aggregator) void {
+        self.lengths = @splat(0);
+        self.leaves = 0;
+        self.size = 0;
+    }
+
     /// Adds one chunk node and merges levels as they fill up
     /// Returns `error.TooManyChunks` when the tree would grow past its depth
     pub fn add(self: *Aggregator, node: Node) !void {
