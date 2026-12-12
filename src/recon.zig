@@ -2,6 +2,7 @@
 //! The caller supplies an `Opener` that turns a term into a byte stream
 
 const std = @import("std");
+const module = @This();
 const chunker = @import("chunker.zig");
 const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
@@ -479,12 +480,41 @@ pub const ExpectedChunk = xorb.ExpectedChunk;
 
 /// A whole-file plan built from one shard, with its expected chunks
 pub const ShardPlan = struct {
+    pub const Index = module.Index;
+    pub const fromShard = planFromShard;
+    const File = @import("delta.zig").Cursor;
+
     /// File size in bytes
     size: u64,
     /// Where to read the file from
     plan: Plan,
     /// Chunks the file must decode to
-    chunks: []ExpectedChunk,
+    chunks: []const ExpectedChunk,
+
+    /// Plan verified copies and fetches while borrowing this manifest.
+    pub fn cursor(self: *const ShardPlan, allocator: std.mem.Allocator, base: ?File.Base) !File {
+        return File.init(allocator, &self.plan, self.chunks, base);
+    }
+
+    /// Borrow the destination placements in file order. Reuse only at a store that has the Xorbs.
+    pub fn runs(self: *const ShardPlan) Runs {
+        return .{ .terms = self.plan.terms, .chunks = self.chunks };
+    }
+
+    pub const Runs = struct {
+        terms: []const Term,
+        chunks: []const ExpectedChunk,
+
+        pub fn next(self: *Runs) ?@import("store.zig").ReferenceOperation {
+            if (self.terms.len == 0) return null;
+            const term = self.terms[0];
+            const n = term.range.end - term.range.start;
+            const nodes = self.chunks[0..n];
+            self.terms = self.terms[1..];
+            self.chunks = self.chunks[n..];
+            return .{ .xorb_hash = term.hash, .chunk_index_start = term.range.start, .nodes = nodes };
+        }
+    };
 
     /// Releases the plan and the expected chunks
     pub fn deinit(self: *ShardPlan, allocator: std.mem.Allocator) void {

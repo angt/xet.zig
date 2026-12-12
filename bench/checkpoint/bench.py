@@ -159,6 +159,7 @@ def main():
     ap.add_argument("--tensors", type=positive, default=64, help="tensors per generated shard")
     ap.add_argument("--tensor-kib", type=positive, default=256)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--readers", type=positive, help="only run simultaneous independent 4 KiB reads")
     ap.add_argument("--jobs", type=positive, default=2, help="concurrent whole-file fills")
     ap.add_argument("--range-jobs", type=positive, default=4, help="concurrent batched ranges")
     ap.add_argument("--batch-tensors", type=positive, default=64)
@@ -186,6 +187,8 @@ def main():
     if args.delay_ms < 0:
         ap.error("delay must be nonnegative")
     measured_files = args.files or args.hf_home
+    if measured_files and args.readers:
+        ap.error("--readers requires the loopback CAS")
     if not measured_files and not args.lib:
         ap.error("supply --lib or use zig build bench-checkpoint")
     if not measured_files and (args.scenarios or args.max_shards):
@@ -203,6 +206,7 @@ def main():
             dir=str(root),
             seed=args.seed,
             jobs=args.jobs,
+            readers=args.readers,
             range_jobs=args.range_jobs,
             batch_tensors=args.batch_tensors,
             batch_bytes=args.batch_mib * MIB,
@@ -269,12 +273,22 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         entries, paths = checkpoint_files(root, args)
+        if args.readers:
+            entries, paths = entries[:1], paths[:1]
+            if entries[0]["size"] <= 4096:
+                ap.error("--readers needs a file larger than 4 KiB")
+            with paths[0].open("rb") as file:
+                entries[0]["page_crc"] = zlib.crc32(file.read(4096))
         originals = [dict(e, path=str(p.resolve())) for e, p in zip(entries, paths, strict=True)]
         with seeded_cas(root, paths, entries, args.delay_ms) as server:
             for trial in range(1, args.rounds + 1):
+                engines = ("zig", "xet-core" if args.core_lib else "hf_xet")
+                if args.readers:
+                    for engine in engines if trial % 2 else reversed(engines):
+                        run(engine, "shared-page", entries, root, trial, server)
+                    continue
                 for mode in ("read-full", "seq-read", "mmap-scatter"):
                     run("local", mode, originals, root, trial)
-                engines = ("zig", "xet-core" if args.core_lib else "hf_xet")
                 for engine in engines if trial % 2 else reversed(engines):
                     for mode in (
                         "read-full",

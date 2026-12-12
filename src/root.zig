@@ -5,8 +5,10 @@
 pub const Client = @import("http.zig").Client;
 /// Plans files and queues storage work for the caller to run
 pub const Upload = @import("upload.zig").Session;
-/// Produces the copy and fetch operations that rebuild one file
-pub const Download = @import("delta.zig").Cursor;
+/// Schedules byte ranges and shares in-flight reads between callers
+pub const Download = @import("download.zig");
+/// Owned file layout and checked chunks from a shard
+pub const Manifest = @import("recon.zig").ShardPlan;
 /// Destination for Xorbs and shards
 pub const Store = @import("store.zig").Store;
 /// Immutable image of verified files, indexed by binary Xet ID

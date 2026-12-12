@@ -25,7 +25,7 @@ const Case = enum {
 };
 
 const Index = struct {
-    nodes: []xet.hash.Node,
+    nodes: []const xet.hash.Node,
     object: xet.Hash,
     file_id: xet.Hash,
     by_hash: std.AutoHashMapUnmanaged(xet.Hash, u32),
@@ -59,7 +59,7 @@ fn seed(out: *Output, tmp: *const std.Io.File.Atomic, bytes: []const u8) !Index 
     var upload = xet.Upload.init(Temp, out.store(), .{});
     defer upload.deinit();
     errdefer out.abort();
-    const file = try upload.addFile(0, bytes, .{ .max_xorb_size = 64 * MiB });
+    const file = try upload.addBytes(0, bytes, .{ .max_xorb_size = 64 * MiB });
     try upload.close();
     try out.pump(&upload);
     try out.flush();
@@ -76,7 +76,7 @@ fn seed(out: *Output, tmp: *const std.Io.File.Atomic, bytes: []const u8) !Index 
     if (try reader.readPositionalAll(out.io, stored, 0) != stored.len) return error.IncompleteSeed;
     const split = stored.len - out.counts.shard_bytes;
     if (std.hash.Wyhash.hash(0, stored[0..split]) != checksum) return error.InvalidSeed;
-    var target = try xet.Download.fromShard(Temp, stored[split..], file.file_hash);
+    var target = try xet.Manifest.fromShard(Temp, stored[split..], file.file_hash);
     defer target.plan.deinit(Temp);
     errdefer Temp.free(target.chunks);
     if (target.plan.terms.len != 1 or target.plan.terms[0].range.start != 0 or target.chunks.len < 3) return error.InvalidFixture;
@@ -170,7 +170,7 @@ fn exercise(
                     const bytes = if (i % 100 == 0) &tiny else clean;
                     stats.inputs += 1;
                     stats.input += bytes.len;
-                    break :blk try upload.addFile(i, bytes, options);
+                    break :blk try upload.addBytes(i, bytes, options);
                 }
                 var file: xet.Upload.File = undefined;
                 try upload.beginFile(&file, i, options);
@@ -214,7 +214,7 @@ fn exercise(
                 };
                 stats.input += bytes.len;
                 stats.inputs += 1;
-                break :blk try upload.addFile(i, bytes, options);
+                break :blk try upload.addBytes(i, bytes, options);
             },
         };
         stats.files += 1;

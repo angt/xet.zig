@@ -4,6 +4,7 @@ const xet = @import("xet");
 pub const Context = struct {
     io: std.Io.Threaded,
     client: xet.Client,
+    reads: xet.Download,
 };
 
 const allocator = std.heap.smp_allocator;
@@ -16,10 +17,17 @@ export fn checkpoint_open(endpoint: [*:0]const u8) ?*Context {
         allocator.destroy(ctx);
         return null;
     };
+    ctx.reads = ctx.client.downloadSession(allocator, .{}) catch {
+        ctx.client.deinit();
+        ctx.io.deinit();
+        allocator.destroy(ctx);
+        return null;
+    };
     return ctx;
 }
 
 export fn checkpoint_close(ctx: *Context) void {
+    ctx.reads.deinit();
     ctx.client.deinit();
     ctx.io.deinit();
     allocator.destroy(ctx);
@@ -36,10 +44,12 @@ export fn checkpoint_read(
     if (start > size or len > size - start) return "InvalidRange";
     if (len == 0) return null;
     const id = xet.hash.fromHex(std.mem.span(hex)) catch |err| return @errorName(err).ptr;
+    if (len != size) {
+        ctx.reads.read(id, start, dest[0..len]) catch |err| return @errorName(err).ptr;
+        return null;
+    }
     var sink = std.Io.Writer.fixed(dest[0..len]);
-    const count = ctx.client.download(id, &sink, .{
-        .range = if (len == size) null else .{ .start = start, .end = start + len - 1 },
-    }) catch |err| return @errorName(err).ptr;
+    const count = ctx.client.download(id, &sink, .{}) catch |err| return @errorName(err).ptr;
     return if (count == len and sink.end == len) null else "ShortRead";
 }
 

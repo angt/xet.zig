@@ -156,7 +156,8 @@ fn captureUpload(
     var session = try client.uploadSession(allocator, .{ .compression = .none });
     defer session.deinit();
     if (mode == .streaming) {
-        var file = try session.beginFile();
+        var file: xet.Client.UploadSession.File = undefined;
+        try session.beginFile(&file);
         defer file.deinit();
         const splits = [_]usize{ 1, 3, 4093, 17, 65_535, 2 };
         var offset: usize = 0;
@@ -227,9 +228,10 @@ test "HTTP flushBatch publishes committed files and preserves all result IDs" {
     defer client.deinit();
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
-    try std.testing.expectError(error.FileAlreadyActive, session.flushBatch());
+    try std.testing.expectError(error.ActiveFile, session.flushBatch());
     try file.write("ABC");
     const first = try file.finish();
     try session.flushBatch();
@@ -284,7 +286,8 @@ test "multiple incremental files preserve result order and combined shard public
     const inputs = [_][]const u8{ "AAA", "BBB" };
     var returned: [inputs.len]xet.store.PublishResult = undefined;
     for (inputs, &returned) |input, *result| {
-        var file = try session.beginFile();
+        var file: xet.Client.UploadSession.File = undefined;
+        try session.beginFile(&file);
         defer file.deinit();
         for (input) |byte| try file.write(&.{byte});
         result.* = try file.finish();
@@ -333,7 +336,7 @@ test "UploadSession packs two files into one Xorb" {
     var session = try client.uploadSession(allocator, .{ .compression = .none });
     defer session.deinit();
     const inputs = [_][]const u8{ "first", "second" };
-    for (inputs) |input| try support.addBytes(&session, input);
+    for (inputs) |input| _ = try session.addBytes(input);
     try session.finish();
     try server.finish();
 
@@ -377,10 +380,12 @@ test "UploadSession discards an unfinished file before accepting another" {
     var session = try client.uploadSession(allocator, .{ .compression = .none });
     defer session.deinit();
 
-    var unfinished = try session.beginFile();
+    var unfinished: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&unfinished);
     try unfinished.write("discarded");
-    try std.testing.expectError(error.FileAlreadyActive, session.beginFile());
-    try std.testing.expectError(error.FileAlreadyActive, session.finish());
+    var rejected: xet.Client.UploadSession.File = undefined;
+    try std.testing.expectError(error.ActiveFile, session.beginFile(&rejected));
+    try std.testing.expectError(error.ActiveFile, session.finish());
     unfinished.deinit();
 
     try support.addBytes(&session, "AAA");
@@ -401,9 +406,10 @@ test "UploadFile rejects writes and finalization after completion" {
     defer client.deinit();
     var session = try client.uploadSession(allocator, .{ .compression = .none });
     defer session.deinit();
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
-    try file.write("AAA");
+    try file.interface.writeAll("AAA");
     const result = try file.finish();
     try std.testing.expectError(error.AlreadyFinished, file.write("more"));
     try std.testing.expectError(error.AlreadyFinished, file.finish());
@@ -428,7 +434,8 @@ test "UploadSession rejects new files and repeated completion after finishing" {
     try session.finish();
     try server.finish();
     try std.testing.expectEqual(@as(usize, 3), server.exchanges.items.len);
-    try std.testing.expectError(error.AlreadyFinished, session.beginFile());
+    var rejected: xet.Client.UploadSession.File = undefined;
+    try std.testing.expectError(error.AlreadyFinished, session.beginFile(&rejected));
     try std.testing.expectError(error.AlreadyFinished, session.finish());
 }
 
@@ -451,7 +458,8 @@ fn exerciseSessionAllocFailure(fail_at: ?usize) !usize {
             break :blk;
         };
         defer session.deinit();
-        var first_file = session.beginFile() catch |err| {
+        var first_file: xet.Client.UploadSession.File = undefined;
+        session.beginFile(&first_file) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             failed = true;
             break :blk;
@@ -474,7 +482,8 @@ fn exerciseSessionAllocFailure(fail_at: ?usize) !usize {
                 break :blk;
             };
         };
-        var second_file = session.beginFile() catch |err| {
+        var second_file: xet.Client.UploadSession.File = undefined;
+        session.beginFile(&second_file) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             failed = true;
             break :blk;
@@ -717,7 +726,8 @@ fn exerciseRetainedXorbAfterFailedFile(comptime fail_finish: bool) !void {
     });
     defer session.deinit();
     const block = @as([128 * 1024]u8, @splat(0));
-    var first = try session.beginFile();
+    var first: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&first);
     var retain_first = true;
     defer if (retain_first) first.deinit();
     for (0..65) |_| try first.write(&block);
@@ -729,7 +739,8 @@ fn exerciseRetainedXorbAfterFailedFile(comptime fail_finish: bool) !void {
     first.deinit();
     retain_first = false;
 
-    var second = try session.beginFile();
+    var second: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&second);
     defer second.deinit();
     try second.write(&block);
     const result = try second.finish();
@@ -776,13 +787,15 @@ test "UploadSession stops publishing after a flush loses a committed Xorb" {
     try std.testing.expectEqual(@as(usize, 1), server.exchanges.items.len);
 
     server.xorb_status = .internal_server_error;
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
     try file.write("beta");
     try std.testing.expectError(error.ServerError, file.finish());
     try std.testing.expectEqual(@as(usize, 3), server.exchanges.items.len);
 
-    try std.testing.expectError(error.OperationFailed, session.beginFile());
+    var rejected: xet.Client.UploadSession.File = undefined;
+    try std.testing.expectError(error.OperationFailed, session.beginFile(&rejected));
     try std.testing.expectError(error.OperationFailed, session.finish());
     try std.testing.expectEqual(@as(usize, 0), session.results().len);
 }
@@ -800,7 +813,8 @@ test "UploadSession allows a replacement after a failed file write" {
     var session = try client.uploadSession(tracker.allocator(), .{ .compression = .none });
     defer session.deinit();
 
-    var failed = try session.beginFile();
+    var failed: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&failed);
     defer failed.deinit();
     tracker.fail_at = tracker.allocation_count;
     try std.testing.expectError(error.OutOfMemory, failed.write("AAA"));
@@ -808,7 +822,8 @@ test "UploadSession allows a replacement after a failed file write" {
     try std.testing.expectError(error.WriteFailed, failed.write("AAA"));
     try std.testing.expectError(error.WriteFailed, failed.finish());
 
-    var replacement = try session.beginFile();
+    var replacement: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&replacement);
     defer replacement.deinit();
     try replacement.write("BBBCCC");
     const result = try replacement.finish();
@@ -825,7 +840,7 @@ test "UploadSession allows a replacement after a failed file write" {
 
 /// A strategy whose callbacks finish the session at a chosen point
 const Reentering = struct {
-    session: ?*xet.Client.Session = null,
+    session: ?*xet.Client.UploadSession = null,
     /// Runs from reset, which beginFile reaches before the publisher exists
     finish_on_reset: bool = false,
     /// Runs from the empty final boundary call that file.finish makes
@@ -872,7 +887,8 @@ test "a reset callback cannot finish the session under an active file" {
     defer session.deinit();
     state.session = &session;
 
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
     try file.write("AAA");
     const result = try file.finish();
@@ -899,7 +915,8 @@ test "a final boundary callback cannot finish the session under an active file" 
     defer session.deinit();
     state.session = &session;
 
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
     try file.write("AAA");
     const result = try file.finish();
@@ -923,14 +940,16 @@ test "deinitializing a stale failed handle preserves the replacement file" {
     var session = try client.uploadSession(tracker.allocator(), .{ .compression = .none });
     defer session.deinit();
 
-    var failed = try session.beginFile();
+    var failed: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&failed);
     var retain_failed = true;
     defer if (retain_failed) failed.deinit();
     tracker.fail_at = tracker.allocation_count;
     try std.testing.expectError(error.OutOfMemory, failed.write("AAA"));
     tracker.fail_at = null;
 
-    var replacement = try session.beginFile();
+    var replacement: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&replacement);
     defer replacement.deinit();
     try replacement.write("BBB");
     failed.deinit();
@@ -964,7 +983,8 @@ test "UploadSession failed file finalization retries as WriteFailed" {
     defer tracker.deinit();
     var session = try client.uploadSession(tracker.allocator(), .{ .compression = .none });
     defer session.deinit();
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
     try file.write("AAA");
 
@@ -991,7 +1011,8 @@ fn exerciseAbandonedFinish(offset: ?usize) !usize {
     defer session.deinit();
     try support.addBytes(&session, "alpha");
 
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     var retain = true;
     defer if (retain) file.deinit();
     try file.write("abandoned");

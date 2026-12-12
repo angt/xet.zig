@@ -4,6 +4,7 @@
 
 const constants = @import("constants.zig");
 const std = @import("std");
+const module = @This();
 const chunker = @import("chunker.zig");
 const hashing = @import("hash.zig");
 const recon = @import("recon.zig");
@@ -13,6 +14,8 @@ const storage = @import("store.zig");
 const stream = @import("stream.zig");
 const concurrent = @import("concurrent.zig");
 const dedup = @import("dedup.zig");
+const uploading = @import("upload.zig");
+const Download = @import("download.zig");
 const verify = @import("verify.zig");
 
 const transfer_buffer_size = stream.scratch_buffer_size;
@@ -36,7 +39,9 @@ pub const Error = error{
 /// Create it with `init` and release it with `deinit`
 pub const Client = struct {
     /// An upload session that can stream several files
-    pub const Session = UploadSession;
+    pub const UploadSession = module.UploadSession;
+    /// A shared range scheduler bound to this client.
+    pub const DownloadSession = Download;
     /// Options for one download
     pub const DownloadOptions = struct {
         /// Inclusive byte range to decode instead of the whole file
@@ -139,7 +144,7 @@ pub const Client = struct {
         self: *Client,
         allocator: std.mem.Allocator,
         opts: storage.PackOptions,
-    ) !UploadSession {
+    ) !Client.UploadSession {
         try opts.validate();
         var index = dedup.SessionIndex.init(allocator);
         errdefer index.deinit();
@@ -157,16 +162,16 @@ pub const Client = struct {
         };
     }
 
-    /// Reads `source` to the end and publishes the file
+    /// Reads `reader` to the end and publishes the file
     /// The Xorbs and the shard are stored before the call returns
     pub fn upload(
         self: *Client,
-        source: *std.Io.Reader,
+        reader: *std.Io.Reader,
         opts: storage.PackOptions,
     ) !storage.PublishResult {
         var session = try self.uploadSession(self.allocator, opts);
         defer session.deinit();
-        try session.addFile(source);
+        _ = try session.addFile(reader);
         try session.finish();
         return session.results()[0];
     }
@@ -187,98 +192,32 @@ pub const Client = struct {
         return self.downloadPlan(&plan, sink, opts);
     }
 
-    /// A nonempty or empty file range and its caller-owned destination.
-    pub const ReadRange = struct {
-        id: hashing.Hash,
-        start: u64,
-        dest: []u8,
+    pub const ReadRange = Download.Range;
 
-        fn less(_: void, a: ReadRange, b: ReadRange) bool {
-            return switch (std.mem.order(u8, &a.id, &b.id)) {
-                .lt => true,
-                .eq => a.start < b.start,
-                .gt => false,
-            };
-        }
+    /// Shares in-flight reads between callers using this client's credentials.
+    /// Keep the client alive at the same address until the session is released.
+    pub fn downloadSession(self: *Client, allocator: std.mem.Allocator, opts: Download.Options) !Download {
+        return Download.init(allocator, self.http_client.io, self.source(), opts);
+    }
 
-        fn last(self: ReadRange) u64 {
-            return self.start + (self.dest.len - 1);
-        }
-    };
+    /// Reads exact byte ranges through this client's connection pool.
+    pub fn source(self: *Client) Download.Source {
+        return .{ .context = self, .read_fn = readRange };
+    }
+
+    fn readRange(raw: *anyopaque, id: hashing.Hash, range: stream.ByteRange, sink: *std.Io.Writer) !void {
+        const self: *Client = @ptrCast(@alignCast(raw));
+        const expected = try stream.rangeLength(range);
+        if (try self.download(id, sink, .{ .range = range, .window = 1 }) != expected)
+            return error.SizeMismatch;
+    }
 
     /// Fills independent buffers in any input order. Overlapping and adjacent ranges share a download.
     /// Partial reads have the same integrity contract as download with a range.
     /// Use disjoint destinations and a thread-safe allocator when concurrency exceeds one.
     /// On failure some buffers may be partially filled.
     pub fn readRanges(self: *Client, ranges: []const ReadRange, concurrency: usize) !void {
-        if (concurrency == 0) return error.InvalidConcurrency;
-        var count: usize = 0;
-        var ordered = true;
-        var prev: ?*const ReadRange = null;
-        for (ranges) |*r| {
-            if (r.dest.len == 0) continue;
-            if (r.dest.len - 1 > std.math.maxInt(u64) - r.start) return error.InvalidRange;
-            if (prev) |p| ordered = ordered and !ReadRange.less({}, r.*, p.*);
-            prev = r;
-            count += 1;
-        }
-        if (count == 0) return;
-        const owned = if (ordered and count == ranges.len) null else try self.allocator.alloc(ReadRange, count);
-        defer if (owned) |items| self.allocator.free(items);
-        if (owned) |items| {
-            var n: usize = 0;
-            for (ranges) |r| {
-                if (r.dest.len == 0) continue;
-                items[n] = r;
-                n += 1;
-            }
-            if (!ordered) std.mem.sort(ReadRange, items, {}, ReadRange.less);
-        }
-        const sorted: []const ReadRange = owned orelse ranges;
-        const first = rangeRun(sorted);
-        if (first.len == count) return self.readRun(sorted, first.last);
-        var workers: usize = 1;
-        var i = first.len;
-        while (workers < concurrency and i < count) : (workers += 1)
-            i += rangeRun(sorted[i..]).len;
-        var next: std.atomic.Value(usize) = .init(0);
-        try concurrent.runWorkers(self.allocator, self.http_client.io, workers, readRuns, .{ self, sorted, &next });
-    }
-
-    fn rangeRun(ranges: []const ReadRange) struct { len: usize, last: u64 } {
-        var last = ranges[0].last();
-        for (ranges[1..], 1..) |r, i| {
-            if (r.start > last +| 1 or !hashing.eql(ranges[0].id, r.id)) return .{ .len = i, .last = last };
-            last = @max(last, r.last());
-        }
-        return .{ .len = ranges.len, .last = last };
-    }
-
-    fn readRuns(self: *Client, ranges: []const ReadRange, next: *std.atomic.Value(usize)) !void {
-        var start = next.load(.monotonic);
-        while (start < ranges.len) {
-            const run = rangeRun(ranges[start..]);
-            const end = start + run.len;
-            if (next.cmpxchgStrong(start, end, .monotonic, .monotonic)) |other| {
-                start = other;
-                continue;
-            }
-            try self.readRun(ranges[start..end], run.last);
-            start = next.load(.monotonic);
-        }
-    }
-
-    fn readRun(self: *Client, ranges: []const ReadRange, last: u64) !void {
-        var out = RangeOutput{
-            .writer = .{ .buffer = ranges[0].dest, .vtable = &.{ .drain = RangeOutput.drain } },
-            .start = ranges[0].start,
-            .remaining = ranges[1..],
-        };
-        _ = try self.download(ranges[0].id, &out.writer, .{
-            .range = .{ .start = ranges[0].start, .end = last },
-            .window = 1,
-        });
-        if (out.writer.end != out.writer.buffer.len or out.advance()) return error.SizeMismatch;
+        return self.source().readRanges(self.allocator, self.http_client.io, ranges, concurrency);
     }
 
     /// One file and the writer that receives it
@@ -671,43 +610,6 @@ const Fan = struct {
     }
 };
 
-const RangeOutput = struct {
-    writer: std.Io.Writer,
-    start: u64,
-    remaining: []const Client.ReadRange,
-
-    /// Copy the covered prefix from the last full destination and expose only the missing suffix.
-    fn advance(self: *RangeOutput) bool {
-        const w = &self.writer;
-        while (self.remaining.len != 0) {
-            const r = self.remaining[0];
-            self.remaining = self.remaining[1..];
-            const covered = w.buffer[@intCast(r.start - self.start)..];
-            const n = @min(r.dest.len, covered.len);
-            @memcpy(r.dest[0..n], covered[0..n]);
-            if (n == r.dest.len) continue;
-            self.start = r.start;
-            w.buffer = r.dest;
-            w.end = n;
-            return true;
-        }
-        return false;
-    }
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *RangeOutput = @alignCast(@fieldParentPtr("writer", w));
-        if (w.end == w.buffer.len and !self.advance()) return error.WriteFailed;
-        for (data, 0..) |part, i| {
-            if (part.len == 0 or (i == data.len - 1 and splat == 0)) continue;
-            const n = @min(w.buffer.len - w.end, part.len);
-            @memcpy(w.buffer[w.end..][0..n], part[0..n]);
-            w.end += n;
-            return n;
-        }
-        return 0;
-    }
-};
-
 /// Batches up to 48 file IDs and checks every file against its trusted root
 /// A shared GET keeps one signed URL and one Xorb for eligible files
 pub const DownloadBatch = struct {
@@ -1077,89 +979,13 @@ pub const DownloadBatch = struct {
 
 /// One file being added to an upload session
 /// The handle borrows the session and must be released before the session ends
-pub const UploadFile = struct {
-    const State = enum { active, finished, failed };
-
-    /// Session this file belongs to
-    session: *UploadSession,
-    /// Packs the file bytes
-    publisher: storage.Publisher,
-    /// Identifies this file inside the session
-    id: u64,
-    /// Lifecycle state of the file
-    state: State = .active,
-
-    /// Discards an unfinished file and rolls back its dedup additions
-    pub fn deinit(self: *UploadFile) void {
-        if (self.session.active_file_id == self.id) {
-            if (self.state == .active or self.state == .failed) {
-                self.publisher.abort();
-                self.session.global.rollback();
-            }
-            self.release();
-        }
-        self.publisher.deinit();
-        self.* = undefined;
-    }
-
-    fn requireActive(self: *const UploadFile) !void {
-        switch (self.state) {
-            .active => {},
-            .finished => return error.AlreadyFinished,
-            .failed => return error.WriteFailed,
-        }
-    }
-
-    fn fail(self: *UploadFile) void {
-        self.state = .failed;
-        self.publisher.abort();
-        self.session.global.rollback();
-        self.release();
-    }
-
-    /// Adds the next bytes of the file
-    /// A failed write makes the file terminal
-    pub fn write(self: *UploadFile, input: []const u8) !void {
-        try self.requireActive();
-        errdefer self.fail();
-        try self.publisher.write(input);
-    }
-
-    /// Adds a run of chunks the destination already stores
-    /// The caller proves the destination can retrieve the Xorb and that `run` matches it
-    /// A splice must fall on chunk boundaries of the new file
-    pub fn reuse(self: *UploadFile, run: storage.ReferenceOperation) !void {
-        try self.requireActive();
-        errdefer self.fail();
-        try self.publisher.reuse(run.xorb_hash, run.chunk_index_start, run.nodes);
-    }
-
-    /// Queues the file for the next `flushBatch` or `finish`
-    pub fn finish(self: *UploadFile) !storage.PublishResult {
-        try self.requireActive();
-        self.state = .finished;
-        errdefer self.state = .failed;
-        errdefer self.release();
-        const session = self.session;
-        errdefer self.publisher.discardBuffered();
-        errdefer session.global.rollback();
-        try session.results_list.ensureUnusedCapacity(session.allocator, 1);
-        const result = try session.packing.endFile(&self.publisher);
-        session.global.commit();
-        session.results_list.appendAssumeCapacity(result);
-        self.release();
-        return result;
-    }
-
-    fn release(self: *UploadFile) void {
-        if (self.session.active_file_id != self.id) return;
-        self.session.active_file_id = null;
-    }
-};
+pub const UploadFile = uploading.FileFor(UploadSession, UploadSession.rollback, UploadSession.finishFile);
 
 /// Streams several files and publishes their metadata together
 /// One session shares Xorbs and dedup metadata across its files
 pub const UploadSession = struct {
+    pub const File = UploadFile;
+
     /// Connection used for every request
     client: *Client,
     /// Allocator for the session
@@ -1183,7 +1009,7 @@ pub const UploadSession = struct {
     /// Results ready to read after `finish`
     published: []storage.PublishResult = &.{},
     /// File that currently owns the session
-    active_file_id: ?u64 = null,
+    active: ?u64 = null,
     /// Identifier for the next file
     next_file_id: u64 = 0,
     /// True while a publication is in progress
@@ -1232,15 +1058,15 @@ pub const UploadSession = struct {
 
     /// Starts one file in this session
     /// Only one file can be active at a time
-    pub fn beginFile(self: *UploadSession) !UploadFile {
+    pub fn beginFile(self: *UploadSession, file: *UploadFile) !void {
         if (self.finished) return error.AlreadyFinished;
         if (self.packing.writer.lost) return error.OperationFailed;
-        if (self.active_file_id != null) return error.FileAlreadyActive;
+        if (self.active != null) return error.ActiveFile;
         const id = self.next_file_id;
         self.next_file_id +%= 1;
         if (self.upload_window == 0) return error.InvalidConcurrency;
-        self.active_file_id = id;
-        errdefer self.active_file_id = null;
+        self.active = id;
+        errdefer self.active = null;
         self.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
         self.global.beginFile(self.first_chunk_probe == .per_file);
         errdefer self.global.rollback();
@@ -1251,16 +1077,41 @@ pub const UploadSession = struct {
         var opts = storage.PublisherOptions.fromPack(self.opts);
         opts.io = self.client.http_client.io;
         opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query };
-        var file: UploadFile = .{ .session = self, .publisher = undefined, .id = id };
+        file.* = .{ .session = self, .id = id };
         try self.packing.beginInto(&file.publisher, opts, null);
-        return file;
+    }
+
+    fn rollback(self: *UploadSession, id: u64) void {
+        if (self.active != id) return;
+        self.global.rollback();
+        self.active = null;
+    }
+
+    fn finishFile(self: *UploadSession, publisher: *storage.Publisher) !storage.PublishResult {
+        errdefer publisher.discardBuffered();
+        try self.results_list.ensureUnusedCapacity(self.allocator, 1);
+        const result = try self.packing.endFile(publisher);
+        self.global.commit();
+        self.results_list.appendAssumeCapacity(result);
+        self.active = null;
+        return result;
+    }
+
+    /// Adds a complete in-memory file without staging it in a reader.
+    pub fn addBytes(self: *UploadSession, input: []const u8) !storage.PublishResult {
+        var file: UploadFile = undefined;
+        try self.beginFile(&file);
+        defer file.deinit();
+        if (input.len != 0) try file.publisher.writeLast(input);
+        return file.finish();
     }
 
     /// Adds one complete file chunked by the caller, preserving session packing and deduplication.
     /// Each hash must match its bytes. The chunks must follow the configured file boundaries.
     /// The caller may release the slices on return. An empty slice adds an empty file.
     pub fn addChunks(self: *UploadSession, chunks: []const chunker.Chunk) !storage.PublishResult {
-        var file = try self.beginFile();
+        var file: UploadFile = undefined;
+        try self.beginFile(&file);
         defer file.deinit();
         try file.publisher.writePrepared(chunks);
         return file.finish();
@@ -1268,34 +1119,17 @@ pub const UploadSession = struct {
 
     /// Adds a whole file from a reader
     /// The metadata is published later by `finish` or `flushBatch`
-    pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !void {
-        var file = try self.beginFile();
+    pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !storage.PublishResult {
+        var file: UploadFile = undefined;
+        try self.beginFile(&file);
         defer file.deinit();
-        const buffered = source.buffered();
-        if (buffered.len != 0) {
-            try file.write(buffered);
-            source.toss(buffered.len);
-        }
-        var first: [128 * 1024]u8 = undefined;
-        var buffer: []u8 = &first;
-        while (true) {
-            const n = try source.readSliceShort(buffer);
-            if (n < buffer.len) {
-                if (n != 0) try file.publisher.writeLast(buffer[0..n]);
-                break;
-            }
-            try file.write(buffer);
-            if (self.read_buffer.len == 0)
-                self.read_buffer = try self.allocator.alloc(u8, constants.target_xorb_size);
-            buffer = self.read_buffer;
-        }
-        _ = try file.finish();
+        return uploading.finishReader(&file, source);
     }
 
     fn beginPublication(self: *UploadSession) !void {
         if (self.finished) return error.AlreadyFinished;
         if (self.packing.writer.lost) return error.OperationFailed;
-        if (self.active_file_id != null) return error.FileAlreadyActive;
+        if (self.active != null) return error.ActiveFile;
         self.finished = true;
     }
 
@@ -1880,12 +1714,14 @@ test "HTTP upload files can reuse a run and release the claim on invalid input" 
     defer session.deinit();
     const nodes = [_]hashing.Node{.{ .hash = hashing.data("abc"), .size = 3 }};
     const run: storage.ReferenceOperation = .{ .xorb_hash = hashing.data("object"), .chunk_index_start = 1, .nodes = &nodes };
-    var bad = try session.beginFile();
+    var bad: UploadFile = undefined;
+    try session.beginFile(&bad);
     defer bad.deinit();
     var invalid = run;
     invalid.nodes = &.{};
     try std.testing.expectError(error.InvalidDedupMatch, bad.reuse(invalid));
-    var file = try session.beginFile();
+    var file: UploadFile = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
     try std.testing.expectError(error.WriteFailed, bad.reuse(run));
     try file.reuse(run);
@@ -1900,9 +1736,11 @@ test "an invalid upload window leaves the session available for a file" {
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
     session.upload_window = 0;
-    try std.testing.expectError(error.InvalidConcurrency, session.beginFile());
+    var rejected: UploadFile = undefined;
+    try std.testing.expectError(error.InvalidConcurrency, session.beginFile(&rejected));
     session.upload_window = 1;
-    var file = try session.beginFile();
+    var file: UploadFile = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
 }
 

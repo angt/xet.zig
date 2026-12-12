@@ -113,14 +113,14 @@ test "a failed batch stays closed and preserves previously published files" {
     var session = xet.upload.Session.init(a, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    const first = try session.addFile(0, "first", .{});
+    const first = try session.addBytes(0, "first", .{});
     try uploadAll(&session, &destination);
     try session.flushBatch();
-    _ = try session.addFile(1, "second", .{});
+    _ = try session.addBytes(1, "second", .{});
     try uploadAll(&session, &destination);
     destination.fail_on_put = destination.puts;
     try std.testing.expectError(error.InjectedStoreFailure, session.flushBatch());
-    try std.testing.expectError(error.AlreadyFinished, session.addFile(2, "third", .{}));
+    try std.testing.expectError(error.AlreadyFinished, session.addBytes(2, "third", .{}));
     try std.testing.expectError(error.AlreadyFinished, session.flushBatch());
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
     for (destination.objects.items) |item| {
@@ -138,13 +138,13 @@ test "upload operations own deferred payloads and deduplicate multiple files" {
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
     const data = "a moderately sized shared payload";
-    _ = try session.addFile(10, data, .{ .compression = .none });
+    _ = try session.addBytes(10, data, .{ .compression = .none });
     var second: xet.upload.File = undefined;
     try session.beginFile(&second, 20, .{ .compression = .none });
     for (data) |byte| try second.write(&.{byte});
     _ = try second.finish();
     second.deinit();
-    _ = try session.addFile(30, "an independent file", .{ .compression = .none });
+    _ = try session.addBytes(30, "an independent file", .{ .compression = .none });
     try session.close();
 
     var remaining: [4]xet.upload.Operation = undefined;
@@ -202,7 +202,7 @@ test "small files pack into one xorb and reconstruct independently" {
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
     const inputs = [_][]const u8{ "alpha", "bravo" };
-    for (inputs, 0..) |input, index| _ = try session.addFile(index + 1, input, .{});
+    for (inputs, 0..) |input, index| _ = try session.addBytes(index + 1, input, .{});
     try std.testing.expectEqual(@as(usize, 0), session.pending());
     try session.close();
     var stores: usize = 0;
@@ -271,7 +271,7 @@ test "the final Xorb uses the operation queue instead of the session destination
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
 
-    _ = try session.addFile(1, "alpha", .{ .compression = .none });
+    _ = try session.addBytes(1, "alpha", .{ .compression = .none });
     try std.testing.expect(session.next() == null);
     try std.testing.expectError(error.InputOpen, session.finish());
     try session.close();
@@ -308,17 +308,14 @@ test "close ends the input stream and rejects later files" {
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
 
-    _ = try session.addFile(1, "alpha", .{ .compression = .none });
+    _ = try session.addBytes(1, "alpha", .{ .compression = .none });
     try session.close();
     try uploadAll(&session, &destination);
     try session.close();
 
     var rejected: xet.upload.File = undefined;
-    if (session.beginFile(&rejected, 2, .{ .compression = .none })) |_| {
-        rejected.deinit();
-        return error.TestUnexpectedResult;
-    } else |err| try std.testing.expectEqual(error.InputClosed, err);
-    try std.testing.expectError(error.InputClosed, session.addFile(2, "bravo", .{}));
+    try std.testing.expectError(error.InputClosed, session.beginFile(&rejected, 2, .{ .compression = .none }));
+    try std.testing.expectError(error.InputClosed, session.addBytes(2, "bravo", .{}));
 
     try session.close();
     try session.finish();
@@ -334,8 +331,8 @@ test "close queues nothing after a worker reports failure" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
 
-    _ = try session.addFile(1, "alpha", .{ .compression = .none, .max_xorb_chunks = 1 });
-    _ = try session.addFile(2, "beta", .{ .compression = .none });
+    _ = try session.addBytes(1, "alpha", .{ .compression = .none, .max_xorb_chunks = 1 });
+    _ = try session.addBytes(2, "beta", .{ .compression = .none });
     var failed = Issued{ .operation = session.next().? };
     try std.testing.expect(failed.operation.work == .store);
     failed.release();
@@ -366,7 +363,7 @@ test "many small files route every Xorb through the caller's worker" {
     var input: [4]u8 = undefined;
     for (0..count) |i| {
         std.mem.writeInt(u32, &input, @intCast(i), .little);
-        _ = try session.addFile(i, &input, .{ .compression = .none });
+        _ = try session.addBytes(i, &input, .{ .compression = .none });
         while (session.next()) |operation_value| {
             var issued = Issued{ .operation = operation_value };
             try worker.store().put(issued.operation.work.store);
@@ -453,7 +450,7 @@ test "upload queue allocation failures release retained operations" {
     var baseline_tracker = support.TrackingAllocator{ .backing = allocator };
     var baseline = support.MemoryStore{ .allocator = baseline_tracker.allocator() };
     var session = xet.upload.Session.init(baseline_tracker.allocator(), baseline.store(), .{});
-    _ = try session.addFile(1, data, .{ .compression = .none });
+    _ = try session.addBytes(1, data, .{ .compression = .none });
     try discardUpload(&session);
     session.deinit();
     baseline.deinit();
@@ -468,7 +465,7 @@ test "upload queue allocation failures release retained operations" {
             defer destination.deinit();
             var current = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
             defer current.deinit();
-            try std.testing.expectError(error.OutOfMemory, current.addFile(
+            try std.testing.expectError(error.OutOfMemory, current.addBytes(
                 1,
                 data,
                 .{ .compression = .none },
@@ -498,8 +495,8 @@ test "upload supports fixed chunks and canonical defaults simultaneously" {
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
 
-    _ = try session.addFile(1, data, .{ .compression = .none });
-    _ = try session.addFile(2, data, .{ .compression = .none, .strategy = fixed.strategy() });
+    _ = try session.addBytes(1, data, .{ .compression = .none });
+    _ = try session.addBytes(2, data, .{ .compression = .none, .strategy = fixed.strategy() });
     try session.close();
     while (session.next()) |operation_value| {
         var issued = Issued{ .operation = operation_value };
@@ -591,7 +588,7 @@ test "upload reference queue allocation failures release cloned metadata" {
     var session = xet.upload.Session.init(baseline_tracker.allocator(), baseline.store(), .{
         .dedup_source = .{ .context = &source, .query_fn = ExternalSource.query },
     });
-    _ = try session.addFile(1, data, .{ .compression = .none });
+    _ = try session.addBytes(1, data, .{ .compression = .none });
     try discardUpload(&session);
     session.deinit();
     baseline.deinit();
@@ -608,7 +605,7 @@ test "upload reference queue allocation failures release cloned metadata" {
                 .dedup_source = .{ .context = &source, .query_fn = ExternalSource.query },
             });
             defer current.deinit();
-            try std.testing.expectError(error.OutOfMemory, current.addFile(
+            try std.testing.expectError(error.OutOfMemory, current.addBytes(
                 1,
                 data,
                 .{ .compression = .none },
@@ -628,7 +625,7 @@ test "a trusted run borrows its nodes and reference reporting preserves the shar
     defer seed.deinit();
     var original = xet.upload.Session.init(a, seed.store(), .{});
     defer original.deinit();
-    const expected = try original.addFile(0, "seed bytes", .{});
+    const expected = try original.addBytes(0, "seed bytes", .{});
     try uploadAll(&original, &seed);
     try original.finish();
     const xorb = seed.objects.items[0];
@@ -690,7 +687,7 @@ test "upload accepts an external deduplication source" {
     });
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    _ = try session.addFile(1, data, .{ .compression = .none });
+    _ = try session.addBytes(1, data, .{ .compression = .none });
     var issued = Issued{ .operation = session.next().? };
     defer issued.release();
     try std.testing.expect(issued.operation.work == .reference);
@@ -731,7 +728,7 @@ test "upload rejects external dedup matches whose sizes disagree with input" {
     errdefer discardUpload(&session) catch {};
     try std.testing.expectError(
         error.InvalidDedupMatch,
-        session.addFile(1, "A", .{ .compression = .none }),
+        session.addBytes(1, "A", .{ .compression = .none }),
     );
     try std.testing.expectEqual(@as(usize, 0), session.pending());
     try std.testing.expectEqual(@as(usize, 0), session.packing.batch.plans.items.len);
@@ -751,7 +748,7 @@ test "upload references a duplicate xorb instead of silently dropping it" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    _ = try session.addFile(1, "aa", opts);
+    _ = try session.addBytes(1, "aa", opts);
 
     var stores: usize = 0;
     var references: usize = 0;
@@ -810,8 +807,8 @@ test "duplicate files reference the open xorb instead of closing it" {
     var input: [4]u8 = undefined;
     for (0..count) |i| {
         std.mem.writeInt(u32, &input, @intCast(i), .little);
-        _ = try session.addFile(2 * i + 1, &input, .{ .compression = .none });
-        _ = try session.addFile(2 * i + 2, &input, .{ .compression = .none });
+        _ = try session.addBytes(2 * i + 1, &input, .{ .compression = .none });
+        _ = try session.addBytes(2 * i + 2, &input, .{ .compression = .none });
     }
     try uploadAll(&session, &destination);
     try session.close();
@@ -849,8 +846,8 @@ test "a file references chunks the open xorb already holds" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    _ = try session.addFile(1, "a", opts);
-    _ = try session.addFile(2, "ab", opts);
+    _ = try session.addBytes(1, "a", opts);
+    _ = try session.addBytes(2, "ab", opts);
     try uploadAll(&session, &destination);
     try session.close();
     try session.finish();
@@ -890,8 +887,8 @@ test "a repeated chunk keeps file order around a new chunk" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    _ = try session.addFile(1, "a", opts);
-    _ = try session.addFile(2, "aba", opts);
+    _ = try session.addBytes(1, "a", opts);
+    _ = try session.addBytes(2, "aba", opts);
     try uploadAll(&session, &destination);
     try session.close();
     try session.finish();
@@ -935,7 +932,7 @@ test "a repeat splits segments inside one file" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    _ = try session.addFile(1, "aab", opts);
+    _ = try session.addBytes(1, "aab", opts);
     try uploadAll(&session, &destination);
     try session.close();
     try session.finish();
@@ -981,7 +978,7 @@ test "upload store failure survives cleanup with zero outstanding operations" {
         defer destination.deinit();
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
-        _ = try session.addFile(1, "aa", opts);
+        _ = try session.addBytes(1, "aa", opts);
 
         try std.testing.expectError(error.InjectedStoreFailure, uploadAll(&session, &destination));
         try std.testing.expectEqual(@as(usize, 1), destination.puts);
@@ -1062,7 +1059,7 @@ test "upload cancelled operations prevent metadata publication" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    _ = try session.addFile(1, "new payload", .{ .compression = .none, .max_xorb_chunks = 1 });
+    _ = try session.addBytes(1, "new payload", .{ .compression = .none, .max_xorb_chunks = 1 });
     var operation = session.next().?;
     operation.deinit();
     try std.testing.expectError(error.OperationFailed, session.finish());
@@ -1093,7 +1090,7 @@ test "upload discards queued work when a file is abandoned" {
         defer destination.deinit();
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
-        _ = try session.addFile(1, "aa", opts);
+        _ = try session.addBytes(1, "aa", opts);
 
         var file: xet.upload.File = undefined;
         try session.beginFile(&file, 2, opts);
@@ -1170,7 +1167,7 @@ test "upload discards queued work when a write fails after enqueue" {
         defer destination.deinit();
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
-        _ = try session.addFile(1, "aa", good);
+        _ = try session.addBytes(1, "aa", good);
 
         faulty.session = &session;
         var file: xet.upload.File = undefined;
@@ -1368,7 +1365,7 @@ test "retrying a failed file finish publishes every Xorb the shard names" {
         defer destination.deinit();
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
-        _ = try session.addFile(1, first, opts);
+        _ = try session.addBytes(1, first, opts);
         var file: xet.upload.File = undefined;
         try session.beginFile(&file, 2, opts);
         try file.write(retried);
@@ -1389,7 +1386,7 @@ test "retrying a failed file finish publishes every Xorb the shard names" {
             defer destination.deinit();
             var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
             defer session.deinit();
-            _ = try session.addFile(1, first, opts);
+            _ = try session.addBytes(1, first, opts);
 
             var file: xet.upload.File = undefined;
             try session.beginFile(&file, 2, opts);
@@ -1401,7 +1398,7 @@ test "retrying a failed file finish publishes every Xorb the shard names" {
             file.deinit();
             if (outcome) |_| return error.TestUnexpectedFinishSuccess else |_| {}
 
-            _ = try session.addFile(2, retried, opts);
+            _ = try session.addBytes(2, retried, opts);
             try uploadAll(&session, &destination);
             try session.close();
             try session.finish();
@@ -1439,7 +1436,7 @@ test "upload abandons a file that flushed a shared Xorb mid-write" {
         defer destination.deinit();
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
-        _ = try session.addFile(1, "shared payload", .{ .compression = .none });
+        _ = try session.addBytes(1, "shared payload", .{ .compression = .none });
         try std.testing.expectEqual(@as(usize, 0), session.pending());
 
         var file: xet.upload.File = undefined;
@@ -1480,7 +1477,7 @@ test "a failed final Xorb write leaves nothing publishable" {
     var session = xet.upload.Session.init(allocator, destination.store(), .{});
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
-    _ = try session.addFile(1, "alpha", .{ .compression = .none });
+    _ = try session.addBytes(1, "alpha", .{ .compression = .none });
     try std.testing.expectEqual(@as(usize, 0), session.pending());
     try session.close();
 
@@ -1509,7 +1506,7 @@ fn runCommittedFlushFailure(offset: ?usize) !usize {
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
         errdefer discardUpload(&session) catch {};
-        _ = try session.addFile(1, inputs[0], .{ .compression = .none });
+        _ = try session.addBytes(1, inputs[0], .{ .compression = .none });
         var file: xet.upload.File = undefined;
         try session.beginFile(&file, 2, .{
             .compression = .none,
@@ -1635,7 +1632,7 @@ test "upload rollback keeps an issued operation usable" {
         defer destination.deinit();
         var session = xet.upload.Session.init(tracker.allocator(), destination.store(), .{});
         defer session.deinit();
-        _ = try session.addFile(1, "aa", opts);
+        _ = try session.addBytes(1, "aa", opts);
         var early = Issued{ .operation = session.next().? };
         defer early.release();
 
@@ -1701,8 +1698,8 @@ test "upload completions can run concurrently after file finalization" {
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
     const opts = xet.store.PackOptions{ .compression = .none, .max_xorb_chunks = 1 };
-    _ = try session.addFile(1, "first independent payload", opts);
-    _ = try session.addFile(2, "second independent payload", opts);
+    _ = try session.addBytes(1, "first independent payload", opts);
+    _ = try session.addBytes(2, "second independent payload", opts);
     var first = session.next().?;
     var second = session.next().?;
     var first_pending = true;
@@ -1978,18 +1975,18 @@ test "one download index produces independent owned file plans" {
         defer objects.deinit();
         var upload = xet.upload.Session.init(a, objects.store(), .{});
         defer upload.deinit();
-        const first = try upload.addFile(0, "alpha", .{});
-        const second = try upload.addFile(1, "beta", .{});
+        const first = try upload.addBytes(0, "alpha", .{});
+        const second = try upload.addBytes(1, "beta", .{});
         try uploadAll(&upload, &objects);
         try upload.finish();
         const bytes = objects.objects.items[objects.objects.items.len - 1].data;
-        const index = try xet.delta.Cursor.Index.init(bytes);
+        const index = try xet.Manifest.Index.init(bytes);
         try std.testing.expectError(error.NotFound, index.plan(a, xet.hash.zero));
         var beta = try index.plan(a, second.file_hash);
         defer beta.deinit(a);
         try std.testing.expectEqual(xet.hash.data("beta"), beta.chunks[0].hash);
         const Check = struct {
-            fn run(alloc: std.mem.Allocator, view: xet.delta.Cursor.Index, hash: xet.Hash) !void {
+            fn run(alloc: std.mem.Allocator, view: xet.Manifest.Index, hash: xet.Hash) !void {
                 var result = try view.plan(alloc, hash);
                 defer result.deinit(alloc);
             }
@@ -2619,4 +2616,45 @@ test "download collected plan releases matches on allocation failure" {
     ));
     try std.testing.expectEqual(@as(usize, 1), base.releases);
     try std.testing.expectEqual(@as(usize, 0), tracker.outstanding());
+}
+
+test "manifest runs share chunk metadata between scheduled upload and download" {
+    const a = std.testing.allocator;
+    var objects = support.MemoryStore{ .allocator = a };
+    defer objects.deinit();
+    var first = xet.upload.Session.init(a, objects.store(), .{});
+    defer first.deinit();
+    var data: [600000]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(772);
+    rng.random().bytes(&data);
+    var reader: std.Io.Reader = .fixed(&data);
+    const original = try first.addFile(1, &reader, .{ .max_xorb_chunks = 1 });
+    try uploadAll(&first, &objects);
+    try first.finish();
+    const count = objects.count(.xorb);
+    try std.testing.expect(count > 1);
+    var manifest = try xet.Manifest.fromShard(a, objects.objects.items[objects.objects.items.len - 1].data, original.file_hash);
+    defer manifest.deinit(a);
+    var cursor = try manifest.cursor(a, null);
+    defer cursor.deinit();
+    var second = xet.upload.Session.init(a, objects.store(), .{});
+    defer second.deinit();
+    var file: xet.upload.File = undefined;
+    try second.beginFile(&file, 2, .{});
+    defer file.deinit();
+    var runs = manifest.runs();
+    while (runs.next()) |run| {
+        var op = (try cursor.next()).?;
+        defer op.deinit();
+        try std.testing.expectEqual(run.xorb_hash, op.fetch.terms[0].hash);
+        try std.testing.expectEqual(run.chunk_index_start, op.fetch.terms[0].range.start);
+        try std.testing.expect(run.nodes.ptr == op.fetch.expected_chunks.ptr);
+        try file.reuse(run);
+    }
+    try std.testing.expect(try cursor.next() == null);
+    const repeated = try file.finish();
+    try uploadAll(&second, &objects);
+    try second.finish();
+    try std.testing.expectEqual(original.file_hash, repeated.file_hash);
+    try std.testing.expectEqual(count, objects.count(.xorb));
 }

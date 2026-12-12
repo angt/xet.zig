@@ -20,7 +20,10 @@ caller-supplied `xet.Store`, so the library carries no Hub or filesystem policy.
 | --- | --- |
 | `xet.Client` | HTTP transport for one CAS endpoint |
 | `xet.Upload` | plans files and queues storage work for the caller |
-| `xet.Download` | turns a plan into copy and fetch operations |
+| `xet.Download` | shares active byte ranges across concurrent reads |
+| `xet.Download.File` | plans verified local copies and remote fetches for one file |
+| `xet.Manifest` | owns the file layout and checked chunks from a shard |
+| `xet.Pack` | resolves whole files in a caller-owned mapping |
 | `xet.Store` | callback that receives Xorbs and shards |
 
 ## Requirements
@@ -89,12 +92,20 @@ var session = try client.uploadSession(gpa, .{});
 defer session.deinit();
 session.first_chunk_probe = .per_session;
 
-for (readers) |reader| try session.addFile(reader);
+for (readers) |reader| _ = try session.addFile(reader);
 try session.finish();
 
 for (session.results()) |file|
     std.debug.print("{s}\n", .{xet.hash.toHex(file.file_hash)});
 ```
+
+Both HTTP and caller-scheduled uploads accept `addFile` for a reader, `addBytes`
+for a slice and `addChunks` for trusted chunks. Each returns a file result.
+For a stream of writes, declare `var file: xet.Client.UploadSession.File = undefined;`
+and call `try session.beginFile(&file);`. Both backends initialize the file
+in place and provide `write`, `reuse`, `finish` and a standard writer in
+`interface`. Check `file.err` after a writer failure and release the file
+with `file.deinit()`. Wait for publication before updating bucket paths.
 
 Call `flushBatch()` between files to publish each batch and release its file
 plans. A flushed batch is visible immediately and survives a later failure. The
@@ -104,6 +115,8 @@ Set `session.dedup_source` to an `xet.Upload.Source` to reuse a caller-owned
 index of chunks known to exist at the destination. The session checks its own
 index and shard hints first, then the caller index, then the remote probe policy.
 Keep the source alive throughout the session. Return null for a miss.
+
+## Download a set of files
 
 `downloadMany(outputs)` reads whole files in input order, batching as many as
 fit. With independent writers and a thread-safe client allocator,
@@ -123,12 +136,60 @@ try client.readRanges(&.{
 }, 4);
 ```
 
+## Share reads across callers
+
+Keep one session per authorized store. Resolve paths to immutable file IDs in
+the application and pin an ID for each open handle. FUSE, NFS and prefetch
+workers can call the same session concurrently.
+
+```zig
+var reads = try client.downloadSession(gpa, .{
+    .max_requests = 16,
+    .max_bytes = 64 << 20,
+});
+defer reads.deinit();
+
+try reads.read(id, offset, dst);
+try reads.readRanges(&.{
+    .{ .id = id, .start = a, .dest = first },
+    .{ .id = id, .start = b, .dest = second },
+});
+```
+
+Clamp each range at EOF. Use disjoint destinations and thread-safe allocators.
+The session splits oversized reads and limits concurrent source calls and
+logical bytes in flight. Transport buffers, decoder scratch and caller memory
+are outside this limit. A single read uses no scheduler allocation after init.
+Batches may allocate descriptors and worker state.
+
+The producer writes directly into its destinations. Other requests can copy
+overlapping bytes after a successful fill. A canceled waiter can leave early.
+If the producer returns `error.Canceled`, waiting readers retry the missing
+bytes. Other errors propagate to the waiters. Finish all calls before releasing
+the session or its client. The session keeps no completed payloads. A later
+read fetches again unless the source provides a cache.
+
+For a custom backend, pass a `Download.Source` to `Download.init(gpa, io, source,
+options)`. The source writes an inclusive interval to a borrowed writer. To
+schedule the work yourself, initialize `Download.Request` with a sorted,
+contiguous run and call `reads.next(&request)`. Each operation exposes `id`,
+`range` and `writer`. Call `op.run()` to use the source, or fill the writer and
+call `op.complete()` or `op.fail(err)` exactly once. Completion consumes the
+operation even on a short fill. Dispatch outstanding work before calling
+`next` again, since it can wait for capacity or overlapping work. Join issued
+operations before releasing their buffers and descriptors.
+
+A range read has no whole-file hash check. For a verified cache fill, use
+`client.download`, `downloadManyConcurrent` or `Pack.createConcurrent`. These
+use separate whole-file transfers. A mapped hit from `Pack.get` can go
+straight to the caller without passing through the session.
+
 ## Keep a chunk manifest
 
 Pass a caller-owned list to record one entry per chunk, including reused
 chunks. Whole-file downloads accept the same list through `.chunks`, both in
 `xet.Client.download` and in each `xet.Client.Output`. The same slice of
-`xet.hash.Node` works with `xet.Download.init` and `xet.Upload.Run`. Keep the
+`xet.hash.Node` works with `xet.Download.File.init` and `xet.Upload.Run`. Keep the
 Xorb placements separately when you need to reuse runs on upload.
 
 ```zig
@@ -182,9 +243,11 @@ file, and after an insertion or deletion the chunker must resynchronize before a
 suffix is reused. Reuse still computes the Xet file ID and segment checks, but
 skips the optional whole-file SHA-256.
 
-Sessions from `Client.uploadSession` accept `reuse` through their own file
-handle, so a mixed snapshot can upload new files and reuse old runs in one
-session.
+Use `manifest.runs()` to iterate the original Xorb placements in file order.
+Each `next()` returns an `xet.Upload.Run` that borrows the manifest's chunks.
+Both upload backends accept these runs through `file.reuse` when the destination
+has the data. A normal HTTP reconstruction alone lacks the chunk hashes needed
+to build a manifest.
 
 One thread owns each `Upload` planner and its open file. Drain `upload.next()`
 during ingestion, call `upload.close()` to queue the final Xorb, then drain
@@ -199,34 +262,34 @@ Open one index per shard, then plan and dispatch each file. The index borrows th
 immutable shard bytes and can be shared by workers.
 
 ```zig
-const index = try xet.Download.Index.init(shard_bytes);
+const index = try xet.Manifest.Index.init(shard_bytes);
 
 for (file_ids) |id| {
     var target = try index.plan(gpa, id);
     defer target.deinit(gpa);
 
-    var cursor = try xet.Download.init(gpa, &target.plan, target.chunks, base);
+    var cursor = try target.cursor(gpa, base);
     defer cursor.deinit();
     // Dispatch operations from cursor.next() to the storage backend.
 }
 ```
 
-`base` is an optional `xet.Download.Base` that finds chunks already present
+`base` is an optional `xet.Download.File.Base` that finds chunks already present
 locally, so they are copied instead of fetched. Pass `null` to fetch every chunk.
 Each operation is either a `copy`, which checks the bytes against the expected
 chunk, or a `fetch`, which decodes one run from a Xorb.
 
 Set `cursor.resolver` to choose where terms are read from, for example frames
 the caller can fetch itself. The callback returns a location for a term, or
-`null` to use the plan's locations. `xet.Download.Frames` parses a stored
+`null` to use the plan's locations. `xet.Download.File.Frames` parses a stored
 object's frame table and produces the byte range for a term:
 
 ```zig
 const Stored = struct {
-    frames: xet.Download.Frames,
+    frames: xet.Download.File.Frames,
     url: []const u8,
 
-    fn locate(ctx: *anyopaque, term: xet.Download.Term) !?xet.Download.Location {
+    fn locate(ctx: *anyopaque, term: xet.Download.File.Term) !?xet.Download.File.Location {
         const self: *const Stored = @ptrCast(@alignCast(ctx));
         if (!xet.hash.eql(self.frames.hash, term.hash)) return null;
         return .{

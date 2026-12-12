@@ -1,0 +1,447 @@
+//! Shared range reads for one immutable, caller-authorized namespace.
+
+const std = @import("std");
+const Io = std.Io;
+const hashing = @import("hash.zig");
+const concurrent = @import("concurrent.zig");
+const Download = @This();
+
+/// Plans verified local copies and remote fetches for one file.
+pub const File = @import("delta.zig").Cursor;
+pub const ByteRange = @import("stream.zig").ByteRange;
+
+pub const Options = struct {
+    /// Maximum simultaneous source calls across all readers.
+    max_requests: usize = 16,
+    /// Maximum logical bytes being filled. Larger reads are split.
+    max_bytes: u64 = 64 << 20,
+};
+
+/// An exact positional read into a borrowed writer. Calls may run concurrently.
+pub const Source = struct {
+    context: *anyopaque,
+    read_fn: *const fn (*anyopaque, hashing.Hash, ByteRange, *Io.Writer) anyerror!void,
+
+    /// Writes one inclusive interval. The caller owns and flushes the writer.
+    pub fn read(self: Source, id: hashing.Hash, range: ByteRange, writer: *Io.Writer) !void {
+        return self.read_fn(self.context, id, range, writer);
+    }
+
+    /// One batch without a persistent scheduler. No scheduling allocation for one ordered run.
+    pub fn readRanges(
+        self: Source,
+        allocator: std.mem.Allocator,
+        io: Io,
+        ranges: []const Range,
+        concurrency: usize,
+    ) !void {
+        const batch: Batch = .{ .allocator = allocator, .io = io, .source = self };
+        return batch.run(ranges, concurrency);
+    }
+};
+
+/// A nonempty or empty file range and its caller-owned destination.
+pub const Range = struct {
+    id: hashing.Hash,
+    start: u64,
+    dest: []u8,
+
+    fn less(_: void, a: Range, b: Range) bool {
+        return switch (std.mem.order(u8, &a.id, &b.id)) {
+            .lt => true,
+            .eq => a.start < b.start,
+            .gt => false,
+        };
+    }
+
+    fn last(self: Range) u64 {
+        return self.start + (self.dest.len - 1);
+    }
+};
+
+allocator: std.mem.Allocator,
+io: Io,
+source: Source,
+slots: []Slot,
+max_bytes: u64,
+in_flight: u64 = 0,
+mutex: Io.Mutex = .init,
+capacity: Io.Condition = .init,
+
+/// Only the bounded table is allocated here. Payloads live in caller destinations.
+pub fn init(allocator: std.mem.Allocator, io: Io, source: Source, opts: Options) !Download {
+    if (opts.max_requests == 0) return error.InvalidConcurrency;
+    if (opts.max_bytes == 0) return error.InvalidOptions;
+    const slots = try allocator.alloc(Slot, opts.max_requests);
+    @memset(slots, .{});
+    return .{ .allocator = allocator, .io = io, .source = source, .slots = slots, .max_bytes = opts.max_bytes };
+}
+
+/// Finish all callers and issued operations before releasing the session.
+pub fn deinit(self: *Download) void {
+    std.debug.assert(self.in_flight == 0);
+    self.allocator.free(self.slots);
+    self.* = undefined;
+}
+
+/// Fills exactly dest.len bytes. Concurrent callers must use disjoint destinations.
+pub fn read(self: *Download, id: hashing.Hash, start: u64, dest: []u8) anyerror!void {
+    const ranges = [_]Range{.{ .id = id, .start = start, .dest = dest }};
+    var req = try Request.init(&ranges);
+    try self.execute(&req);
+}
+
+/// Merges adjacent and overlapping ranges in a batch and shares active reads across batches.
+/// Partial results may be visible on error. Use a thread-safe allocator for concurrent calls.
+pub fn readRanges(self: *Download, ranges: []const Range) !void {
+    const batch: Batch = .{ .allocator = self.allocator, .io = self.io, .source = self.source, .session = self };
+    return batch.run(ranges, self.slots.len);
+}
+
+fn execute(self: *Download, req: *Request) !void {
+    while (try self.next(req)) |work| {
+        var op = work;
+        try op.run();
+    }
+}
+
+/// A contiguous run of sorted, borrowed destinations for caller-scheduled I/O.
+/// Keep the descriptors and buffers alive until the last operation completes.
+pub const Request = struct {
+    pending: ?Span,
+    /// Joining a middle interval leaves two holes. Drain the prefix first.
+    tail: ?Span = null,
+
+    pub fn init(ranges: []const Range) !Request {
+        if (ranges.len == 0 or (ranges.len == 1 and ranges[0].dest.len == 0)) return .{ .pending = null };
+        for (ranges, 0..) |r, i| {
+            if (r.dest.len == 0 or r.dest.len - 1 > std.math.maxInt(u64) - r.start) return error.InvalidRange;
+            if (i != 0 and r.start < ranges[i - 1].start) return error.InvalidRange;
+        }
+        const group = Batch.rangeRun(ranges);
+        if (group.len != ranges.len) return error.InvalidRange;
+        return .{ .pending = Span.init(ranges, group.last) };
+    }
+
+    fn remove(self: *Request, part: ByteRange) void {
+        var span = self.pending.?;
+        if (part.start > span.bounds.start) {
+            if (part.end != span.bounds.end) {
+                std.debug.assert(self.tail == null);
+                self.tail = span.slice(part.end + 1, span.bounds.end);
+            }
+            span.bounds.end = part.start - 1;
+            self.pending = span;
+        } else if (part.end != span.bounds.end) {
+            self.pending = span.slice(part.end + 1, span.bounds.end);
+        } else {
+            self.pending = self.tail;
+            self.tail = null;
+        }
+    }
+};
+
+/// One missing interval. Call run, or fill writer and report complete or fail exactly once.
+pub const Operation = struct {
+    id: hashing.Hash,
+    range: ByteRange,
+    writer: *Io.Writer,
+    session: *Download,
+    slot: *Slot,
+
+    pub fn run(self: *Operation) !void {
+        self.session.source.read(self.id, self.range, self.writer) catch |err| {
+            self.fail(err);
+            return err;
+        };
+        try self.complete();
+    }
+
+    /// Rejects a short fill before any reader can copy it.
+    pub fn complete(self: *Operation) !void {
+        self.slot.output.finish() catch |err| {
+            self.fail(err);
+            return err;
+        };
+        self.release(null);
+    }
+
+    /// A canceled producer lets remaining readers retry. Other errors reach all readers.
+    pub fn fail(self: *Operation, err: anyerror) void {
+        self.release(err);
+    }
+
+    /// Abandon an unexecuted operation. Both run and complete consume it even on error.
+    pub fn deinit(self: *Operation) void {
+        self.fail(error.Canceled);
+    }
+
+    fn release(self: *Operation, failure: ?anyerror) void {
+        const d = self.session;
+        const slot = self.slot;
+        d.mutex.lockUncancelable(d.io);
+        defer d.mutex.unlock(d.io);
+        slot.state = .done;
+        slot.failure = failure;
+        if (slot.readers != 0) {
+            slot.ready.broadcast(d.io);
+            while (slot.readers != 0) slot.ready.waitUncancelable(d.io, &d.mutex);
+        }
+        const bounds = slot.span.bounds;
+        d.in_flight -= bounds.end - bounds.start + 1;
+        slot.state = .free;
+        d.capacity.broadcast(d.io);
+        self.* = undefined;
+    }
+};
+
+const Slot = struct {
+    state: enum { free, reading, done } = .free,
+    span: Span = undefined,
+    output: RangeOutput = undefined,
+    ready: Io.Condition = .init,
+    readers: usize = 0,
+    failure: ?anyerror = null,
+
+    /// Pin the producer's buffers across the copy. Neither the source nor memcpy holds the lock.
+    fn join(slot: *Slot, d: *Download, dest: Span) !bool {
+        slot.readers += 1;
+        defer {
+            slot.readers -= 1;
+            if (slot.readers == 0 and slot.state == .done) slot.ready.signal(d.io);
+        }
+        while (slot.state == .reading) try slot.ready.wait(d.io, &d.mutex);
+        if (slot.failure) |err| {
+            if (err == error.Canceled) return false;
+            return err;
+        }
+        d.mutex.unlock(d.io);
+        defer d.mutex.lockUncancelable(d.io);
+        slot.span.copyTo(dest);
+        return true;
+    }
+};
+
+/// Waits for overlapping reads or capacity. Complete issued work before waiting on it.
+/// Returns null when all destinations are filled. Discard the request on failure.
+pub fn next(self: *Download, req: *Request) !?Operation {
+    if (req.pending == null) return null;
+    try self.mutex.lock(self.io);
+    defer self.mutex.unlock(self.io);
+    while (req.pending) |span| {
+        const start = span.bounds.start;
+        var last = span.bounds.end;
+        var free: ?*Slot = null;
+        var overlap: ?*Slot = null;
+        for (self.slots) |*slot| {
+            switch (slot.state) {
+                .free => if (free == null) {
+                    free = slot;
+                },
+                .done => {},
+                .reading => {
+                    const b = slot.span.bounds;
+                    if (b.end < start or b.start > last or !hashing.eql(slot.span.id(), span.id())) continue;
+                    if (overlap == null or b.start < overlap.?.span.bounds.start) overlap = slot;
+                    if (b.start <= start) break;
+                },
+            }
+        }
+        if (overlap) |slot| {
+            const b = slot.span.bounds;
+            if (b.start <= start or b.end >= last or req.tail == null) {
+                const shared = span.slice(@max(b.start, start), @min(b.end, last));
+                if (try slot.join(self, shared)) req.remove(shared.bounds);
+                continue;
+            }
+            last = b.start - 1;
+        }
+        last = @min(last, start +| (self.max_bytes - 1));
+        const len = last - start + 1;
+        if (free == null or len > self.max_bytes - self.in_flight) {
+            try self.capacity.wait(self.io, &self.mutex);
+            continue;
+        }
+        const slot = free.?;
+        slot.span = span.slice(start, last);
+        slot.output = .init(slot.span);
+        slot.state = .reading;
+        self.in_flight += len;
+        req.remove(slot.span.bounds);
+        return .{ .id = span.id(), .range = slot.span.bounds, .writer = &slot.output.writer, .session = self, .slot = slot };
+    }
+    return null;
+}
+
+/// A window into a sorted contiguous run. Bounds may clip either end of any destination.
+const Span = struct {
+    ranges: []const Range,
+    bounds: ByteRange,
+
+    fn init(ranges: []const Range, last: u64) Span {
+        return .{ .ranges = ranges, .bounds = .{ .start = ranges[0].start, .end = last } };
+    }
+
+    fn id(self: Span) hashing.Hash {
+        return self.ranges[0].id;
+    }
+
+    fn slice(self: Span, start: u64, end: u64) Span {
+        var ranges = self.ranges;
+        while (ranges[0].last() < start) ranges = ranges[1..];
+        return .{ .ranges = ranges, .bounds = .{ .start = start, .end = end } };
+    }
+
+    fn pop(self: *Span) ?Range {
+        while (self.ranges.len != 0) {
+            var r = self.ranges[0];
+            if (r.start > self.bounds.end) return null;
+            self.ranges = self.ranges[1..];
+            if (r.last() < self.bounds.start) continue;
+            const start = @max(r.start, self.bounds.start);
+            const end = @min(r.last(), self.bounds.end);
+            r.dest = r.dest[@intCast(start - r.start)..][0..@intCast(end - start + 1)];
+            r.start = start;
+            return r;
+        }
+        return null;
+    }
+
+    fn copyTo(self: Span, dest: Span) void {
+        var src = self.slice(dest.bounds.start, dest.bounds.end);
+        var out = RangeOutput.init(dest);
+        var pos = dest.bounds.start;
+        while (src.pop()) |r| {
+            if (r.last() < pos) continue;
+            out.writer.writeAll(r.dest[@intCast(pos - r.start)..]) catch unreachable;
+            if (r.last() == dest.bounds.end) break;
+            pos = r.last() + 1;
+        }
+        out.finish() catch unreachable;
+    }
+};
+
+const Batch = struct {
+    allocator: std.mem.Allocator,
+    io: Io,
+    source: Source,
+    session: ?*Download = null,
+
+    fn run(self: Batch, ranges: []const Range, concurrency: usize) !void {
+        if (concurrency == 0) return error.InvalidConcurrency;
+        var count: usize = 0;
+        var ordered = true;
+        var prev: ?*const Range = null;
+        for (ranges) |*r| {
+            if (r.dest.len == 0) continue;
+            if (r.dest.len - 1 > std.math.maxInt(u64) - r.start) return error.InvalidRange;
+            if (prev) |p| ordered = ordered and !Range.less({}, r.*, p.*);
+            prev = r;
+            count += 1;
+        }
+        if (count == 0) return;
+        const owned = if (ordered and count == ranges.len) null else try self.allocator.alloc(Range, count);
+        defer if (owned) |items| self.allocator.free(items);
+        if (owned) |items| {
+            var n: usize = 0;
+            for (ranges) |r| {
+                if (r.dest.len == 0) continue;
+                items[n] = r;
+                n += 1;
+            }
+            if (!ordered) std.mem.sort(Range, items, {}, Range.less);
+        }
+        const sorted: []const Range = owned orelse ranges;
+        const first = rangeRun(sorted);
+        if (first.len == count) return self.readRun(sorted, first.last);
+        var workers: usize = 1;
+        var i = first.len;
+        while (workers < concurrency and i < count) : (workers += 1)
+            i += rangeRun(sorted[i..]).len;
+        var index: std.atomic.Value(usize) = .init(0);
+        try concurrent.runWorkers(self.allocator, self.io, workers, readRuns, .{ self, sorted, &index });
+    }
+
+    fn rangeRun(ranges: []const Range) struct { len: usize, last: u64 } {
+        var last = ranges[0].last();
+        for (ranges[1..], 1..) |r, i| {
+            if (r.start > last +| 1 or !hashing.eql(ranges[0].id, r.id)) return .{ .len = i, .last = last };
+            last = @max(last, r.last());
+        }
+        return .{ .len = ranges.len, .last = last };
+    }
+
+    fn readRuns(self: Batch, ranges: []const Range, index: *std.atomic.Value(usize)) !void {
+        var start = index.load(.monotonic);
+        while (start < ranges.len) {
+            const group = rangeRun(ranges[start..]);
+            const end = start + group.len;
+            if (index.cmpxchgStrong(start, end, .monotonic, .monotonic)) |other| {
+                start = other;
+                continue;
+            }
+            try self.readRun(ranges[start..end], group.last);
+            start = index.load(.monotonic);
+        }
+    }
+
+    fn readRun(self: Batch, ranges: []const Range, last: u64) !void {
+        const span = Span.init(ranges, last);
+        if (self.session) |session| {
+            var req: Request = .{ .pending = span };
+            return session.execute(&req);
+        }
+        var out = RangeOutput.init(span);
+        try self.source.read(span.id(), span.bounds, &out.writer);
+        try out.finish();
+    }
+};
+
+const RangeOutput = struct {
+    writer: std.Io.Writer,
+    start: u64,
+    remaining: Span,
+
+    fn init(span: Span) RangeOutput {
+        var remaining = span;
+        const first = remaining.pop().?;
+        return .{
+            .writer = .{ .buffer = first.dest, .vtable = &.{ .drain = RangeOutput.drain } },
+            .start = first.start,
+            .remaining = remaining,
+        };
+    }
+
+    fn finish(self: *RangeOutput) !void {
+        if (self.writer.end != self.writer.buffer.len or self.advance()) return error.SizeMismatch;
+    }
+
+    /// Copy the covered prefix from the last full destination and expose only the missing suffix.
+    fn advance(self: *RangeOutput) bool {
+        const w = &self.writer;
+        while (self.remaining.pop()) |r| {
+            const covered = w.buffer[@intCast(r.start - self.start)..];
+            const n = @min(r.dest.len, covered.len);
+            @memcpy(r.dest[0..n], covered[0..n]);
+            if (n == r.dest.len) continue;
+            self.start = r.start;
+            w.buffer = r.dest;
+            w.end = n;
+            return true;
+        }
+        return false;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *RangeOutput = @alignCast(@fieldParentPtr("writer", w));
+        if (w.end == w.buffer.len and !self.advance()) return error.WriteFailed;
+        for (data, 0..) |part, i| {
+            if (part.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+            const n = @min(w.buffer.len - w.end, part.len);
+            @memcpy(w.buffer[w.end..][0..n], part[0..n]);
+            w.end += n;
+            return n;
+        }
+        return 0;
+    }
+};

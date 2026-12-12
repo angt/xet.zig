@@ -34,6 +34,7 @@ a virtual environment and put that environment's Python on `PATH`, or pass
 ```sh
 zig build bench-checkpoint -Doptimize=ReleaseFast
 zig build bench-checkpoint -Doptimize=ReleaseFast -- --delay-ms 2 --rounds 6
+zig build bench-checkpoint -Doptimize=ReleaseFast -- --readers 64 --delay-ms 5 --shards 1 --tensors 16
 zig build bench-checkpoint -Doptimize=ReleaseFast -- --input-shards samples/*.safetensors
 ```
 
@@ -65,6 +66,12 @@ zig build bench-checkpoint -Doptimize=ReleaseFast -- \
 | `cold-file` | Keep the cold foreground handles on remote ranges and concurrently download each complete shard into an empty directory. `--jobs` bounds background fills. |
 | `mmap-scatter` | Reopen all populated files, map them, then copy tensors in the same shuffled order. The `local` row runs the same loop on the original files. |
 | `stage-first` | Download all shards into an empty directory, then reopen and run the mapped scatter. Timing includes both phases. |
+
+`--readers N` runs only `shared-page`. A barrier releases N independent reads
+of the first 4 KiB of the same shard. Each reader verifies its own buffer.
+The Zig adapter shares one download session for partial reads. Whole-file
+downloads stay verified. The CSV counts actual transfers, including requests
+from any reader that starts after the previous transfer has finished.
 
 Batched reads use up to `--range-jobs` concurrent ranges (4 by default).
 Each window holds up to `--batch-tensors` tensors (64) and `--batch-mib` MiB

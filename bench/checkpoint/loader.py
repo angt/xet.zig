@@ -5,6 +5,7 @@ import os
 import random
 import struct
 import sys
+import threading
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -278,7 +279,23 @@ def measure(job):
     stopped = False
     foreground = None
     try:
-        if mode == "mmap-scatter":
+        if mode == "shared-page":
+            n = job["readers"]
+            gate = threading.Barrier(n + 1, timeout=30)
+
+            def page():
+                gate.wait()
+                data = remote_get(entries[0], 0, 4096)
+                check(zlib.crc32(data), entries[0]["page_crc"])
+                return len(data)
+
+            with ThreadPoolExecutor(max_workers=n) as pool:
+                tasks = [pool.submit(page) for _ in range(n)]
+                start = time.monotonic()
+                gate.wait()
+                done = sum(task.result() for task in tasks)
+                foreground = time.monotonic() - start
+        elif mode == "mmap-scatter":
             done = mapped_scatter(entries, paths, job["seed"])
         elif mode in ("range-ordered", "range-scatter"):
             done = scatter(entries, remote_get, job["seed"] if mode == "range-scatter" else None)

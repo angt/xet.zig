@@ -2,6 +2,7 @@
 //! One Xorb can span completed files, and `close` seals the input so the last Xorb reaches `next`
 
 const std = @import("std");
+const constants = @import("constants.zig");
 const module = @This();
 const builtin = @import("builtin");
 const chunker = @import("chunker.zig");
@@ -116,6 +117,8 @@ pub const Session = struct {
     packing: storage.Packing,
     /// Io used for parallel hashing
     io: ?std.Io,
+    /// Reused by streaming uploads.
+    read_buffer: []u8 = &.{},
     /// Work waiting for `next`
     queue: std.ArrayList(QueueNode) = .empty,
     /// First entry of `queue` that was not issued
@@ -128,6 +131,8 @@ pub const Session = struct {
     closed: bool = false,
     /// File that currently owns the session
     active: ?u64 = null,
+    /// Caller identifier for the active file
+    file_id: FileId = undefined,
     /// Identifier for the next file
     next_id: u64 = 0,
 
@@ -160,14 +165,14 @@ pub const Session = struct {
         for (self.queue.items[self.queue_head..]) |node| {
             node.work.deinit(self.allocator);
         }
+        self.allocator.free(self.read_buffer);
         self.queue.deinit(self.allocator);
         self.packing.deinit();
         self.index.deinit();
         self.* = undefined;
     }
 
-    /// Starts one file
-    /// The file must stay at its address until `deinit`
+    /// One file may be active at a time. The listener borrows the session.
     pub fn beginFile(
         self: *Session,
         file: *module.File,
@@ -183,20 +188,34 @@ pub const Session = struct {
         const id = self.next_id;
         self.next_id +%= 1;
         self.active = id;
+        self.file_id = file_id;
         self.point_gen = id;
         self.point = self.index.checkpoint();
         var pub_opts = storage.PublisherOptions.fromPack(opts);
         pub_opts.dedup_source = self.source();
         pub_opts.io = self.io;
         self.packing.writer.new_xorb_listener = .{ .context = self, .callback = addXorb };
-        file.init(self, id, file_id, pub_opts) catch |err| {
-            self.rollback(id);
-            return err;
-        };
+        pub_opts.operation_listener = .{ .context = self, .callback = enqueue };
+        errdefer self.rollback(id);
+        file.* = .{ .session = self, .id = id };
+        try self.packing.beginInto(&file.publisher, pub_opts, .{ .context = self, .callback = enqueueFinal });
     }
 
-    /// Adds a whole in-memory file and queues its plan for publication
+    /// Streams a file from a reader and queues its plan for publication.
     pub fn addFile(
+        self: *Session,
+        file_id: FileId,
+        reader: *std.Io.Reader,
+        opts: storage.PackOptions,
+    ) !storage.PublishResult {
+        var file: module.File = undefined;
+        try self.beginFile(&file, file_id, opts);
+        defer file.deinit();
+        return finishReader(&file, reader);
+    }
+
+    /// Adds a whole in-memory file and queues its plan for publication.
+    pub fn addBytes(
         self: *Session,
         file_id: FileId,
         input: []const u8,
@@ -305,8 +324,8 @@ pub const Session = struct {
     }
 
     fn enqueue(raw: *anyopaque, operation: storage.Operation) !storage.OperationDisposition {
-        const self: *module.File = @ptrCast(@alignCast(raw));
-        return self.session.push(self.id, self.file_id, operation);
+        const self: *Session = @ptrCast(@alignCast(raw));
+        return self.push(self.active, self.file_id, operation);
     }
 
     /// The final Xorb belongs to the session even when its chunks span files
@@ -380,6 +399,14 @@ pub const Session = struct {
         try self.index.addXorb(object);
     }
 
+    fn finishFile(self: *Session, publisher: *storage.Publisher) !storage.PublishResult {
+        errdefer publisher.abort();
+        const result = try self.packing.endFile(publisher);
+        self.commit();
+        self.active = null;
+        return result;
+    }
+
     fn commit(self: *Session) void {
         if (self.point) |*point| point.deinit(self.allocator);
         self.point = null;
@@ -395,110 +422,111 @@ pub const Session = struct {
 
 /// One file being added to a session
 /// Writes go through `write`, `reuse` or the embedded writer
-pub const File = struct {
-    /// Session the file belongs to
-    session: *Session,
-    /// Identifies the file inside the session
-    id: u64,
-    /// Caller identifier for the file
-    file_id: FileId,
-    /// Packs the file bytes
-    publisher: storage.Publisher,
-    /// Standard writer that forwards to `write` and keeps the first error
-    interface: std.Io.Writer,
-    /// First error raised through the writer interface
-    err: ?anyerror,
-    /// Lifecycle state of the file
-    state: enum { active, finished, failed } = .active,
+pub const File = FileFor(Session, Session.rollback, Session.finishFile);
 
-    fn init(
-        self: *File,
-        session: *Session,
+/// The queue and HTTP backends differ only in how they roll back or commit a file.
+pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finishFile: anytype) type {
+    return struct {
+        const Self = @This();
+        /// Session the file belongs to
+        session: *Owner,
+        /// Identifies the file inside the session
         id: u64,
-        file_id: FileId,
-        opts: storage.PublisherOptions,
-    ) !void {
-        self.session = session;
-        self.id = id;
-        self.file_id = file_id;
-        self.state = .active;
-        self.interface = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} };
-        self.err = null;
-        var file_opts = opts;
-        file_opts.operation_listener = .{ .context = self, .callback = Session.enqueue };
-        try session.packing.beginInto(
-            &self.publisher,
-            file_opts,
-            .{ .context = session, .callback = Session.enqueueFinal },
-        );
-    }
+        /// Packs the file bytes
+        publisher: storage.Publisher = undefined,
+        /// Standard writer that forwards to `write` and keeps the first error
+        interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+        /// First error raised through the writer interface
+        err: ?anyerror = null,
+        /// Lifecycle state of the file
+        state: enum { active, finished, failed } = .active,
 
-    /// Discards an unfinished file and rolls back its queued work
-    pub fn deinit(self: *File) void {
-        if (self.session.active == self.id and self.state != .finished) {
-            self.publisher.abort();
-            self.session.rollback(self.id);
+        /// Discards an unfinished file and rolls back its queued work
+        pub fn deinit(self: *Self) void {
+            if (self.session.active == self.id and self.state != .finished) {
+                self.publisher.abort();
+                rollback(self.session, self.id);
+            }
+            self.publisher.deinit();
+            self.* = undefined;
         }
-        self.publisher.deinit();
-        self.* = undefined;
-    }
 
-    fn requireActive(self: *const File) !void {
-        if (self.state == .failed) return error.WriteFailed;
-        if (self.state == .finished) return error.AlreadyFinished;
-    }
+        fn requireActive(self: *const Self) !void {
+            if (self.state == .failed) return error.WriteFailed;
+            if (self.state == .finished) return error.AlreadyFinished;
+        }
 
-    fn fail(self: *File) void {
-        self.state = .failed;
-        self.publisher.abort();
-        self.session.rollback(self.id);
-    }
+        fn fail(self: *Self) void {
+            self.state = .failed;
+            self.publisher.abort();
+            rollback(self.session, self.id);
+        }
 
-    /// Adds the next bytes of the file
-    /// A failed write makes the file terminal
-    pub fn write(self: *File, input: []const u8) !void {
-        try self.requireActive();
-        errdefer self.fail();
-        try self.publisher.write(input);
-    }
+        /// Adds the next bytes of the file
+        /// A failed write makes the file terminal
+        pub fn write(self: *Self, input: []const u8) !void {
+            try self.requireActive();
+            errdefer self.fail();
+            try self.publisher.write(input);
+        }
 
-    /// Adds a run of chunks the destination already stores
-    /// The caller proves the destination can retrieve the Xorb and that `run` matches it
-    /// A splice must fall on chunk boundaries of the new file
-    /// Direct reuse keeps the file ID but omits the whole-file SHA-256
-    pub fn reuse(self: *File, run: Session.Run) !void {
-        try self.requireActive();
-        errdefer self.fail();
-        try self.publisher.reuse(run.xorb_hash, run.chunk_index_start, run.nodes);
-    }
+        /// Adds a run of chunks the destination already stores
+        /// The caller proves the destination can retrieve the Xorb and that `run` matches it
+        /// A splice must fall on chunk boundaries of the new file
+        /// Direct reuse keeps the file ID but omits the whole-file SHA-256
+        pub fn reuse(self: *Self, run: Session.Run) !void {
+            try self.requireActive();
+            errdefer self.fail();
+            try self.publisher.reuse(run.xorb_hash, run.chunk_index_start, run.nodes);
+        }
 
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *File = @alignCast(@fieldParentPtr("interface", w));
-        for (data[0 .. data.len - 1]) |part| self.write(part) catch |err| {
-            self.err = err;
-            return error.WriteFailed;
-        };
-        for (0..splat) |_| self.write(data[data.len - 1]) catch |err| {
-            self.err = err;
-            return error.WriteFailed;
-        };
-        return std.Io.Writer.countSplat(data, splat);
-    }
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *Self = @alignCast(@fieldParentPtr("interface", w));
+            for (data[0 .. data.len - 1]) |part| self.write(part) catch |err| {
+                self.err = err;
+                return error.WriteFailed;
+            };
+            for (0..splat) |_| self.write(data[data.len - 1]) catch |err| {
+                self.err = err;
+                return error.WriteFailed;
+            };
+            return std.Io.Writer.countSplat(data, splat);
+        }
 
-    /// Queues the file for the next `flushBatch` or `finish`
-    pub fn finish(self: *File) !storage.PublishResult {
-        try self.requireActive();
-        self.state = .finished;
-        errdefer self.state = .failed;
-        const session = self.session;
-        errdefer session.rollback(self.id);
-        errdefer self.publisher.abort();
-        const result = try session.packing.endFile(&self.publisher);
-        session.commit();
-        if (session.active == self.id) session.active = null;
-        return result;
+        /// Queues the file for the next `flushBatch` or `finish`
+        pub fn finish(self: *Self) !storage.PublishResult {
+            try self.requireActive();
+            self.state = .finished;
+            errdefer self.state = .failed;
+            errdefer rollback(self.session, self.id);
+            return finishFile(self.session, &self.publisher);
+        }
+    };
+}
+
+/// Uses the caller's buffered bytes directly and reuses one large read buffer per session.
+pub fn finishReader(file: anytype, source: *std.Io.Reader) !storage.PublishResult {
+    const self = file.session;
+    const buffered = source.buffered();
+    if (buffered.len != 0) {
+        try file.write(buffered);
+        source.toss(buffered.len);
     }
-};
+    var first: [128 * 1024]u8 = undefined;
+    var buffer: []u8 = &first;
+    while (true) {
+        const n = try source.readSliceShort(buffer);
+        if (n < buffer.len) {
+            if (n != 0) try file.publisher.writeLast(buffer[0..n]);
+            break;
+        }
+        try file.write(buffer);
+        if (self.read_buffer.len == 0)
+            self.read_buffer = try self.allocator.alloc(u8, constants.target_xorb_size);
+        buffer = self.read_buffer;
+    }
+    return file.finish();
+}
 
 test "finish refuses to publish when a worker fails while it drains" {
     const support = @import("test_support");
@@ -517,7 +545,7 @@ test "finish refuses to publish when a worker fails while it drains" {
     defer destination.deinit();
     var session = Session.init(allocator, destination.store(), .{});
     defer session.deinit();
-    _ = try session.addFile(1, "alpha", .{ .compression = .none, .max_xorb_chunks = 1 });
+    _ = try session.addBytes(1, "alpha", .{ .compression = .none, .max_xorb_chunks = 1 });
     var operation = session.next().?;
     var hook = Hook{ .operation = &operation };
     test_hook.finish = .{ .context = &hook, .callback = Hook.cancel };
@@ -540,6 +568,6 @@ test "invalid prepared chunks release the file and an empty manifest is valid" {
         .{ .hash = hashing.data(""), .data = "" },
     }, .{}));
     const empty = try session.addChunks(1, &.{}, .{});
-    const streamed = try session.addFile(2, "", .{});
+    const streamed = try session.addBytes(2, "", .{});
     try std.testing.expectEqual(streamed, empty);
 }

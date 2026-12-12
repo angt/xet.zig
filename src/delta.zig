@@ -159,12 +159,8 @@ pub const Cursor = struct {
     pub const Opener = recon.Opener;
     /// One object read
     pub const Request = recon.Request;
-    /// Reads files from one MDB shard
-    pub const Index = recon.Index;
     /// Frame table of one Xorb
     pub const Frames = @import("xorb.zig").Frames;
-    /// Builds a checked whole-file plan from a shard
-    pub const fromShard = recon.planFromShard;
 
     /// Finds a location for a term that the plan does not cover
     /// Called for missing runs only, and null selects the plan location

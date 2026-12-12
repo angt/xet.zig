@@ -1026,7 +1026,7 @@ test "readRanges joins adjacent, overlapping and nested reads and detects short 
     const chunks = [_]xet.xorb.Chunk{.{ .data = "0123456789", .hash = xet.hash.data("0123456789") }};
     var object = try xet.xorb.serialize(a, &chunks, .lz4);
     defer object.deinit(a);
-    var responses = [_]support.HttpResponse{ .{ .status = .not_found }, .{}, .{}, .{}, .{} };
+    var responses = [_]support.HttpResponse{ .{ .status = .not_found }, .{}, .{}, .{}, .{}, .{}, .{} };
     var server = try support.Loopback.init(a, io, &responses);
     defer server.deinit();
     const url = try server.objectUrl(a);
@@ -1039,6 +1039,8 @@ test "readRanges joins adjacent, overlapping and nested reads and detects short 
     responses[2] = .{ .status = .partial_content, .body = object.bytes, .content_range = content_range };
     responses[3] = responses[1];
     responses[4] = responses[2];
+    responses[5] = responses[1];
+    responses[6] = responses[2];
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
@@ -1061,6 +1063,10 @@ test "readRanges joins adjacent, overlapping and nested reads and detects short 
     try std.testing.expectEqualStrings("23452345473456", &overlap);
     try std.testing.expectError(error.InvalidRange, client.readRanges(&.{.{ .id = id, .start = std.math.maxInt(u64), .dest = buf[0..2] }}, 1));
     try std.testing.expectError(error.SizeMismatch, client.readRanges(&.{.{ .id = id, .start = 1, .dest = &buf }}, 1));
+    var sink: std.Io.Writer = .fixed(&buf);
+    const source = client.source();
+    try std.testing.expectError(error.InvalidRange, source.read(id, .{ .start = 4, .end = 3 }, &sink));
+    try std.testing.expectError(error.SizeMismatch, source.read(id, .{ .start = 1, .end = 12 }, &sink));
     try server.finish();
     try std.testing.expectEqualStrings("bytes=1-7", server.exchanges.items[1].range.?);
     try std.testing.expectEqualStrings("bytes=1-12", server.exchanges.items[3].range.?);
@@ -1079,4 +1085,237 @@ test "readRanges joins workers before returning a failed transfer" {
     for (&ranges, 0..) |*r, i| r.* = .{ .id = xet.hash.zero, .start = 2 * i, .dest = buf[i..][0..1] };
     try std.testing.expectError(error.BadRequest, client.readRanges(&ranges, 3));
     try std.testing.expectEqualStrings("!!!", &buf);
+}
+
+fn waitForReaders(session: *xet.Download, n: usize) !void {
+    for (0..5000) |_| {
+        session.mutex.lockUncancelable(session.io);
+        var count: usize = 0;
+        for (session.slots) |*slot| count += slot.readers;
+        session.mutex.unlock(session.io);
+        if (count == n) return;
+        try std.Io.sleep(session.io, .fromMilliseconds(1), .awake);
+    }
+    return error.ReadersDidNotJoin;
+}
+
+test "download session shares one HTTP reconstruction and object across 64 independent reads without a cache" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var data: [8192]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(213);
+    rng.random().bytes(&data);
+    const id = xet.hash.data(&data);
+    const chunks = [_]xet.xorb.Chunk{.{ .data = &data, .hash = id }};
+    var object = try xet.xorb.serialize(a, &chunks, .none);
+    defer object.deinit(a);
+    var responses: [2]support.HttpResponse = @splat(.{});
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const body = try makeReconJson(a, url, &object, data.len, 1024);
+    defer a.free(body);
+    const content_range = try std.fmt.allocPrint(a, "bytes 0-{d}/{d}", .{ object.bytes.len - 1, object.bytes.len });
+    defer a.free(content_range);
+    responses[0].body = body;
+    responses[1] = .{ .status = .partial_content, .body = object.bytes, .content_range = content_range };
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    var session = try client.downloadSession(a, .{ .max_requests = 1, .max_bytes = 4096 });
+    defer session.deinit();
+    var buffers: [64][4096]u8 = undefined;
+    var tasks: [buffers.len]std.Io.Future(anyerror!void) = undefined;
+    var started: usize = 0;
+    defer for (tasks[0..started]) |*task| {
+        task.cancel(io) catch {};
+    };
+    for (&tasks, &buffers) |*task, *buf| {
+        task.* = try io.concurrent(xet.Download.read, .{ &session, id, 1024, buf });
+        started += 1;
+    }
+    try waitForReaders(&session, 63);
+    try server.start();
+    for (&tasks, &buffers) |*task, *buf| {
+        try task.await(io);
+        try std.testing.expectEqualSlices(u8, data[1024..5120], buf);
+    }
+    try server.finish();
+    try std.testing.expectEqual(2, server.exchanges.items.len);
+    try std.testing.expectEqualStrings("bytes=1024-5119", server.exchanges.items[0].range.?);
+    try std.testing.expectEqualStrings("/object", server.exchanges.items[1].target);
+}
+
+const MemorySource = struct {
+    calls: std.atomic.Value(usize) = .init(0),
+
+    fn source(self: *MemorySource) xet.Download.Source {
+        return .{ .context = self, .read_fn = read };
+    }
+
+    fn read(ctx: *anyopaque, id: xet.Hash, range: xet.Download.ByteRange, w: *std.Io.Writer) !void {
+        const self: *MemorySource = @ptrCast(@alignCast(ctx));
+        _ = self.calls.fetchAdd(1, .monotonic);
+        var offset = range.start;
+        while (true) : (offset += 1) {
+            try w.writeByte(@as(u8, @truncate(offset)) +% id[0]);
+            if (offset == range.end) break;
+        }
+    }
+};
+
+test "download session splits scatter runs at the byte limit and never retains completed reads" {
+    const a = std.testing.allocator;
+    var memory: MemorySource = .{};
+    try std.testing.expectError(error.InvalidConcurrency, xet.Download.init(a, std.testing.io, memory.source(), .{ .max_requests = 0 }));
+    try std.testing.expectError(error.InvalidOptions, xet.Download.init(a, std.testing.io, memory.source(), .{ .max_bytes = 0 }));
+    var d = try xet.Download.init(a, std.testing.io, memory.source(), .{ .max_bytes = 4 });
+    defer d.deinit();
+    const id = xet.hash.zero;
+    var buf: [19]u8 = undefined;
+    const ranges = [_]xet.Download.Range{
+        .{ .id = id, .start = 6, .dest = buf[0..7] },
+        .{ .id = id, .start = 4, .dest = buf[7..9] },
+        .{ .id = id, .start = 2, .dest = buf[9..17] },
+        .{ .id = id, .start = 12, .dest = buf[17..] },
+    };
+    try d.readRanges(&ranges);
+    for (ranges) |r| for (r.dest, r.start..) |byte, i| try std.testing.expectEqual(i, byte);
+    try std.testing.expectEqual(3, memory.calls.load(.monotonic));
+    @memset(&buf, 0);
+    try d.read(id, 2, buf[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 3, 4, 5 }, buf[0..4]);
+    try std.testing.expectEqual(4, memory.calls.load(.monotonic));
+    try d.read(id, std.math.maxInt(u64), buf[0..1]);
+    try std.testing.expectEqual(255, buf[0]);
+    try d.read(id, std.math.maxInt(u64), &.{});
+    try std.testing.expectError(error.InvalidRange, d.read(id, std.math.maxInt(u64), &buf));
+    try std.testing.expectError(error.InvalidRange, xet.Download.Request.init(&ranges));
+}
+
+test "download session shares a scattered middle and reads only the two missing ends" {
+    const io = std.testing.io;
+    var memory: MemorySource = .{};
+    var d = try xet.Download.init(std.testing.allocator, io, memory.source(), .{});
+    defer d.deinit();
+    const id = xet.hash.zero;
+    var buf: [12]u8 = undefined;
+    const first = [_]xet.Download.Range{
+        .{ .id = id, .start = 5, .dest = buf[0..5] },
+        .{ .id = id, .start = 7, .dest = buf[5..6] },
+        .{ .id = id, .start = 8, .dest = buf[6..12] },
+    };
+    var req = try xet.Download.Request.init(&first);
+    var op = (try d.next(&req)).?;
+    var dest: [24]u8 = undefined;
+    const other = [_]xet.Download.Range{
+        .{ .id = id, .start = 2, .dest = dest[0..7] },
+        .{ .id = id, .start = 8, .dest = dest[7..19] },
+        .{ .id = id, .start = 9, .dest = dest[19..24] },
+    };
+    var task = try io.concurrent(xet.Download.readRanges, .{ &d, &other });
+    defer task.cancel(io) catch {};
+    try waitForReaders(&d, 1);
+    try op.run();
+    try task.await(io);
+    try std.testing.expect(try d.next(&req) == null);
+    try std.testing.expectEqual(3, memory.calls.load(.monotonic));
+    for (first ++ other) |r| for (r.dest, r.start..) |byte, i| try std.testing.expectEqual(i, byte);
+}
+
+test "download session isolates canceled readers and retries canceled producers" {
+    const io = std.testing.io;
+    var memory: MemorySource = .{};
+    var d = try xet.Download.init(std.testing.allocator, io, memory.source(), .{ .max_requests = 1 });
+    defer d.deinit();
+    const id = xet.hash.zero;
+    var buf: [16]u8 = undefined;
+    const ranges = [_]xet.Download.Range{.{ .id = id, .start = 0, .dest = &buf }};
+    for (0..4) |i| {
+        var req = try xet.Download.Request.init(&ranges);
+        var op = (try d.next(&req)).?;
+        var dest: [8]u8 = @splat(88);
+        var task = try io.concurrent(xet.Download.read, .{ &d, id, 4, &dest });
+        defer task.cancel(io) catch {};
+        try waitForReaders(&d, 1);
+        switch (i) {
+            0 => {
+                try std.testing.expectError(error.Canceled, task.cancel(io));
+                try op.run();
+            },
+            1 => {
+                op.fail(error.TestFailure);
+                try std.testing.expectError(error.TestFailure, task.await(io));
+            },
+            2 => {
+                try op.writer.writeByte(0);
+                try std.testing.expectError(error.SizeMismatch, op.complete());
+                try std.testing.expectError(error.SizeMismatch, task.await(io));
+            },
+            else => {
+                op.deinit();
+                try task.await(io);
+                try std.testing.expectEqualSlices(u8, &.{ 4, 5, 6, 7, 8, 9, 10, 11 }, &dest);
+                continue;
+            },
+        }
+        try std.testing.expectEqualSlices(u8, &@as([8]u8, @splat(88)), &dest);
+    }
+    try std.testing.expectEqual(2, memory.calls.load(.monotonic));
+}
+
+test "download session enforces limits across concurrent batches and isolates file IDs" {
+    const io = std.testing.io;
+    const Probe = struct {
+        mutex: std.Io.Mutex = .init,
+        active: usize = 0,
+        bytes: u64 = 0,
+        limit: xet.Download.Options,
+
+        fn read(ctx: *anyopaque, id: xet.Hash, range: xet.Download.ByteRange, w: *std.Io.Writer) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const len = range.end - range.start + 1;
+            self.mutex.lockUncancelable(io);
+            self.active += 1;
+            self.bytes += len;
+            const valid = self.bytes <= self.limit.max_bytes and self.active <= self.limit.max_requests;
+            self.mutex.unlock(io);
+            defer {
+                self.mutex.lockUncancelable(io);
+                self.bytes -= len;
+                self.active -= 1;
+                self.mutex.unlock(io);
+            }
+            if (!valid) return error.BudgetExceeded;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            try w.splatByteAll(id[0], @intCast(len));
+        }
+
+        fn batch(d: *xet.Download, seed: u8) !void {
+            var buffers: [8][39]u8 = undefined;
+            var ranges: [8]xet.Download.Range = undefined;
+            for (&ranges, &buffers, 0..) |*r, *buf, i| {
+                const b: u8 = @intCast((i * 3 + seed) % 8);
+                r.* = .{ .id = @splat(b), .start = (seed * 11 + b) % 23, .dest = buf };
+            }
+            try d.readRanges(&ranges);
+            for (ranges) |r| try std.testing.expect(std.mem.allEqual(u8, r.dest, r.id[0]));
+        }
+    };
+    for ([_]xet.Download.Options{
+        .{ .max_requests = 2, .max_bytes = 1024 },
+        .{ .max_requests = 6, .max_bytes = 48 },
+    }) |opts| {
+        var probe: Probe = .{ .limit = opts };
+        var d = try xet.Download.init(std.testing.allocator, io, .{ .context = &probe, .read_fn = Probe.read }, opts);
+        defer d.deinit();
+        var first = try io.concurrent(Probe.batch, .{ &d, 0 });
+        defer first.cancel(io) catch {};
+        var second = try io.concurrent(Probe.batch, .{ &d, 1 });
+        defer second.cancel(io) catch {};
+        try Probe.batch(&d, 2);
+        try first.await(io);
+        try second.await(io);
+    }
 }

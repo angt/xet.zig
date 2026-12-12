@@ -16,6 +16,7 @@ def digest(data):
 
 class CAS(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 256
 
     def __init__(self, delay_ms):
         super().__init__(("127.0.0.1", 0), Handler)

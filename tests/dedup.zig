@@ -149,7 +149,8 @@ fn uploadRepeatedAbc(
     if (!streaming) return support.uploadBytes(client, "AAA", .{ .compression = .none });
     var session = try client.uploadSession(allocator, .{ .compression = .none });
     defer session.deinit();
-    var file = try session.beginFile();
+    var file: xet.Client.UploadSession.File = undefined;
+    try session.beginFile(&file);
     defer file.deinit();
     for ("AAA") |byte| try file.write(&.{byte});
     const result = try file.finish();
@@ -401,7 +402,7 @@ test "directory uploads probe once per session and still look up sampled chunks"
     }
     for ([_][]const u8{ "", ordinary, "BBB", &sampled, ordinary, &sampled }) |input| {
         var reader = std.Io.Reader.fixed(input);
-        try session.addFile(&reader);
+        _ = try session.addFile(&reader);
     }
     try session.finish();
     try server.finish();

@@ -2,6 +2,8 @@
 //! Every module is reached through this root, so the tests exercise the real code
 
 pub const Client = @import("http.zig").Client;
+pub const Download = @import("root.zig").Download;
+pub const Manifest = @import("root.zig").Manifest;
 pub const Pack = @import("pack.zig");
 pub const Hash = hash.Hash;
 pub const hash = @import("hash.zig");
