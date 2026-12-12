@@ -1243,6 +1243,49 @@ pub const UploadSession = struct {
         return file.finish();
     }
 
+    /// Adds a scanned file. On a deduplication miss a previous file ID lets
+    /// the client verify and reuse complete Xorbs from its reconstruction.
+    /// The nodes follow the same contract as File.writeIndexed.
+    pub fn addIndexed(self: *UploadSession, source: std.Io.File, nodes: []const hashing.Node, base: ?hashing.Hash) !storage.PublishResult {
+        var file: UploadFile = undefined;
+        try self.beginFile(&file);
+        defer file.deinit();
+        const io = self.client.http_client.io;
+        var start: usize = 0;
+        var offset: u64 = 0;
+        if (try self.basePlan(nodes, base)) |value| {
+            var plan = value;
+            defer plan.deinit(self.client.allocator);
+            var matches = try recon.XorbMatches.init(plan.terms, nodes);
+            while (try matches.next(self.allocator)) |match| {
+                try file.writeIndexed(io, source, offset, nodes[start..match.start]);
+                try file.reuse(.{
+                    .xorb_hash = match.term.hash,
+                    .chunk_index_start = 0,
+                    .nodes = nodes[match.start..match.end],
+                });
+                start = match.end;
+                offset = match.offset + match.term.unpacked_length;
+            }
+        }
+        try file.writeIndexed(io, source, offset, nodes[start..]);
+        return file.finish();
+    }
+
+    fn basePlan(self: *UploadSession, nodes: []const hashing.Node, base: ?hashing.Hash) !?recon.Plan {
+        const id = base orelse return null;
+        if (nodes.len == 0 or hashing.eql(id, hashing.zero)) return null;
+        if (try GlobalDedup.query(self, self.allocator, &.{nodes[0].hash})) |value| {
+            var hit = value;
+            hit.deinit(self.allocator);
+            return null;
+        }
+        return self.client.getPlan(id, null) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
+            else => null,
+        };
+    }
+
     /// Reads a complete file and queues its metadata for `flushBatch` or `finish`.
     pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !storage.PublishResult {
         var file: UploadFile = undefined;

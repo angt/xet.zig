@@ -354,9 +354,22 @@ chunk hashes on download requires reconstruction even on a verified file hit.
 For offline scans, use `xet.chunker.Chunker` or `xet.chunker.Iterator`.
 A normal HTTP reconstruction does not include expected chunk hashes.
 
-If the application already scanned a file, both HTTP and custom upload
-sessions can append an indexed range. Supply the original byte offset
-and the ordered nodes for that range.
+For a scanned file, pass its ordered chunk nodes to the HTTP session.
+The last argument is the previous file ID at this destination, or `null`.
+
+```zig
+const result = try session.addIndexed(source_file, nodes, previous_id);
+```
+
+If the first chunk lookup misses, the client can ask the CAS for the
+previous reconstruction. It compares complete Xorbs against local chunks
+at the same distance from either end of the file. This also covers a suffix
+shifted by an insertion or deletion. A match requires the same decoded
+length and Xorb hash. The client uses normal chunk deduplication for gaps
+or if the old plan is unavailable. The lookup fetches metadata only.
+
+For a range, both HTTP and custom upload sessions accept the original byte
+offset and the ordered nodes for that range.
 
 ```zig
 var file: xet.Client.UploadSession.File = undefined;

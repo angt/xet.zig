@@ -29,6 +29,66 @@ pub const Term = struct {
     range: Range,
 };
 
+/// Walks an old reconstruction and a local scan in order. A prefix uses
+/// offsets from the start, a shifted suffix uses offsets from the end.
+pub const XorbMatches = struct {
+    terms: []const Term,
+    nodes: []const hashing.Node,
+    delta: i128,
+    pos: u64 = 0,
+    used: usize = 0,
+    front: Cursor = .{},
+    back: Cursor = .{},
+
+    const Match = struct { term: Term, start: usize, end: usize, offset: u64 };
+
+    const Cursor = struct {
+        pos: u64 = 0,
+        index: usize = 0,
+
+        fn find(c: *Cursor, a: std.mem.Allocator, nodes: []const hashing.Node, offset: u64, term: Term, used: usize) !?Match {
+            while (c.index < nodes.len and c.pos < offset) : (c.index += 1)
+                c.pos += nodes[c.index].size;
+            if (c.pos != offset or c.index < used or term.range.end > nodes.len - c.index) return null;
+            const end = c.index + term.range.end;
+            const run = nodes[c.index..end];
+            var size: u64 = 0;
+            for (run) |node| size += node.size;
+            if (size != term.unpacked_length or !hashing.eql(try hashing.xorb(a, run), term.hash)) return null;
+            return .{ .term = term, .start = c.index, .end = end, .offset = offset };
+        }
+    };
+
+    pub fn init(terms: []const Term, nodes: []const hashing.Node) !XorbMatches {
+        var old: u64 = 0;
+        for (terms) |term| old = std.math.add(u64, old, term.unpacked_length) catch return error.InvalidSize;
+        var size: u64 = 0;
+        for (nodes) |node| {
+            if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidChunkSize;
+            size = std.math.add(u64, size, node.size) catch return error.FileTooLarge;
+        }
+        return .{ .terms = terms, .nodes = nodes, .delta = @as(i128, size) - old };
+    }
+
+    pub fn next(m: *XorbMatches, a: std.mem.Allocator) !?Match {
+        while (m.terms.len != 0) {
+            const term = m.terms[0];
+            m.terms = m.terms[1..];
+            const pos = m.pos;
+            m.pos += term.unpacked_length;
+            if (term.range.start != 0 or term.range.end == 0 or term.range.end > constants.max_xorb_chunks) continue;
+            const hit = try m.front.find(a, m.nodes, pos, term, m.used) orelse blk: {
+                if (m.delta == 0) continue;
+                const shifted = std.math.cast(u64, pos + m.delta) orelse continue;
+                break :blk try m.back.find(a, m.nodes, shifted, term, m.used) orelse continue;
+            };
+            m.used = hit.end;
+            return hit;
+        }
+        return null;
+    }
+};
+
 /// Finds whole terms, prefixes and suffixes backed by the same Xorb chunks.
 /// An interior slice needs frame lengths that a CAS plan does not provide.
 pub fn reuseOffsets(a: std.mem.Allocator, old: []const Term, target: []const Term) !?[]?u64 {
@@ -2673,4 +2733,41 @@ test "reuse follows moved ranges and requires a shared edge" {
     defer a.free(items);
     try std.testing.expectEqualSlices(?u64, &.{ 29, null, 7, 0, 7, null }, items);
     try std.testing.expect(try reuseOffsets(a, &.{first}, &.{whole}) == null);
+}
+
+test "cold reuse verifies complete Xorbs at both ends of a resized file" {
+    const a = std.testing.allocator;
+    const one: hashing.Node = .{ .hash = hashing.data("a"), .size = 1 };
+    const two: hashing.Node = .{ .hash = hashing.data("bb"), .size = 2 };
+    const extra: hashing.Node = .{ .hash = hashing.data("xyz"), .size = 3 };
+    const left: Term = .{ .hash = one.hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+    const right: Term = .{ .hash = try hashing.xorb(a, &.{ two, one }), .range = .{ .start = 0, .end = 2 }, .unpacked_length = 3 };
+    var inserted = try XorbMatches.init(&.{ left, right }, &.{ one, extra, two, one });
+    try std.testing.expectEqual(0, (try inserted.next(a)).?.offset);
+    const tail = (try inserted.next(a)).?;
+    try std.testing.expectEqual(4, tail.offset);
+    try std.testing.expectEqual(2, tail.start);
+    try std.testing.expectEqual(4, tail.end);
+    try std.testing.expect(try inserted.next(a) == null);
+
+    var deleted = try XorbMatches.init(&.{ left, right }, &.{ two, one });
+    try std.testing.expectEqual(right.hash, (try deleted.next(a)).?.term.hash);
+    try std.testing.expect(try deleted.next(a) == null);
+    var repeated = try XorbMatches.init(&.{ left, left }, &.{one});
+    try std.testing.expect(try repeated.next(a) != null);
+    try std.testing.expect(try repeated.next(a) == null);
+}
+
+test "partial Xorbs, incorrect sizes and different bytes never qualify for cold reuse" {
+    const a = std.testing.allocator;
+    const node: hashing.Node = .{ .hash = hashing.data("a"), .size = 1 };
+    const terms = [_]Term{
+        .{ .hash = node.hash, .range = .{ .start = 1, .end = 2 }, .unpacked_length = 1 },
+        .{ .hash = try hashing.xorb(a, &.{ node, node }), .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 },
+        .{ .hash = hashing.data("b"), .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 },
+        .{ .hash = node.hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 2 },
+    };
+    var m = try XorbMatches.init(&terms, &@as([5]hashing.Node, @splat(node)));
+    try std.testing.expect(try m.next(a) == null);
+    try std.testing.expectError(error.InvalidChunkSize, XorbMatches.init(&terms, &.{.{ .hash = node.hash, .size = 0 }}));
 }
