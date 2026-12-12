@@ -1,0 +1,284 @@
+const std = @import("std");
+const xet = @import("xet");
+const Io = std.Io;
+const a = std.testing.allocator;
+const io = std.testing.io;
+const Cache = xet.Cache;
+
+const Source = struct {
+    object: xet.xorb.Serialized,
+    opens: std.atomic.Value(usize) = .init(0),
+    gate: Io.Event = .unset,
+    blocked: bool = false,
+    reader: Io.Reader = undefined,
+
+    const parts = [_][]const u8{ "aaa", "BBBB", "cc" };
+
+    fn init() !Source {
+        var chunks: [parts.len]xet.xorb.Chunk = undefined;
+        for (&chunks, parts) |*c, data| c.* = .{ .data = data, .hash = xet.hash.data(data) };
+        return .{ .object = try xet.xorb.serialize(a, &chunks, .none) };
+    }
+
+    fn opener(s: *Source) xet.stream.Opener {
+        return .{ .context = s, .open_fn = open, .close_fn = close };
+    }
+
+    fn open(ctx: *anyopaque, req: xet.stream.Request) !*Io.Reader {
+        const s: *Source = @ptrCast(@alignCast(ctx));
+        _ = s.opens.fetchAdd(1, .monotonic);
+        if (s.blocked) try s.gate.wait(io);
+        const range = req.byte_range.?;
+        s.reader = .fixed(s.object.bytes[range.start .. range.end + 1]);
+        return &s.reader;
+    }
+
+    fn close(_: *anyopaque, _: *Io.Reader) void {}
+
+    fn plan(s: *Source, first: u32, end: u32, url: []const u8) !xet.recon.Plan {
+        var size: u32 = 0;
+        for (parts[first..end]) |bytes| size += @intCast(bytes.len);
+        const range: xet.recon.Range = .{ .start = first, .end = end };
+        const frames = try xet.xorb.Frames.init(s.object.bytes);
+        return xet.recon.Plan.init(a, &.{.{
+            .hash = s.object.hash,
+            .range = range,
+            .unpacked_length = size,
+        }}, &.{.{
+            .hash = s.object.hash,
+            .range = range,
+            .byte_range = try frames.range(first, end),
+            .url = url,
+        }});
+    }
+};
+
+fn fileId(bytes: []const u8) !xet.Hash {
+    return xet.hash.file(a, &.{.{ .hash = xet.hash.data(bytes), .size = bytes.len }});
+}
+
+fn read(c: *Cache, s: *Source, plan: *const xet.recon.Plan, dest: []u8) anyerror!void {
+    var w: Io.Writer = .fixed(dest);
+    const count = try c.tryConsume(a, plan, s.opener(), &w, .{}) orelse return error.Bypass;
+    try std.testing.expectEqual(dest.len, count);
+    try std.testing.expectEqual(dest.len, w.end);
+}
+
+fn waitFor(counter: anytype, expected: usize) !void {
+    for (0..4000) |_| {
+        const n = if (@TypeOf(counter) == *Cache) counter.stats().joins else counter.load(.monotonic);
+        if (n >= expected) return;
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    return error.TimedOut;
+}
+
+test "Xorb cache shares a verified fill with another file and a canceled reader without retaining data" {
+    var source = try Source.init();
+    defer source.object.deinit(a);
+    var full = try source.plan(0, 3, "first-grant");
+    defer full.deinit(a);
+    full.file_hash = try fileId("aaaBBBBcc");
+    var other = try source.plan(1, 2, "independent-grant");
+    defer other.deinit(a);
+    other.offset_into_first_range = 1;
+    other.output_length = 2;
+    var c = try Cache.init(a, io, .{ .retain = false, .max_entries = 1, .max_bytes = 33 });
+    defer c.deinit();
+    source.blocked = true;
+    var file: [9]u8 = undefined;
+    var sub: [2]u8 = undefined;
+    var unused: [2]u8 = undefined;
+    var leader = try io.concurrent(read, .{ &c, &source, &full, &file });
+    defer leader.cancel(io) catch {};
+    try waitFor(&source.opens, 1);
+    var reader = try io.concurrent(read, .{ &c, &source, &other, &sub });
+    defer reader.cancel(io) catch {};
+    var canceled = try io.concurrent(read, .{ &c, &source, &other, &unused });
+    defer canceled.cancel(io) catch {};
+    try waitFor(&c, 2);
+    try std.testing.expectError(error.Canceled, canceled.cancel(io));
+    source.gate.set(io);
+    try leader.await(io);
+    try reader.await(io);
+    try std.testing.expectEqualStrings("aaaBBBBcc", &file);
+    try std.testing.expectEqualStrings("BB", &sub);
+    try std.testing.expectEqual(1, source.opens.load(.monotonic));
+    try std.testing.expectEqual(0, c.stats().bytes);
+    try std.testing.expectEqual(0, c.stats().entries);
+}
+
+test "Xorb cache pins verified views, evicts idle runs and bypasses oversized transfers" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var full = try s.plan(0, 3, "first");
+    defer full.deinit(a);
+    full.file_hash = try fileId("aaaBBBBcc");
+    var other = try s.plan(2, 3, "second");
+    defer other.deinit(a);
+    var c = try Cache.init(a, io, .{ .max_entries = 1, .max_bytes = 33 });
+    defer c.deinit();
+    var buf: [9]u8 = undefined;
+    try read(&c, &s, &full, &buf);
+    try read(&c, &s, &other, buf[0..2]);
+    try std.testing.expectEqualStrings("cc", buf[0..2]);
+    try std.testing.expectEqual(1, s.opens.load(.monotonic));
+    other.terms[0].hash = xet.hash.data("another object");
+    other.locations[0].hash = other.terms[0].hash;
+    {
+        var view = (try c.get(full.file_hash.?, .{ .start = 2, .end = 6 })).?;
+        defer view.release();
+        try std.testing.expectError(error.Bypass, read(&c, &s, &other, buf[0..2]));
+        try std.testing.expectEqualStrings("aBBBB", view.bytes);
+    }
+    try read(&c, &s, &other, buf[0..2]);
+    try std.testing.expectEqual(1, c.stats().evictions);
+    try std.testing.expectEqual(10, c.stats().bytes);
+    try std.testing.expect(try c.get(full.file_hash.?, null) == null);
+    var tiny = try Cache.init(a, io, .{ .max_bytes = 8 });
+    defer tiny.deinit();
+    try std.testing.expectError(error.Bypass, read(&tiny, &s, &full, &buf));
+    try std.testing.expectEqual(2, s.opens.load(.monotonic));
+}
+
+test "Xorb cache never publishes a failed verification and drops poisoned range data" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var plan = try s.plan(0, 3, "grant");
+    defer plan.deinit(a);
+    const id = try fileId("aaaBBBBcc");
+    var buf: [9]u8 = @splat(0);
+    var c = try Cache.init(a, io, .{});
+    defer c.deinit();
+    plan.file_hash = id;
+    s.object.bytes[8] ^= 1;
+    try std.testing.expectError(error.HashMismatch, read(&c, &s, &plan, &buf));
+    try std.testing.expectEqual(0, c.stats().bytes);
+    try std.testing.expect(try c.get(id, null) == null);
+    try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
+    plan.file_hash = null;
+    try read(&c, &s, &plan, &buf);
+    try std.testing.expect(try c.get(id, null) == null);
+    s.object.bytes[8] ^= 1;
+    plan.file_hash = id;
+    try std.testing.expectError(error.Bypass, read(&c, &s, &plan, &buf));
+    try std.testing.expectEqual(0, c.stats().bytes);
+    try read(&c, &s, &plan, &buf);
+    try std.testing.expectEqualStrings("aaaBBBBcc", &buf);
+    var hit = (try c.get(id, null)).?;
+    defer hit.release();
+    try std.testing.expectEqualStrings(&buf, hit.bytes);
+}
+
+test "Xorb cache releases failed reservations and wakes followers on producer cancellation" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var plan = try s.plan(0, 3, "grant");
+    defer plan.deinit(a);
+    var c = try Cache.init(a, io, .{});
+    defer c.deinit();
+    s.blocked = true;
+    var buf: [9]u8 = undefined;
+    var follower: [9]u8 = undefined;
+    var first = try io.concurrent(read, .{ &c, &s, &plan, &buf });
+    defer first.cancel(io) catch {};
+    try waitFor(&s.opens, 1);
+    var second = try io.concurrent(read, .{ &c, &s, &plan, &follower });
+    defer second.cancel(io) catch {};
+    try waitFor(&c, 1);
+    try std.testing.expectError(error.Canceled, first.cancel(io));
+    try std.testing.expectError(error.Bypass, second.await(io));
+    try std.testing.expectEqual(0, c.stats().entries);
+    s.blocked = false;
+    try read(&c, &s, &plan, &buf);
+    try std.testing.expectEqualStrings("aaaBBBBcc", &buf);
+}
+
+test "Xorb cache handles allocation failure at every reservation and decode" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var plan = try s.plan(0, 3, "grant");
+    defer plan.deinit(a);
+    plan.file_hash = try fileId("aaaBBBBcc");
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator, source: *Source, p: *const xet.recon.Plan) !void {
+            var c = try Cache.init(alloc, io, .{ .max_entries = 2 });
+            defer c.deinit();
+            var buf: [9]u8 = undefined;
+            var w: Io.Writer = .fixed(&buf);
+            var chunks: std.ArrayList(xet.hash.Node) = .empty;
+            defer chunks.deinit(alloc);
+            _ = try c.tryConsume(alloc, p, source.opener(), &w, .{ .chunks = &chunks });
+            try std.testing.expectEqual(1, chunks.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &s, &plan });
+}
+
+test "Xorb cache writes verified spans across terms and only fetches the requested prefix" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var first = try s.plan(0, 1, "first");
+    defer first.deinit(a);
+    var last = try s.plan(1, 3, "last");
+    defer last.deinit(a);
+    var plan = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
+    defer plan.deinit(a);
+    const id = try fileId("aaaBBBBcc");
+    var c = try Cache.init(a, io, .{ .max_entries = 2 });
+    defer c.deinit();
+    var buf: [9]u8 = undefined;
+    plan.output_length = 2;
+    try read(&c, &s, &plan, buf[0..2]);
+    try std.testing.expectEqualStrings("aa", buf[0..2]);
+    try std.testing.expectEqual(1, s.opens.load(.monotonic));
+    plan.output_length = null;
+    plan.file_hash = id;
+    try read(&c, &s, &plan, &buf);
+    try std.testing.expectEqualStrings("aaaBBBBcc", &buf);
+    try std.testing.expectEqual(2, s.opens.load(.monotonic));
+    try std.testing.expect(try c.get(id, null) == null);
+    var out: Io.Writer = .fixed(&buf);
+    try std.testing.expectEqual(6, (try c.write(id, .{ .start = 2, .end = 7 }, &out)).?);
+    try std.testing.expectEqualStrings("aBBBBc", out.buffered());
+    out.end = 0;
+    try std.testing.expectEqual(9, (try c.write(id, null, &out)).?);
+    try std.testing.expectEqualStrings("aaaBBBBcc", out.buffered());
+    var borrow = (try c.get(id, .{ .start = 0, .end = 0 })).?;
+    defer borrow.release();
+    last.terms[0].hash = xet.hash.data("replacement");
+    last.locations[0].hash = last.terms[0].hash;
+    try read(&c, &s, &last, buf[0..6]);
+    out.end = 0;
+    try std.testing.expect(try c.write(id, null, &out) == null);
+    try std.testing.expectEqual(0, out.end);
+}
+
+test "Xorb cache lends repeated spans and shared subranges after verifying each file" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var full = try s.plan(0, 3, "a");
+    defer full.deinit(a);
+    var mid = try s.plan(1, 2, "b");
+    defer mid.deinit(a);
+    mid.file_hash = try fileId("BBBB");
+    var repeated = try xet.recon.Plan.init(a, &.{ full.terms[0], mid.terms[0], full.terms[0] }, full.locations);
+    defer repeated.deinit(a);
+    const bytes = "aaaBBBBccBBBBaaaBBBBcc";
+    repeated.file_hash = try fileId(bytes);
+    var c = try Cache.init(a, io, .{ .max_entries = 3 });
+    defer c.deinit();
+    var buf: [bytes.len]u8 = undefined;
+    try read(&c, &s, &repeated, &buf);
+    try std.testing.expectEqualStrings(bytes, &buf);
+    try read(&c, &s, &mid, buf[0..4]);
+    var view = (try c.get(mid.file_hash.?, null)).?;
+    defer view.release();
+    try std.testing.expectEqualStrings("BBBB", view.bytes);
+    @memset(&buf, 0);
+    var sink: Io.Writer = .fixed(&buf);
+    try std.testing.expectEqual(bytes.len, (try c.write(repeated.file_hash.?, null, &sink)).?);
+    try std.testing.expectEqualStrings(bytes, sink.buffered());
+    try std.testing.expectEqual(1, c.stats().entries);
+    try std.testing.expectEqual(1, s.opens.load(.monotonic));
+}

@@ -240,7 +240,7 @@ pub fn consumeFile(
                 defer verifier.deinit();
                 const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = range });
                 defer opener.close(source);
-                try streamFrames(allocator, io, opener, term, loc, source, sink, &verifier);
+                try streamFrames(allocator, io, opener, term, loc, source, sink, &verifier, null);
                 try verifier.finish(plan.file_hash.?);
                 return term.unpacked_length;
             }
@@ -454,7 +454,7 @@ fn consumeShared(
 }
 
 /// Decodes into the destination when it fits, otherwise alternates two group buffers.
-fn streamFrames(
+pub fn streamFrames(
     allocator: std.mem.Allocator,
     io: std.Io,
     opener: stream.Opener,
@@ -463,6 +463,7 @@ fn streamFrames(
     source: *std.Io.Reader,
     sink: *std.Io.Writer,
     verifier: *verify.Verifier,
+    frame_ends: ?[]u64,
 ) !void {
     const range = loc.byte_range.?;
     var buffer: [64 * 1024]u8 = undefined;
@@ -504,6 +505,11 @@ fn streamFrames(
             else => return err,
         };
         if (total > term.unpacked_length) return error.SizeMismatch;
+        if (frame_ends) |offsets| {
+            const start = offsets.len - remaining;
+            const base = total - out.end;
+            for (offsets[start..][0..count], ends[slot][0..count]) |*dst, end| dst.* = base + end;
+        }
         if (job) |*active| {
             const result = active.await(io);
             job = null;
@@ -641,7 +647,7 @@ fn consumePass(
             const loc = task.location;
             const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
             defer opener.close(source);
-            try streamFrames(allocator, io, opener, term, loc, source, sink, &verifier.?);
+            try streamFrames(allocator, io, opener, term, loc, source, sink, &verifier.?, null);
             context.written += term.unpacked_length;
             consumed += 1;
             continue;
@@ -793,6 +799,7 @@ fn fetchInner(task: *TermTask) !void {
                 source,
                 &output,
                 &verifier,
+                null,
             );
             task.aligned = false;
             return;

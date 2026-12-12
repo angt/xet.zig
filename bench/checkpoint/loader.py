@@ -50,6 +50,14 @@ class Native:
         if not self.ctx:
             raise RuntimeError("could not create native client")
 
+    def cache(self, size, retain):
+        configure = self.lib.checkpoint_cache
+        configure.argtypes = [C.c_void_p, C.c_size_t, C.c_bool]
+        configure.restype = C.c_char_p
+        error = configure(self.ctx, size, retain)
+        if error:
+            raise RuntimeError(error.decode())
+
     def read(self, entry, start, dest):
         if dest:
             address = C.addressof(C.c_char.from_buffer(dest))
@@ -257,7 +265,7 @@ def populate(client, entry, path):
         check(zlib.crc32(data), entry["crc"])
 
 
-def measure(job):
+def measure(job, ready=None):
     entries, mode = job["entries"], job["mode"]
     paths = [Path(e["path"]) if "path" in e else Path(job["dir"]) / e["name"] for e in entries]
     engine = job["engine"]
@@ -272,6 +280,12 @@ def measure(job):
     def remote_get(entry, offset, size):
         return read_at(client.read, entry, offset, size)
 
+    if engine == "zig" and job.get("cache_bytes"):
+        client.cache(job["cache_bytes"], not job.get("inflight_only"))
+    if job.get("prime"):
+        for entry in entries:
+            check(zlib.crc32(remote_get(entry, 0, entry["size"])), entry["crc"])
+        ready()
     kept = []
     before = rss_kib()["RssAnon"]
     start = time.monotonic()

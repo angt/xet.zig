@@ -760,7 +760,7 @@ test "downloadMany shares a covering range across files and verifies each root" 
     const first = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("AAA"), .size = 3 }});
     const second = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("BBB"), .size = 3 }});
 
-    for ([_]xet.Hash{ second, xet.hash.zero }) |id| {
+    for ([_]xet.Hash{ second, xet.hash.zero, second, xet.hash.zero }, 0..) |id, i| {
         var responses = [_]support.HttpResponse{
             .{}, .{ .body = frames }, .{ .status = .bad_request },
         };
@@ -793,6 +793,9 @@ test "downloadMany shares a covering range across files and verifies each root" 
         try server.start();
         var client = try xet.Client.init(a, io, server.origin, "");
         defer client.deinit();
+        var cache = try xet.Cache.init(a, io, .{ .max_entries = 2 });
+        defer cache.deinit();
+        if (i >= 2) client.cache = &cache;
         var buf: [6]u8 = undefined;
         var out1 = std.Io.Writer.fixed(buf[0..3]);
         var out2 = std.Io.Writer.fixed(buf[3..]);
@@ -809,7 +812,20 @@ test "downloadMany shares a covering range across files and verifies each root" 
             try std.testing.expectEqualStrings("AAABBB", &buf);
             try std.testing.expectEqual(first, try xet.hash.file(a, left.items));
             try std.testing.expectEqual(id, try xet.hash.file(a, right.items));
-        } else try std.testing.expectError(error.HashMismatch, result);
+            if (client.cache != null) {
+                out1.end = 0;
+                out2.end = 0;
+                try client.downloadMany(&.{
+                    .{ .id = id, .writer = &out1 },
+                    .{ .id = first, .writer = &out2 },
+                });
+                try std.testing.expectEqualStrings("BBBAAA", &buf);
+                try std.testing.expectEqual(2, cache.stats().file_hits);
+            }
+        } else {
+            try std.testing.expectError(error.HashMismatch, result);
+            try std.testing.expect(try cache.get(id, null) == null);
+        }
         server.exchange_mutex.lockUncancelable(io);
         defer server.exchange_mutex.unlock(io);
         try std.testing.expectEqual(@as(usize, 2), server.exchanges.items.len);

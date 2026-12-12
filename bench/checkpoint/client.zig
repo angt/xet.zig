@@ -5,6 +5,7 @@ pub const Context = struct {
     io: std.Io.Threaded,
     client: xet.Client,
     reads: xet.Download,
+    cache: xet.Cache,
 };
 
 const allocator = std.heap.smp_allocator;
@@ -26,7 +27,16 @@ export fn checkpoint_open(endpoint: [*:0]const u8) ?*Context {
     return ctx;
 }
 
+export fn checkpoint_cache(ctx: *Context, bytes: usize, retain: bool) ?[*:0]const u8 {
+    if (ctx.client.cache != null) return "AlreadyInitialized";
+    ctx.cache = xet.Cache.init(allocator, ctx.io.io(), .{ .max_bytes = bytes, .retain = retain }) catch |err|
+        return @errorName(err).ptr;
+    ctx.client.cache = &ctx.cache;
+    return null;
+}
+
 export fn checkpoint_close(ctx: *Context) void {
+    if (ctx.client.cache) |cache| cache.deinit();
     ctx.reads.deinit();
     ctx.client.deinit();
     ctx.io.deinit();

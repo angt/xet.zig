@@ -16,6 +16,7 @@ const concurrent = @import("concurrent.zig");
 const dedup = @import("dedup.zig");
 const uploading = @import("upload.zig");
 const Download = @import("download.zig");
+const Cache = @import("cache.zig");
 const verify = @import("verify.zig");
 
 const transfer_buffer_size = stream.scratch_buffer_size;
@@ -63,6 +64,8 @@ pub const Client = struct {
     bearer: []u8,
     /// Optional private directory that hints at recent shards
     shard_cache: ?std.Io.Dir = null,
+    /// Optional borrowed cache. Use one per authorization scope and keep it alive across reads.
+    cache: ?*Cache = null,
     /// The HTTP connection pool
     http_client: std.http.Client,
     /// Recon API version, lowered to 1 when the server answers 404 or 501
@@ -187,6 +190,11 @@ pub const Client = struct {
     ) !u64 {
         if (opts.window == 0) return error.InvalidConcurrency;
         if (opts.chunks != null and opts.range != null) return error.InvalidOptions;
+        if (self.cache) |cache| {
+            if (opts.strategy == null and opts.chunks == null) {
+                if (try cache.write(id, opts.range, sink)) |n| return n;
+            }
+        }
         var plan = try self.getPlan(id, opts.range);
         defer plan.deinit(self.allocator);
         return self.downloadPlan(&plan, sink, opts);
@@ -336,6 +344,14 @@ pub const Client = struct {
         sink: *std.Io.Writer,
         opts: DownloadOptions,
     ) !u64 {
+        if (self.cache) |cache| {
+            if (opts.strategy == null) {
+                if (try cache.tryConsume(self.allocator, plan, self.opener(), sink, .{
+                    .window = opts.window,
+                    .chunks = opts.chunks,
+                })) |n| return n;
+            }
+        }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
         if (plan.file_hash != null and opts.strategy == null and opts.window > 1 and plan.terms.len != 0 and
             (plan.terms.len > 1 or plan.terms[0].unpacked_length >= verify.parallel_threshold))
@@ -692,11 +708,25 @@ pub const DownloadBatch = struct {
         };
     }
 
+    fn cached(cache: *Cache, outputs: []const Client.Output) !bool {
+        var views: [limit]Cache.View = undefined;
+        var count: usize = 0;
+        defer for (views[0..count]) |*view| view.release();
+        for (outputs) |out| {
+            if (out.chunks != null) return false;
+            views[count] = try cache.get(out.id, null) orelse return false;
+            count += 1;
+        }
+        for (outputs, views[0..count]) |out, view| try out.writer.writeAll(view.bytes);
+        return true;
+    }
+
     fn run(client: *Client, outputs: []const Client.Output, workers: usize) anyerror!void {
         if (outputs.len == 1) {
             _ = try client.download(outputs[0].id, outputs[0].writer, .{ .chunks = outputs[0].chunks });
             return;
         }
+        if (client.cache) |cache| if (try cached(cache, outputs)) return;
         var arena = std.heap.ArenaAllocator.init(client.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();
@@ -915,6 +945,11 @@ pub const DownloadBatch = struct {
         base: u32,
         output: Client.Output,
     ) !void {
+        if (client.cache) |cache| {
+            const consumed = cache.tryConsumeOpened(client.allocator, output.id, term, base, reader, output.writer, output.chunks) catch |err|
+                return if (err == error.ReadFailed) ResponseStream.readError(response) orelse err else err;
+            if (consumed) return;
+        }
         var verifier = verify.Verifier.initWith(client.allocator, output.writer, null);
         verifier.chunks = output.chunks;
         defer verifier.deinit();

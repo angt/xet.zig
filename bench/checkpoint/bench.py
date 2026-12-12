@@ -164,6 +164,10 @@ def main():
     ap.add_argument("--range-jobs", type=positive, default=4, help="concurrent batched ranges")
     ap.add_argument("--batch-tensors", type=positive, default=64)
     ap.add_argument("--batch-mib", type=positive, default=16, help="batch payload budget; larger tensors run alone")
+    ap.add_argument("--cache-mib", type=positive, help="enable a bounded Xorb cache")
+    policy = ap.add_mutually_exclusive_group()
+    policy.add_argument("--prime", action="store_true", help="read and check every shard before timing")
+    policy.add_argument("--inflight-only", action="store_true", help="retain no runs after use")
     ap.add_argument("--delay-ms", type=float, default=0, help="extra delay per CAS GET")
     ap.add_argument(
         "--retain-limit-mib", type=positive, default=512, help="cap on retained shard payload"
@@ -187,6 +191,10 @@ def main():
     if args.delay_ms < 0:
         ap.error("delay must be nonnegative")
     measured_files = args.files or args.hf_home
+    if (args.prime or args.inflight_only) and not args.cache_mib:
+        ap.error("--prime and --inflight-only require --cache-mib")
+    if args.cache_mib and (measured_files or args.core_lib):
+        ap.error("--cache-mib requires the loopback CAS and the Python reference")
     if measured_files and args.readers:
         ap.error("--readers requires the loopback CAS")
     if not measured_files and not args.lib:
@@ -205,6 +213,9 @@ def main():
             entries=entries,
             dir=str(root),
             seed=args.seed,
+            cache_bytes=(args.cache_mib or 0) * MIB if engine == "zig" or (engine == "hf_xet" and not args.inflight_only) else 0,
+            prime=args.prime and engine != "local",
+            inflight_only=args.inflight_only and engine == "zig",
             jobs=args.jobs,
             readers=args.readers,
             range_jobs=args.range_jobs,
@@ -220,26 +231,35 @@ def main():
             env = {k: v for k, v in os.environ.items() if not k.startswith("HF_XET_")}
             env.update(
                 HF_XET_CACHE=cache,
-                HF_XET_CHUNK_CACHE_SIZE_BYTES="0",
+                HF_XET_CHUNK_CACHE_SIZE_BYTES=str(0 if args.inflight_only else job["cache_bytes"]),
                 HF_XET_SHARD_CACHE_SIZE_LIMIT="0",
                 NO_PROXY="127.0.0.1",
                 no_proxy="127.0.0.1",
             )
-            out = subprocess.run(
+            with subprocess.Popen(
                 [sys.executable, __file__, "_worker"],
-                input=json.dumps(job),
-                env=env,
-                stdout=subprocess.PIPE,
-                text=True,
-                check=True,
-            )
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env,
+            ) as worker:
+                worker.stdin.write(json.dumps(job) + "\n")
+                worker.stdin.flush()
+                if job["prime"]:
+                    if worker.stdout.readline().strip() != "ready":
+                        raise RuntimeError("cache priming failed")
+                    before = server.counts.copy()
+                    worker.stdin.write("go\n")
+                output, _ = worker.communicate()
+                if worker.returncode:
+                    raise subprocess.CalledProcessError(worker.returncode, worker.args)
         delta = server.counts - before if server else {}
         unknown = None if measured_files else 0
         row = dict(
             trial=trial,
             engine=backend or engine,
             scenario=mode,
-            **json.loads(out.stdout),
+            cache_bytes=job["cache_bytes"],
+            primed=job["prime"],
+            inflight_only=job["inflight_only"],
+            **json.loads(output),
             plans=delta.get("plans", unknown),
             gets=delta.get("gets", unknown),
             wire_bytes=delta.get("wire_bytes", unknown),
@@ -317,6 +337,11 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["_worker"]:
-        print(json.dumps(measure(json.load(sys.stdin))))
+        def ready():
+            print("ready", flush=True)
+            if sys.stdin.readline().strip() != "go":
+                raise RuntimeError("benchmark canceled")
+
+        print(json.dumps(measure(json.loads(sys.stdin.readline()), ready)))
     else:
         main()

@@ -1,6 +1,7 @@
 //! Integration tests for the public `xet` module
 
 test {
+    _ = @import("cache.zig");
     _ = @import("dedup.zig");
     _ = @import("download.zig");
     _ = @import("publisher.zig");

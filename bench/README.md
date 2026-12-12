@@ -41,9 +41,26 @@ zig build bench-checkpoint -Doptimize=ReleaseFast -- --input-shards samples/*.sa
 The fixture uploads four deterministic shards to an in-memory loopback CAS.
 Each contains 64 tensors of 256 KiB. `--input-shards` uses real local shards
 and keeps their encoded Xorbs in server memory. Both clients read the same
-stored objects, with the persistent chunk cache disabled. Each trial alternates
+stored objects, with caching disabled by default. Each trial alternates
 client order and starts a fresh process per scenario. The loader checks CRC32
 against the original files and tensors. Timings include these checks.
+
+To compare sharing and retention, rerun with each policy separately.
+
+```sh
+zig build bench-checkpoint -Doptimize=ReleaseFast -- --cache-mib 128 --inflight-only
+zig build bench-checkpoint -Doptimize=ReleaseFast -- --cache-mib 128
+zig build bench-checkpoint -Doptimize=ReleaseFast -- --cache-mib 128 --prime
+```
+
+`--cache-mib` sets the Zig decoded RAM budget and the Python binding's disk
+chunk cache setting. The two caches have different contents and admission
+rules. Each worker gets an empty directory. `--prime` reads and checks every
+shard once in that worker before the timer and request counters start. Inspect
+`gets` and `wire_bytes` to determine actual reuse. Peak RSS includes priming.
+`--inflight-only` shares Zig reservations until their last reader leaves and
+keeps the reference chunk cache disabled. Shard caching stays disabled.
+The mounted and native Rust modes do not support these options.
 
 The default Rust client uses the released Python binding. To benchmark native
 xet-core directly, build the small adapter pinned to v1.8.0. Both native clients

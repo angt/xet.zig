@@ -22,6 +22,7 @@ caller-supplied `xet.Store`, so the library carries no Hub or filesystem policy.
 | `xet.Upload` | plans files and queues storage work for the caller |
 | `xet.Download` | shares active byte ranges across concurrent reads |
 | `xet.Download.File` | plans verified local copies and remote fetches for one file |
+| `xet.Cache` | shares decoded Xorb ranges and lends verified file bytes |
 | `xet.Manifest` | owns the file layout and checked chunks from a shard |
 | `xet.Pack` | resolves whole files in a caller-owned mapping |
 | `xet.Store` | callback that receives Xorbs and shards |
@@ -180,9 +181,63 @@ operation even on a short fill. Dispatch outstanding work before calling
 operations before releasing their buffers and descriptors.
 
 A range read has no whole-file hash check. For a verified cache fill, use
-`client.download`, `downloadManyConcurrent` or `Pack.createConcurrent`. These
-use separate whole-file transfers. A mapped hit from `Pack.get` can go
-straight to the caller without passing through the session.
+`client.download`, `downloadManyConcurrent` or `Pack.createConcurrent`. A mapped
+hit from `Pack.get` can go straight to the caller without passing through the
+session.
+
+## Share Xorb data between readers and fills
+
+Attach a cache before starting any workers. Keep one per authorization scope.
+A hit can skip the network entirely, so the application must still authorize
+each open. Drop the cache when access changes.
+
+```zig
+var cache = try xet.Cache.init(gpa, io, .{
+    .max_bytes = 128 << 20,
+    .max_entries = 2048,
+});
+defer cache.deinit();
+client.cache = &cache;
+defer client.cache = null;
+
+if (try cache.get(id, .{ .start = offset, .end = offset + len - 1 })) |hit| {
+    var view = hit;
+    defer view.release();
+    try writer.writeAll(view.bytes);
+} else {
+    _ = try client.download(id, writer, .{
+        .range = .{ .start = offset, .end = offset + len - 1 },
+    });
+}
+```
+
+For normal copies just call `client.download`. Use `get` to borrow one contiguous
+slice without copying, for example until a filesystem reply completes. Pass
+`null` for the whole file or a nonempty inclusive interval. `cache.write`
+can span multiple runs. A miss leaves the writer untouched. Both methods can
+wait for a matching fill. Keep the cache at a stable address, use a thread-safe
+allocator and finish all calls and views before deinitializing it.
+
+A whole-file fill publishes file slices after verifying the file ID. A partial
+read can reuse decoded data only through a reconstruction plan. Matching uses the
+Xorb hash and a covering chunk interval, even across files and URL changes.
+Each run has one inline file position. Shared and repeated runs can remember
+up to `max_entries` extra positions across the cache. Missing positions can
+still require a plan. Custom chunking strategies bypass
+the cache. A batch of fully cached single-run files skips reconstruction when
+it needs no chunk lists. Mixed batches can still fetch shared responses.
+
+The cache reserves decoded data and frame offsets up front and evicts the
+least recently used idle runs. `max_entries` separately bounds the index.
+Metadata, worker scratch, transport buffers and caller buffers are extra.
+Plans that exceed either limit or cannot evict enough idle data stream through
+the ordinary path. Set `.retain = false` for in-flight sharing only. Leave
+`client.cache` null to disable both. `cache.stats()` returns a snapshot of usage,
+pins that joined a fill, hits, evictions and capacity bypasses.
+
+A custom backend can pass an `xet.Download.File.Plan` and
+`xet.Download.File.Opener` to `cache.tryConsume`. A null result requests
+the caller's normal streaming path and leaves the writer untouched.
 
 ## Keep a chunk manifest
 
