@@ -110,6 +110,11 @@ for (session.results()) |file|
 - `finish` waits for outstanding Xorbs and publishes the remaining shards.
   `results()` borrows the ordered results until `session.deinit()`.
 
+Set `session.upload_window` before the first file to cap outstanding
+Xorb uploads. The default is two. A value of one sends them synchronously.
+The queue releases completed owned buffers as new objects arrive. A failed
+upload can surface on a subsequent write, at `flushBatch` or at `finish`.
+
 Set `session.dedup_source` to consult a caller index after the session index
 and shard hints, before a network probe. Keep the index alive through the
 session. Use the query allocator for scratch and returned nodes only.
@@ -136,6 +141,14 @@ The last argument limits concurrent batches. A value of one uses the ordered
 path. With more than one, duplicate IDs within each window of 4,096 outputs
 share a verified stream. `size` is an optional scheduling hint. The caller
 owns and flushes the writers.
+
+For a single download, `.window` limits concurrent terms and defaults to
+eight. The streaming whole-file path sizes its prefetch window from the
+largest decoded term, targeting up to 128 MiB of term data per file.
+A plan fetch under 16 ms caps the window at eight to limit contention.
+On slower connections, `.window = 16` allows 16 reads of 8 MiB or two reads
+of 64 MiB. Cache storage, transport buffers and verification use separate
+memory.
 
 To update a local file, pass its open handle and previous Xet ID. Write to
 a separate destination and replace the old file only after success.

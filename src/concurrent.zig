@@ -110,11 +110,8 @@ pub const UploadStore = struct {
             if (owner) |a| a.free(object.data);
             return;
         }
+        if (self.in_flight != 0) try self.reap(self.in_flight == self.pool.len);
         if (self.first_error) |err| return err;
-        if (self.in_flight == self.pool.len) {
-            try self.awaitOne();
-            if (self.first_error) |err| return err;
-        }
         const task = self.free_head.?;
         var staged = object;
         if (owner) |a| {
@@ -134,18 +131,22 @@ pub const UploadStore = struct {
         return task;
     }
 
-    fn awaitOne(self: *UploadStore) !void {
-        const task = (try self.select.await()).result;
-        if (self.first_error == null) self.first_error = task.err;
-        task.releaseOwned();
-        task.next_free = self.free_head;
-        self.free_head = task;
-        self.in_flight -= 1;
+    fn reap(self: *UploadStore, wait: bool) !void {
+        var ready: [8]UploadCompletion = undefined;
+        const n = try self.select.awaitMany(&ready, @intFromBool(wait));
+        for (ready[0..n]) |done| {
+            const task = done.result;
+            if (self.first_error == null) self.first_error = task.err;
+            task.releaseOwned();
+            task.next_free = self.free_head;
+            self.free_head = task;
+        }
+        self.in_flight -= n;
     }
 
     /// Waits for every running task and reports the first error
     pub fn finish(self: *UploadStore) !void {
-        while (self.in_flight != 0) try self.awaitOne();
+        while (self.in_flight != 0) try self.reap(true);
         for (self.pool) |*task| task.releaseBuffer(self.allocator);
         if (self.first_error) |err| return err;
     }
@@ -2005,6 +2006,22 @@ test "upload slots survive allocation failure and release staging at finish" {
     try std.testing.expectEqual(@as(usize, 4), receiver.count);
 }
 
+test "ready uploads release owned bytes before the window fills" {
+    const a = std.testing.allocator;
+    var queue = try UploadStore.init(a, std.testing.io, storage.noStore(), 8);
+    defer queue.deinit();
+    for (0..3) |_| {
+        const data = try a.dupe(u8, "payload");
+        queue.enqueue(.{ .kind = .xorb, .hash = hashing.zero, .data = data, .raw_size = data.len }, a) catch |err| {
+            a.free(data);
+            return err;
+        };
+        try queue.select.group.await(std.testing.io);
+        try std.testing.expectEqual(@as(usize, 1), queue.in_flight);
+    }
+    try queue.finish();
+}
+
 test "upload errors drain outstanding tasks before finish returns" {
     const allocator = std.testing.allocator;
     const TestStore = struct {
@@ -2022,12 +2039,15 @@ test "upload errors drain outstanding tasks before finish returns" {
     }, 3);
     defer uploader.deinit();
     const destination = uploader.store();
-    for (0..3) |_| try destination.put(.{
+    for (0..3) |_| destination.put(.{
         .kind = .xorb,
         .hash = hashing.zero,
         .data = "x",
         .raw_size = 1,
-    });
+    }) catch |err| {
+        try std.testing.expectEqual(error.InjectedFailure, err);
+        break;
+    };
     try std.testing.expectError(error.InjectedFailure, uploader.finish());
     try std.testing.expectEqual(@as(usize, 0), uploader.in_flight);
 }

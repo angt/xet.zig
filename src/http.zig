@@ -58,8 +58,16 @@ pub const Client = struct {
         /// entries on error. Incompatible with `range`.
         chunks: ?*std.ArrayList(hashing.Node) = null,
         /// Maximum concurrent reconstruction terms. One selects serial processing.
+        /// Whole-file prefetch scales down for large terms and fast plan requests.
         /// Zero is invalid.
         window: usize = 8,
+
+        fn fileWindow(opts: DownloadOptions, terms: []const recon.Term) usize {
+            if (terms.len <= 1) return 1;
+            var largest: usize = 1;
+            for (terms) |term| largest = @max(largest, term.unpacked_length);
+            return @min(opts.window, terms.len, @max(2, 2 * constants.max_xorb_size / largest));
+        }
 
         fn cacheOptions(opts: DownloadOptions, client: *const Client) Cache.ReadOptions {
             return .{ .window = opts.window, .chunks = opts.chunks, .compute = client.compute };
@@ -216,6 +224,8 @@ pub const Client = struct {
                 if (try cache.write(id, opts.range, sink)) |n| return n;
             }
         }
+        const io = self.http_client.io;
+        const start = if (opts.window > 8 and opts.range == null) std.Io.Timestamp.now(io, .awake) else null;
         var plan = try self.getPlan(id, opts.range);
         defer plan.deinit(self.allocator);
         if (opts.base) |base| {
@@ -224,14 +234,18 @@ pub const Client = struct {
                 defer self.allocator.free(items);
                 return concurrent.consumeFile(self.allocator, self.http_client.io, &plan, self.opener().verified(), sink, .{
                     .compute = self.compute,
-                    .window = @min(opts.window, 4),
+                    .window = @min(opts.fileWindow(plan.terms), 4),
                     .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
                     .chunks = opts.chunks,
                     .local = .{ .file = base.file, .offsets = items },
                 });
             }
         }
-        return self.downloadPlan(&plan, sink, opts);
+        var effective = opts;
+        if (start) |t| {
+            if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
+        }
+        return self.downloadPlan(&plan, sink, effective);
     }
 
     fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
@@ -407,7 +421,7 @@ pub const Client = struct {
                 sink,
                 .{
                     .compute = self.compute,
-                    .window = @min(opts.window, plan.terms.len),
+                    .window = opts.fileWindow(plan.terms),
                     .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
                     .chunks = opts.chunks,
                 },
@@ -1829,6 +1843,21 @@ fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Obj
     try tmp.file.writeStreamingAll(io, &item.hash);
     try tmp.file.writeStreamingAll(io, item.data);
     try tmp.replace(io);
+}
+
+test "whole-file prefetch fits two maximum-size Xorbs and respects smaller windows" {
+    const wide = Client.DownloadOptions{ .window = 16 };
+    var terms: [32]recon.Term = @splat(.{
+        .hash = hashing.zero,
+        .range = .{ .start = 0, .end = 1 },
+        .unpacked_length = 8 << 20,
+    });
+    try std.testing.expectEqual(1, wide.fileWindow(&.{}));
+    try std.testing.expectEqual(5, wide.fileWindow(terms[0..5]));
+    try std.testing.expectEqual(16, wide.fileWindow(&terms));
+    terms[31].unpacked_length = 64 << 20;
+    try std.testing.expectEqual(2, wide.fileWindow(&terms));
+    try std.testing.expectEqual(1, (Client.DownloadOptions{ .window = 1 }).fileWindow(&terms));
 }
 
 test "parsePlan releases terms locations and URLs after final validation failure" {
