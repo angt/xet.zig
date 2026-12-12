@@ -23,7 +23,7 @@ pub const Options = struct {
     /// Extra source of existing chunks besides the session index
     dedup_source: ?dedup.Source = null,
     /// Io used for parallel hashing of large writes
-    io: ?std.Io = null,
+    compute: ?std.Io = null,
 };
 
 const Work = union(enum) {
@@ -116,7 +116,7 @@ pub const Session = struct {
     /// Shared Xorb and metadata batch
     packing: storage.Packing,
     /// Io used for parallel hashing
-    io: ?std.Io,
+    compute: ?std.Io,
     /// Reused by streaming uploads.
     read_buffer: []u8 = &.{},
     /// Active only when the session schedules the storage writes
@@ -156,7 +156,7 @@ pub const Session = struct {
             .report_references = opts.report_references,
             .index = .init(allocator),
             .packing = .init(allocator, storage.noStore(), destination, .lz4),
-            .io = opts.io,
+            .compute = opts.compute,
         };
     }
 
@@ -169,7 +169,7 @@ pub const Session = struct {
         destination: storage.Store,
         window: usize,
     ) !Session {
-        var session = init(allocator, destination, .{ .io = io, .report_references = false });
+        var session = init(allocator, destination, .{ .compute = io, .report_references = false });
         session.writes = try .init(allocator, io, destination, window);
         return session;
     }
@@ -210,7 +210,7 @@ pub const Session = struct {
         self.point = self.index.checkpoint();
         var pub_opts = storage.PublisherOptions.fromPack(opts);
         pub_opts.dedup_source = self.source();
-        pub_opts.io = self.io;
+        pub_opts.io = self.compute;
         self.packing.writer.new_xorb_listener = .{ .context = self, .callback = addXorb };
         pub_opts.operation_listener = .{ .context = self, .callback = enqueue };
         errdefer self.rollback(id);

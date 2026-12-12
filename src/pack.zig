@@ -1,14 +1,12 @@
 //! An immutable checkpoint image. All integers on disk are little-endian.
 const std = @import("std");
 const hashing = @import("hash.zig");
-const Client = @import("http.zig").Client;
+const Io = std.Io;
 const Pack = @This();
-const DownloadBatch = @import("http.zig").DownloadBatch;
+const Download = @import("download.zig");
 
 image: []const u8,
-slots: []align(1) const u32,
-records: []align(1) const Record,
-data_start: usize,
+index: Index,
 
 pub const Entry = extern struct { id: hashing.Hash, size: u64 };
 
@@ -53,13 +51,13 @@ const Layout = struct {
         return .{ .records = @intCast(records), .end = @intCast(end), .data = data };
     }
 
-    fn read(bytes: []const u8) !Layout {
+    fn read(bytes: []const u8, size: u64) !Layout {
         if (bytes.len < @sizeOf(Header)) return error.InvalidIndex;
         const h = std.mem.bytesAsValue(Header, bytes[0..@sizeOf(Header)]);
         if (!std.mem.eql(u8, &h.magic, "XETCPK01") or h.reserved != 0 or
-            std.mem.littleToNative(u64, h.length_le) != bytes.len) return error.InvalidIndex;
+            std.mem.littleToNative(u64, h.length_le) != size) return error.InvalidIndex;
         const l = try init(std.mem.littleToNative(u64, h.count_le));
-        if (l.data > bytes.len) return error.InvalidIndex;
+        if (l.data > size) return error.InvalidIndex;
         return l;
     }
 };
@@ -99,52 +97,152 @@ fn probe(slots: []align(1) const u32, records: []align(1) const Record, id: hash
     return error.InvalidIndex;
 }
 
-/// Returns the metadata prefix for callers that prefetch a sparse mapping.
-pub fn indexBytes(image: []const u8) ![]const u8 {
-    return image[0..(try Layout.read(image)).end];
-}
+/// A checked interval in an immutable pack, in bytes.
+pub const Extent = struct {
+    offset: u64,
+    size: u64,
+};
 
-/// Validates the index checksum. The caller keeps the immutable image alive.
+/// Borrows only the directory. All offsets are relative to the original image.
+pub const Index = struct {
+    slots: []align(1) const u32,
+    records: []align(1) const Record,
+    data_start: usize,
+    size: u64,
+
+    pub const header_size = @sizeOf(Header);
+
+    /// Number of bytes to read or map at offset zero, including the header.
+    pub fn byteLen(header: []const u8, file_size: u64) !usize {
+        return (try Layout.read(header, file_size)).end;
+    }
+
+    /// Check the directory against the actual image size. Payload data is trusted.
+    pub fn open(prefix: []const u8, file_size: u64) !Index {
+        const l = try Layout.read(prefix, file_size);
+        if (prefix.len < l.end) return error.InvalidIndex;
+        const h = std.mem.bytesAsValue(Header, prefix[0..header_size]);
+        if (!std.mem.eql(u8, &h.checksum, &digest(prefix[0..l.end]))) return error.InvalidIndex;
+        return .{
+            .slots = std.mem.bytesAsSlice(u32, prefix[header_size..l.records]),
+            .records = std.mem.bytesAsSlice(Record, prefix[l.records..l.end]),
+            .data_start = l.data,
+            .size = file_size,
+        };
+    }
+
+    /// Resolve a file ID without touching the payload.
+    pub fn get(index: Index, id: hashing.Hash) !?Extent {
+        const r = (try probe(index.slots, index.records, id, true)).record orelse return null;
+        return try index.resolve(r);
+    }
+
+    /// Resolve file offsets in request order for caller-scheduled I/O.
+    pub fn getMany(index: Index, ids: []const hashing.Hash, out: []?Extent) !void {
+        return lookupMany(index, ids, out);
+    }
+
+    fn resolve(index: Index, r: *align(1) const Record) !Extent {
+        const offset = r.offset();
+        const size = r.len();
+        if (offset < index.data_start or offset % 64 != 0 or offset > index.size or size > index.size - offset)
+            return error.InvalidIndex;
+        return .{ .offset = offset, .size = size };
+    }
+};
+
+/// One open pack generation. Only the index is resident. The caller owns the
+/// file and must keep it unchanged until all reads have completed.
+pub const File = struct {
+    io: Io,
+    file: Io.File,
+    index: Index,
+    metadata: []u8,
+    /// Optional source in the same authorization scope. Only absent IDs fall through.
+    fallback: ?Download.Source = null,
+
+    pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, limit: Io.Limit) !File {
+        const size = try file.length(io);
+        var header: [Index.header_size]u8 = undefined;
+        if (try file.readPositionalAll(io, &header, 0) != header.len) return error.InvalidIndex;
+        const n = try Index.byteLen(&header, size);
+        if (limit.toInt()) |max| if (n > max) return error.IndexTooLarge;
+        const bytes = try a.alloc(u8, n);
+        errdefer a.free(bytes);
+        @memcpy(bytes[0..header.len], &header);
+        const rest = bytes[header.len..];
+        if (try file.readPositionalAll(io, rest, header.len) != rest.len) return error.InvalidIndex;
+        return .{ .io = io, .file = file, .index = try Index.open(bytes, size), .metadata = bytes };
+    }
+
+    pub fn deinit(f: *File, a: std.mem.Allocator) void {
+        a.free(f.metadata);
+        f.* = undefined;
+    }
+
+    /// Keep this value at a stable address while the source is in use.
+    pub fn source(f: *File) Download.Source {
+        return .{ .context = f, .read_fn = read };
+    }
+
+    fn read(ctx: *anyopaque, id: hashing.Hash, range: Download.ByteRange, w: *Io.Writer) !void {
+        const f: *const File = @ptrCast(@alignCast(ctx));
+        const length = try @import("stream.zig").rangeLength(range);
+        const extent = try f.index.get(id) orelse {
+            const fallback = f.fallback orelse return error.NotFound;
+            return fallback.read(id, range, w);
+        };
+        if (range.end >= extent.size) return error.InvalidRange;
+        var pos = extent.offset + range.start;
+        const end = pos + length;
+        var scratch: [4096]u8 = undefined;
+        while (pos < end) {
+            const available = w.unusedCapacitySlice();
+            const dest = Io.Limit.limited64(end - pos).slice(if (available.len == 0) &scratch else available);
+            if (try f.file.readPositionalAll(f.io, dest, pos) != dest.len) return error.SizeMismatch;
+            if (available.len == 0) try w.writeAll(dest) else w.advance(dest.len);
+            pos += dest.len;
+        }
+    }
+};
+
+/// Validate a complete immutable mapping. All returned slices borrow the image.
 pub fn open(image: []const u8) !Pack {
-    const l = try Layout.read(image);
-    const h = std.mem.bytesAsValue(Header, image[0..@sizeOf(Header)]);
-    if (!std.mem.eql(u8, &h.checksum, &digest(image[0..l.end]))) return error.InvalidIndex;
-    return .{
-        .image = image,
-        .slots = std.mem.bytesAsSlice(u32, image[@sizeOf(Header)..l.records]),
-        .records = std.mem.bytesAsSlice(Record, image[l.records..l.end]),
-        .data_start = l.data,
-    };
+    return .{ .image = image, .index = try Index.open(image, image.len) };
 }
 
-/// Borrows the original shard bytes, or returns null for an absent ID.
+/// Borrow the original file bytes, or return null for an absent ID.
 pub fn get(p: Pack, id: hashing.Hash) !?[]const u8 {
-    const r = (try probe(p.slots, p.records, id, true)).record orelse return null;
-    return try p.payload(r);
+    return p.payload(try p.index.get(id) orelse return null);
 }
 
-fn payload(p: Pack, r: *align(1) const Record) ![]const u8 {
-    const start = r.offset();
-    const size = r.len();
-    const end, const overflow = @addWithOverflow(start, size);
-    if (overflow != 0 or start < p.data_start or start % 64 != 0 or end > p.image.len) return error.InvalidIndex;
-    return p.image[@intCast(start)..@intCast(end)];
+fn payload(p: Pack, extent: Extent) []const u8 {
+    return p.image[@intCast(extent.offset)..][0..@intCast(extent.size)];
 }
 
 /// Resolves a batch of IDs in input order. Missing IDs produce null slices.
 pub fn getMany(p: Pack, ids: []const hashing.Hash, out: []?[]const u8) !void {
+    return lookupMany(p, ids, out);
+}
+
+fn resolve(p: Pack, r: *align(1) const Record) ![]const u8 {
+    return p.payload(try p.index.resolve(r));
+}
+
+fn lookupMany(view: anytype, ids: []const hashing.Hash, out: anytype) !void {
+    const index = if (@TypeOf(view) == Pack) view.index else view;
     if (ids.len != out.len) return error.SizeMismatch;
-    if (p.slots.len < 4096 or ids.len < 16) {
-        for (ids, out) |id, *result| result.* = try p.get(id);
+    if (index.slots.len < 4096 or ids.len < 16) {
+        for (ids, out) |id, *result| result.* = try view.get(id);
         return;
     }
     var i: usize = 0;
     while (i < ids.len) {
         const batch = ids[i..][0..@min(32, ids.len - i)];
-        for (batch) |id| @prefetch(&p.slots[firstSlot(p.slots.len, id)], .{ .locality = 1 });
+        for (batch) |id| @prefetch(&index.slots[firstSlot(index.slots.len, id)], .{ .locality = 1 });
         var candidates: [32]?*align(1) const Record = undefined;
         for (batch, candidates[0..batch.len]) |id, *candidate| {
-            candidate.* = (try probe(p.slots, p.records, id, false)).record;
+            candidate.* = (try probe(index.slots, index.records, id, false)).record;
             if (candidate.*) |r| @prefetch(r, .{ .locality = 1 });
         }
         for (batch, candidates[0..batch.len], out[i..][0..batch.len]) |id, candidate, *result| {
@@ -152,7 +250,7 @@ pub fn getMany(p: Pack, ids: []const hashing.Hash, out: []?[]const u8) !void {
                 result.* = null;
                 continue;
             };
-            result.* = if (hashing.eql(r.id, id)) try p.payload(r) else try p.get(id);
+            result.* = if (hashing.eql(r.id, id)) try view.resolve(r) else try view.get(id);
         }
         i += batch.len;
     }
@@ -162,8 +260,9 @@ fn makeIndex(a: std.mem.Allocator, entries: []const Entry) ![]u8 {
     const l = try Layout.init(entries.len);
     const index = try a.alloc(u8, l.data);
     errdefer a.free(index);
-    @memset(index, 0);
     const slots = std.mem.bytesAsSlice(u32, index[@sizeOf(Header)..l.records]);
+    @memset(slots, 0);
+    @memset(index[l.end..], 0);
     const records = std.mem.bytesAsSlice(Record, index[l.records..l.end]);
     var end: u64 = l.data;
     for (entries, records, 0..) |e, *r, i| {
@@ -180,18 +279,18 @@ fn makeIndex(a: std.mem.Allocator, entries: []const Entry) ![]u8 {
     return index;
 }
 
-/// Downloads verified files and atomically publishes the pack. Duplicate IDs return error.DuplicateId.
-pub fn create(client: *Client, dir: std.Io.Dir, name: []const u8, entries: []const Entry) !void {
-    try createConcurrent(client, dir, name, entries, 1);
-}
-
-/// Builds one pack using up to max_jobs workers. Small files share a reconstruction request.
-/// Concurrent downloads require a thread-safe client allocator.
-pub fn createConcurrent(client: *Client, dir: std.Io.Dir, name: []const u8, entries: []const Entry, max_jobs: usize) !void {
-    try publish(client.allocator, client.http_client.io, dir, name, entries, DownloadBatch{ .client = client }, max_jobs);
-}
-
-fn publish(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, entries: []const Entry, source: anytype, max_jobs: usize) !void {
+/// Atomically publish one pack. The source must verify every file and implement
+/// downloadMany([]const Download.Output) !void. Calls may overlap when max_jobs > 1.
+/// Each output writer is borrowed until downloadMany returns. Duplicate IDs are rejected.
+pub fn create(
+    a: std.mem.Allocator,
+    io: Io,
+    dir: Io.Dir,
+    name: []const u8,
+    entries: []const Entry,
+    source: anytype,
+    max_jobs: usize,
+) !void {
     if (max_jobs == 0) return error.InvalidConcurrency;
     const index = try makeIndex(a, entries);
     defer a.free(index);
@@ -204,7 +303,7 @@ fn publish(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, 
         const records = std.mem.bytesAsSlice(Record, index[l.records..l.end]);
         var next = std.atomic.Value(usize).init(0);
         const jobs = @min(max_jobs, entries.len);
-        const limit = @min(DownloadBatch.limit, 1 + (entries.len - 1) / jobs);
+        const limit = @min(Download.batch_limit, 1 + (entries.len - 1) / jobs);
         try @import("concurrent.zig").runWorkers(a, io, jobs, fill, .{ source, tmp.file, io, records, &next, limit });
     }
     try tmp.replace(io);
@@ -229,7 +328,7 @@ fn fill(source: anytype, file: std.Io.File, io: std.Io, records: []align(1) cons
         const last = records[end - 1];
         const stop = last.offset() + last.len();
         if (end == i + 1) {
-            try source.download(&.{.{ .id = last.id, .writer = &writer.interface }});
+            try source.downloadMany(&.{.{ .id = last.id, .writer = &writer.interface, .size = last.len() }});
             if (writer.logicalPos() != stop) return error.SizeMismatch;
         } else {
             const bytes = try writer.interface.writableSlice(@intCast(stop - start));
@@ -243,17 +342,17 @@ fn fill(source: anytype, file: std.Io.File, io: std.Io, records: []align(1) cons
 }
 
 fn fillBatch(source: anytype, batch: []align(1) const Record, bytes: []u8) !void {
-    var writers: [DownloadBatch.limit]std.Io.Writer = undefined;
-    var outputs: [DownloadBatch.limit]Client.Output = undefined;
+    var writers: [Download.batch_limit]std.Io.Writer = undefined;
+    var outputs: [Download.batch_limit]Download.Output = undefined;
     var end: usize = 0;
     for (batch, 0..) |r, i| {
         const start: usize = @intCast(r.offset() - batch[0].offset());
         @memset(bytes[end..start], 0);
         end = start + @as(usize, @intCast(r.len()));
         writers[i] = .fixed(bytes[start..end]);
-        outputs[i] = .{ .id = r.id, .writer = &writers[i] };
+        outputs[i] = .{ .id = r.id, .writer = &writers[i], .size = r.len() };
     }
-    try source.download(outputs[0..batch.len]);
+    try source.downloadMany(outputs[0..batch.len]);
     for (writers[0..batch.len]) |w| if (w.end != w.buffer.len) return error.SizeMismatch;
 }
 
@@ -288,20 +387,20 @@ test "failed fill preserves the old generation and pinned readers survive replac
     defer tmp.cleanup();
     const Source = struct {
         data: []const u8,
-        fn download(self: @This(), outputs: []const Client.Output) !void {
+        fn downloadMany(self: @This(), outputs: []const Download.Output) !void {
             for (outputs) |out| try out.writer.writeAll(self.data);
         }
     };
     const first = Entry{ .id = hashing.data("first"), .size = 5 };
     const second = Entry{ .id = hashing.data("second"), .size = 6 };
-    try publish(a, io, tmp.dir, "cache", &.{first}, Source{ .data = "first" }, 1);
-    try std.testing.expectError(error.SizeMismatch, publish(a, io, tmp.dir, "cache", &.{second}, Source{ .data = "short" }, 1));
+    try create(a, io, tmp.dir, "cache", &.{first}, Source{ .data = "first" }, 1);
+    try std.testing.expectError(error.SizeMismatch, create(a, io, tmp.dir, "cache", &.{second}, Source{ .data = "short" }, 1));
     const old = try tmp.dir.openFile(io, "cache", .{});
     defer old.close(io);
     var map = try old.createMemoryMap(io, .{ .len = @intCast(try old.length(io)), .protection = .{ .read = true }, .populate = false });
     defer map.destroy(io);
     const snapshot = try Pack.open(map.memory);
-    try publish(a, io, tmp.dir, "cache", &.{second}, Source{ .data = "second" }, 1);
+    try create(a, io, tmp.dir, "cache", &.{second}, Source{ .data = "second" }, 1);
     try std.testing.expectEqualStrings("first", (try snapshot.get(first.id)).?);
     const new = try tmp.dir.openFile(io, "cache", .{});
     defer new.close(io);
@@ -325,7 +424,7 @@ test "tagged probes distinguish different tags in the same bucket and reject inv
     var miss = id;
     miss[11] = 3;
     try std.testing.expect((try p.get(miss)) == null);
-    const l = try Layout.read(index);
+    const l = try Layout.read(index, index.len);
     std.mem.bytesAsSlice(Record, index[l.records..l.end])[0].start_le = 0;
     index[32..64].* = digest(index[0..l.end]);
     const bad = try Pack.open(index);
@@ -350,7 +449,7 @@ test "checksummed out-of-range ordinals and unterminated probes are errors" {
     const entries = [_]Entry{.{ .id = hashing.zero, .size = 0 }};
     const image = try makeIndex(a, &entries);
     defer a.free(image);
-    const l = try Layout.read(image);
+    const l = try Layout.read(image, image.len);
     const slots = std.mem.bytesAsSlice(u32, image[@sizeOf(Header)..l.records]);
     @memset(slots, std.mem.nativeToLittle(u32, 1));
     var other = hashing.zero;
@@ -369,7 +468,7 @@ test "late verification error discards a partially written replacement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const Source = struct {
-        fn download(_: @This(), outputs: []const Client.Output) !void {
+        fn downloadMany(_: @This(), outputs: []const Download.Output) !void {
             for (outputs) |out| {
                 try out.writer.writeByte(out.id[0]);
                 if (out.id[0] == 2) return error.HashMismatch;
@@ -380,8 +479,8 @@ test "late verification error discards a partially written replacement" {
     files[0].id[0] = 1;
     files[1].id[0] = 2;
     const a = std.testing.allocator;
-    try publish(a, io, tmp.dir, "cache", files[0..1], Source{}, 1);
-    try std.testing.expectError(error.HashMismatch, publish(a, io, tmp.dir, "cache", &files, Source{}, 1));
+    try create(a, io, tmp.dir, "cache", files[0..1], Source{}, 1);
+    try std.testing.expectError(error.HashMismatch, create(a, io, tmp.dir, "cache", &files, Source{}, 1));
     const data = try tmp.dir.readFileAlloc(io, "cache", a, .limited(8192));
     defer a.free(data);
     const p = try open(data);
@@ -420,6 +519,9 @@ test "batched lookups resolve colliding fingerprints, misses and a short last ba
     try p.getMany(&ids, &out);
     for (ids, out) |id, actual| try std.testing.expectEqual(try p.get(id), actual);
     try std.testing.expectError(error.SizeMismatch, p.getMany(ids[0..1], &out));
+    var extents: [ids.len]?Extent = undefined;
+    try p.index.getMany(&ids, &extents);
+    for (ids, extents) |id, actual| try std.testing.expectEqual(try p.index.get(id), actual);
 }
 
 test "parallel fills preserve padding, a trailing empty shard and the old image on error" {
@@ -429,7 +531,7 @@ test "parallel fills preserve padding, a trailing empty shard and the old image 
     defer dir.cleanup();
     const Source = struct {
         bad: bool = false,
-        fn download(self: @This(), outputs: []const Client.Output) !void {
+        fn downloadMany(self: @This(), outputs: []const Download.Output) !void {
             for (outputs) |out| {
                 const n = std.mem.readInt(u32, out.id[0..4], .little);
                 try out.writer.splatByteAll(out.id[0], n);
@@ -442,16 +544,89 @@ test "parallel fills preserve padding, a trailing empty shard and the old image 
         e.* = .{ .id = hashing.zero, .size = n };
         std.mem.writeInt(u32, e.id[0..4], n, .little);
     }
-    try publish(a, io, dir.dir, "seq", &entries, Source{}, 1);
+    try create(a, io, dir.dir, "seq", &entries, Source{}, 1);
     const expected = try dir.dir.readFileAlloc(io, "seq", a, .limited(1 << 20));
     defer a.free(expected);
-    try publish(a, io, dir.dir, "par", &entries, Source{}, 3);
+    try create(a, io, dir.dir, "par", &entries, Source{}, 3);
     const image = try dir.dir.readFileAlloc(io, "par", a, .limited(1 << 20));
     defer a.free(image);
     try std.testing.expectEqualSlices(u8, expected, image);
-    try std.testing.expectError(error.HashMismatch, publish(a, io, dir.dir, "par", &entries, Source{ .bad = true }, 3));
-    try std.testing.expectError(error.InvalidConcurrency, publish(a, io, dir.dir, "par", &entries, Source{}, 0));
+    var serial: Io.Threaded = .init(a, .{ .async_limit = .nothing, .concurrent_limit = .nothing });
+    defer serial.deinit();
+    try create(a, serial.io(), dir.dir, "inline", &entries, Source{}, 3);
+    const eager = try dir.dir.readFileAlloc(io, "inline", a, .limited(1 << 20));
+    defer a.free(eager);
+    try std.testing.expectEqualSlices(u8, expected, eager);
+    try std.testing.expectError(error.HashMismatch, create(a, io, dir.dir, "par", &entries, Source{ .bad = true }, 3));
+    try std.testing.expectError(error.InvalidConcurrency, create(a, io, dir.dir, "par", &entries, Source{}, 0));
     const preserved = try dir.dir.readFileAlloc(io, "par", a, .limited(1 << 20));
     defer a.free(preserved);
     try std.testing.expectEqualSlices(u8, expected, preserved);
+}
+
+test "the index needs only a checked prefix even beyond four GiB" {
+    const a = std.testing.allocator;
+    const second = hashing.data("tail");
+    const big = (@as(u64, 1) << 32) + 1;
+    const bytes = try makeIndex(a, &.{ .{ .id = hashing.zero, .size = big }, .{ .id = second, .size = 5 } });
+    defer a.free(bytes);
+    const size = bytes.len + big + 63 + 5;
+    const len = try Index.byteLen(bytes[0..Index.header_size], size);
+    const prefix = bytes[0..len];
+    const index = try Index.open(prefix, size);
+    try std.testing.expectEqual(Extent{ .offset = size - 5, .size = 5 }, (try index.get(second)).?);
+    try std.testing.expect(try index.get(hashing.data("absent")) == null);
+    try std.testing.expectError(error.InvalidIndex, Index.open(prefix, size - 1));
+    try std.testing.expectError(error.InvalidIndex, Index.open(prefix[0 .. len - 1], size));
+    prefix[len - 1] ^= 1;
+    try std.testing.expectError(error.InvalidIndex, Index.open(prefix, size));
+}
+
+test "positional pack reads share the download scheduler and fall back only on a miss" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Source = struct {
+        calls: usize = 0,
+
+        fn downloadMany(_: @This(), outputs: []const Download.Output) !void {
+            for (outputs) |output| try output.writer.writeAll("abcdef");
+        }
+
+        fn read(ctx: *anyopaque, _: hashing.Hash, range: Download.ByteRange, w: *Io.Writer) !void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.calls += 1;
+            try w.writeAll("remote"[range.start .. range.end + 1]);
+        }
+    };
+    const id = hashing.data("hit");
+    const miss = hashing.data("miss");
+    try create(a, io, tmp.dir, "cache", &.{.{ .id = id, .size = 6 }}, Source{}, 1);
+    const file = try tmp.dir.openFile(io, "cache", .{ .mode = .read_write });
+    defer file.close(io);
+    try std.testing.expectError(error.IndexTooLarge, File.init(a, io, file, .limited(64)));
+    var pack = try File.init(a, io, file, .limited(256));
+    defer pack.deinit(a);
+    var session = try Download.init(a, io, pack.source(), .{});
+    defer session.deinit();
+    var left: [4]u8 = undefined;
+    var right: [3]u8 = undefined;
+    try std.testing.expectError(error.NotFound, session.read(miss, 0, &left));
+    var other: Source = .{};
+    pack.fallback = .{ .context = &other, .read_fn = Source.read };
+    var discard: Io.Writer.Discarding = .init(&.{});
+    try pack.source().read(id, .{ .start = 1, .end = 4 }, &discard.writer);
+    try std.testing.expectEqual(4, discard.fullCount());
+    try std.testing.expectError(error.InvalidRange, pack.source().read(miss, .{ .start = 2, .end = 1 }, &discard.writer));
+    try session.readRanges(&.{ .{ .id = id, .start = 3, .dest = &right }, .{ .id = id, .start = 0, .dest = &left } });
+    try std.testing.expectEqualStrings("abcd", &left);
+    try std.testing.expectEqualStrings("def", &right);
+    try std.testing.expectError(error.InvalidRange, session.read(id, 4, &left));
+    try std.testing.expectEqual(0, other.calls);
+    try session.read(miss, 1, &left);
+    try std.testing.expectEqualStrings("emot", &left);
+    try file.setLength(io, 4097);
+    try std.testing.expectError(error.SizeMismatch, session.read(id, 0, &left));
+    try std.testing.expectEqual(1, other.calls);
 }

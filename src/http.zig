@@ -17,6 +17,7 @@ const dedup = @import("dedup.zig");
 const uploading = @import("upload.zig");
 const Download = @import("download.zig");
 const Cache = @import("cache.zig");
+const Pack = @import("pack.zig");
 const verify = @import("verify.zig");
 
 const transfer_buffer_size = stream.scratch_buffer_size;
@@ -55,6 +56,10 @@ pub const Client = struct {
         /// At most this many terms are fetched at once, and one decodes serially
         window: usize = 8,
 
+        fn cacheOptions(opts: DownloadOptions, client: *const Client) Cache.ReadOptions {
+            return .{ .window = opts.window, .chunks = opts.chunks, .compute = client.compute };
+        }
+
         fn validate(opts: DownloadOptions) !void {
             if (opts.window == 0) return error.InvalidConcurrency;
             if (opts.chunks != null and opts.range != null) return error.InvalidOptions;
@@ -71,6 +76,8 @@ pub const Client = struct {
     shard_cache: ?std.Io.Dir = null,
     /// Optional borrowed cache. Use one per authorization scope and keep it alive across reads.
     cache: ?*Cache = null,
+    /// Optional runtime for parallel chunking and hashing. Defaults to the transport runtime.
+    compute: ?std.Io = null,
     /// The HTTP connection pool
     http_client: std.http.Client,
     /// Recon API version, lowered to 1 when the server answers 404 or 501
@@ -216,10 +223,7 @@ pub const Client = struct {
         }
         var plan = try self.getPlan(id, opts.range);
         defer plan.deinit(self.allocator);
-        return cache.borrowPlan(self.allocator, &plan, self.opener(), .{
-            .window = opts.window,
-            .chunks = opts.chunks,
-        });
+        return cache.borrowPlan(self.allocator, &plan, self.opener(), opts.cacheOptions(self));
     }
 
     pub const ReadRange = Download.Range;
@@ -250,15 +254,13 @@ pub const Client = struct {
         return self.source().readRanges(self.allocator, self.http_client.io, ranges, concurrency);
     }
 
-    /// One file and the writer that receives it
-    pub const Output = struct {
-        id: hashing.Hash,
-        writer: *std.Io.Writer,
-        /// Optional per-output chunk list with the same contract as DownloadOptions.chunks
-        chunks: ?*std.ArrayList(hashing.Node) = null,
-        /// Optional size hint used only for scheduling concurrent whole-file downloads
-        size: ?u64 = null,
-    };
+    /// One verified file and its destination.
+    pub const Output = Download.Output;
+
+    /// Atomically build a local pack from verified downloads.
+    pub fn createPack(self: *Client, dir: std.Io.Dir, name: []const u8, entries: []const Pack.Entry, jobs: usize) !void {
+        try Pack.create(self.allocator, self.http_client.io, dir, name, entries, DownloadBatch{ .client = self }, jobs);
+    }
 
     /// Downloads whole files in order
     /// Common or adjacent ranges may share one request
@@ -354,10 +356,7 @@ pub const Client = struct {
     ) !u64 {
         if (self.cache) |cache| {
             if (opts.strategy == null) {
-                if (try cache.tryConsume(self.allocator, plan, self.opener(), sink, .{
-                    .window = opts.window,
-                    .chunks = opts.chunks,
-                })) |n| return n;
+                if (try cache.tryConsume(self.allocator, plan, self.opener(), sink, opts.cacheOptions(self))) |n| return n;
             }
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
@@ -371,6 +370,7 @@ pub const Client = struct {
                 opener_,
                 sink,
                 .{
+                    .compute = self.compute,
                     .window = @min(opts.window, plan.terms.len),
                     .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
                     .chunks = opts.chunks,
@@ -390,6 +390,7 @@ pub const Client = struct {
         if (opts.window == 1 or plan.terms.len < 2)
             return recon.consumeRecording(self.allocator, plan, opener_, sink, opts.strategy, opts.chunks);
         return concurrent.consume(self.allocator, self.http_client.io, plan, opener_, sink, .{
+            .compute = self.compute,
             .window = @min(opts.window, plan.terms.len),
             .strategy = opts.strategy,
             .chunks = opts.chunks,
@@ -637,13 +638,13 @@ const Fan = struct {
 /// Batches up to 48 file IDs and checks every file against its trusted root
 /// A shared GET keeps one signed URL and one Xorb for eligible files
 pub const DownloadBatch = struct {
-    pub const limit = 48;
+    pub const limit = Download.batch_limit;
     const max_bytes = 8 * 1024 * 1024;
 
     client: *Client,
 
     /// One worker may reorder independent outputs to share a covering Xorb range.
-    pub fn download(self: DownloadBatch, outputs: []const Client.Output) !void {
+    pub fn downloadMany(self: DownloadBatch, outputs: []const Client.Output) !void {
         std.debug.assert(outputs.len > 0 and outputs.len <= limit);
         var spare: Counter = .init(0);
         return run(self.client, outputs, &spare);
@@ -1158,7 +1159,7 @@ pub const UploadSession = struct {
             .callback = GlobalDedup.addXorb,
         };
         var opts = storage.PublisherOptions.fromPack(self.opts);
-        opts.io = self.client.http_client.io;
+        opts.io = self.client.compute orelse self.client.http_client.io;
         opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query, .may_contain_fn = GlobalDedup.mayContain };
         file.* = .{ .session = self, .id = id };
         try self.packing.beginInto(&file.publisher, opts, null);

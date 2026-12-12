@@ -410,7 +410,7 @@ const Batch = struct {
     parts: []Part,
     count: usize = 0,
     verifier: ?*verify.Verifier = null,
-    parallel: bool = false,
+    compute: ?Io = null,
     joined: bool = false,
     next: std.atomic.Value(usize) = .init(0),
 
@@ -481,15 +481,15 @@ const Batch = struct {
             defer opener.close(reader);
             var writer: Io.Writer = .fixed(data);
             if (b.verifier) |verifier| {
-                try concurrent.streamFrames(a, b.cache.io, opener, term, loc, reader, &writer, verifier, ends);
+                try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, verifier, ends);
                 continue;
             }
-            const pipeline = b.parallel and term.unpacked_length >= verify.parallel_threshold and loc.byte_range != null;
-            const prehash = b.parallel and b.count > 1 and ends.len > 1;
+            const pipeline = b.compute != null and term.unpacked_length >= verify.parallel_threshold and loc.byte_range != null;
+            const prehash = b.compute != null and b.count > 1 and ends.len > 1;
             if (pipeline or part.repeated or prehash) {
                 part.nodes = try a.alloc(hashing.Node, ends.len);
                 if (pipeline) {
-                    try concurrent.streamFrames(a, b.cache.io, opener, term, loc, reader, &writer, part.nodes, ends);
+                    try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, part.nodes, ends);
                     continue;
                 }
             }
@@ -500,7 +500,7 @@ const Batch = struct {
             };
             if (n != data.len or writer.end != data.len) return error.SizeMismatch;
             if (part.nodes.len != 0)
-                try verify.Verifier.prepareFrames(if (b.parallel and part.repeated) b.cache.io else null, data, ends, part.nodes);
+                try verify.Verifier.prepareFrames(if (part.repeated) b.compute else null, data, ends, part.nodes);
         }
     }
 
@@ -601,6 +601,8 @@ fn fits(c: *Cache, term: recon.Term) bool {
 }
 
 pub const ReadOptions = struct {
+    /// Runtime for parallel verification. Defaults to the cache runtime.
+    compute: ?Io = null,
     window: usize = 1,
     chunks: ?*std.ArrayList(hashing.Node) = null,
 };
@@ -660,7 +662,11 @@ pub fn borrowPlan(
     var local: [8]Part = undefined;
     const parts = if (terms.len <= local.len) local[0..terms.len] else try a.alloc(Part, terms.len);
     defer if (terms.len > local.len) a.free(parts);
-    var batch: Batch = .{ .cache = c, .parts = parts, .parallel = plan.file_hash != null and opts.window > 1 };
+    var batch: Batch = .{
+        .cache = c,
+        .parts = parts,
+        .compute = if (plan.file_hash != null and opts.window > 1) opts.compute orelse c.io else null,
+    };
     for (parts, terms) |*part, term| part.location = try locator.find(term) orelse return error.MissingLocation;
     var outcome: Batch.Outcome = .release;
     defer batch.release(outcome);
@@ -670,7 +676,7 @@ pub fn borrowPlan(
     var check: ?verify.Verifier = if (plan.file_hash != null) .{ .allocator = a, .chunks = opts.chunks } else null;
     defer if (check) |*v| v.deinit();
     const start = if (opts.chunks) |list| list.items.len else 0;
-    if (check != null and parts.len == 1 and misses == 1 and opts.window > 1 and
+    if (batch.compute != null and parts.len == 1 and misses == 1 and
         length >= verify.parallel_threshold and parts[0].location.?.byte_range != null)
         batch.verifier = &check.?;
     if (misses != 0) {
@@ -696,10 +702,10 @@ pub fn borrowPlan(
                 var n: usize = 0;
                 while (n < frames.len and frames[n].size != 0) n += 1;
                 try verifier.writeTerm(e.slice(term), frames[0..n], 1);
-            } else if (opts.window == 1 or first != 0) {
-                try verifier.update(e.slice(term));
+            } else if (batch.compute != null and first == 0) {
+                try verifier.updateFrames(batch.compute.?, e.slice(term), e.ends()[0..last]);
             } else {
-                try verifier.updateFrames(c.io, e.slice(term), e.ends()[0..last]);
+                try verifier.update(e.slice(term));
             }
         };
         verifier.finish(root) catch |err| {

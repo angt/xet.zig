@@ -321,19 +321,25 @@ test "Xorb cache verifies repeated subranges across frame groups and partial chu
     plan.file_hash = try xet.hash.file(a, expected.items);
     const dest = try a.alloc(u8, data.len);
     defer a.free(dest);
-    for ([_]usize{ 1, 4 }) |window| {
+    var cpu: Io.Threaded = .init(a, .{ .async_limit = .limited(2), .concurrent_limit = .nothing });
+    defer cpu.deinit();
+    for ([_]?Io{ null, io, cpu.io() }) |compute| {
         var c = try Cache.init(a, io, .{});
         defer c.deinit();
         var manifest: std.ArrayList(xet.hash.Node) = .empty;
         defer manifest.deinit(a);
         var sink: Io.Writer = .fixed(dest);
-        const n = try c.tryConsume(a, &plan, s.opener(), &sink, .{ .window = window, .chunks = &manifest });
+        const n = try c.tryConsume(a, &plan, s.opener(), &sink, .{
+            .window = if (compute == null) 1 else 4,
+            .compute = compute,
+            .chunks = &manifest,
+        });
         try std.testing.expectEqual(data.len, n.?);
         try std.testing.expectEqualSlices(u8, data, sink.buffered());
         try std.testing.expectEqualSlices(xet.hash.Node, expected.items, manifest.items);
         try std.testing.expectEqual(1, c.stats().entries);
     }
-    try std.testing.expectEqual(2, s.opens.load(.monotonic));
+    try std.testing.expectEqual(3, s.opens.load(.monotonic));
 }
 
 test "Xorb cache borrows a clipped vector, pins every run and releases after writer failure" {

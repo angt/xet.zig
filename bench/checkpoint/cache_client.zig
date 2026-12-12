@@ -7,7 +7,7 @@ const a = std.heap.smp_allocator;
 
 fn populate(ctx: *base.Context, path: []const u8, packed_file: bool, entries: []const Pack.Entry) !void {
     const io = ctx.io.io();
-    if (packed_file) return Pack.create(&ctx.client, .cwd(), path, entries);
+    if (packed_file) return ctx.client.createPack(.cwd(), path, entries, 1);
     const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
     defer dir.close(io);
     var buf: [64 * 1024]u8 = undefined;
@@ -28,7 +28,7 @@ export fn checkpoint_populate(ctx: *base.Context, path: [*:0]const u8, packed_fi
 }
 
 export fn checkpoint_populate_pack(ctx: *base.Context, path: [*:0]const u8, entries: [*]const Pack.Entry, n: usize, jobs: usize) ?[*:0]const u8 {
-    Pack.createConcurrent(&ctx.client, .cwd(), std.mem.span(path), entries[0..n], jobs) catch |err| return @errorName(err).ptr;
+    ctx.client.createPack(.cwd(), std.mem.span(path), entries[0..n], jobs) catch |err| return @errorName(err).ptr;
     return null;
 }
 
@@ -84,7 +84,7 @@ fn pin(io: std.Io, path: []const u8, packed_file: bool, targeted: bool, entries:
         if (targeted) {
             // The first page carries the index size. The payload can stay on disk.
             try prefetch(image[0..@min(image.len, std.heap.pageSize())]);
-            const index = try Pack.indexBytes(image);
+            const index = image[0..try Pack.Index.byteLen(image, image.len)];
             if (index.len > std.heap.pageSize()) try prefetch(index[std.heap.pageSize()..]);
         }
         break :blk try Pack.open(image);

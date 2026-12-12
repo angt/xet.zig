@@ -140,7 +140,7 @@ fn exercise(
     var upload = xet.Upload.init(memory.allocator(), out.store(), .{
         .report_references = which == .mixed_tree_events,
         .dedup_source = if (is_warm) .{ .context = index, .query_fn = Index.lookup } else null,
-        .io = out.io,
+        .compute = out.io,
     });
     defer upload.deinit();
     errdefer out.abort();
@@ -242,7 +242,7 @@ fn directory(
     defer if (@TypeOf(std.Io.Dir.Walker.deinit) == fn (*std.Io.Dir.Walker) void) walker.deinit() else walker.deinit(out.io);
     const buf = try Temp.alloc(u8, MiB);
     defer Temp.free(buf);
-    var upload = xet.Upload.init(memory.allocator(), out.store(), .{ .report_references = false, .io = out.io });
+    var upload = xet.Upload.init(memory.allocator(), out.store(), .{ .report_references = false, .compute = out.io });
     defer upload.deinit();
     errdefer out.abort();
     while (try walker.next(out.io)) |entry| {

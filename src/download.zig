@@ -10,6 +10,19 @@ const Download = @This();
 pub const File = @import("delta.zig").Cursor;
 pub const ByteRange = @import("stream.zig").ByteRange;
 
+/// Maximum number of independent whole files in one reconstruction request.
+pub const batch_limit = 48;
+
+/// One file and the writer that receives it
+pub const Output = struct {
+    id: hashing.Hash,
+    writer: *std.Io.Writer,
+    /// Optional list of verified chunks in file order.
+    chunks: ?*std.ArrayList(hashing.Node) = null,
+    /// Optional size hint used only for scheduling concurrent whole-file downloads
+    size: ?u64 = null,
+};
+
 pub const Options = struct {
     /// Maximum simultaneous source calls across all readers.
     max_requests: usize = 16,

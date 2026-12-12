@@ -183,6 +183,8 @@ const UploadTask = struct {
 
 /// Limits for one concurrent download
 pub const ConsumeOptions = struct {
+    /// Runtime for parallel verification. Fetches always use the transfer runtime.
+    compute: ?std.Io = null,
     /// Terms fetched at once
     window: usize = 4,
     /// Bounds prefetch by `window * max_term_size`, larger terms stream serially
@@ -240,7 +242,7 @@ pub fn consumeFile(
                 defer verifier.deinit();
                 const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = range });
                 defer opener.close(source);
-                try streamFrames(allocator, io, opener, term, loc, source, sink, &verifier, null);
+                try streamFrames(allocator, opts.compute orelse io, opener, term, loc, source, sink, &verifier, null);
                 try verifier.finish(plan.file_hash.?);
                 return term.unpacked_length;
             }
@@ -418,6 +420,7 @@ fn consumeShared(
             if (opts.window > 1 and hi - lo >= 4 and
                 chunker.canBatch(r.offsets[hi] - r.offsets[lo]))
             {
+                const compute = opts.compute orelse io;
                 var jobs: [3]std.Io.Future(void) = undefined;
                 const workers = @min(opts.window, jobs.len + 1);
                 for (0..workers) |j| {
@@ -426,9 +429,9 @@ fn consumeShared(
                     const args = .{ r.data, r.offsets[start .. end + 1], r.hashes[start..end] };
                     if (j + 1 == workers) {
                         @call(.auto, hashRaw, args);
-                    } else jobs[j] = io.async(hashRaw, args);
+                    } else jobs[j] = compute.async(hashRaw, args);
                 }
-                for (jobs[0 .. workers - 1]) |*job| job.await(io);
+                for (jobs[0 .. workers - 1]) |*job| job.await(compute);
             }
         }
         var n: u64 = 0;
@@ -590,7 +593,7 @@ fn consumePass(
         .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
-        .io = io,
+        .compute = opts.compute orelse io,
         .skip = plan.offset_into_first_range,
     };
     const window = @min(opts.window, needed);
@@ -660,7 +663,7 @@ fn consumePass(
             const loc = task.location;
             const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
             defer opener.close(source);
-            try streamFrames(allocator, io, opener, term, loc, source, sink, &verifier.?, null);
+            try streamFrames(allocator, opts.compute orelse io, opener, term, loc, source, sink, &verifier.?, null);
             context.written += term.unpacked_length;
             consumed += 1;
             continue;
@@ -696,7 +699,7 @@ fn consumePass(
 
 /// State shared by the tasks of one pass
 const Context = struct {
-    io: std.Io,
+    compute: std.Io,
     /// Allocator for the task buffers
     allocator: std.mem.Allocator,
     /// Opens the term sources
@@ -810,7 +813,7 @@ fn fetchInner(task: *TermTask) !void {
             defer verifier.deinit();
             try streamFrames(
                 context.allocator,
-                context.io,
+                context.compute,
                 context.opener,
                 term,
                 location,
@@ -846,7 +849,7 @@ fn fetchInner(task: *TermTask) !void {
         var c = chunker.Chunker.init();
         defer c.deinit(context.allocator);
         var it = chunker.Iterator{
-            .io = context.io,
+            .io = context.compute,
             .input = task.data,
         };
         while (try it.next(&c, context.allocator)) |chunk|

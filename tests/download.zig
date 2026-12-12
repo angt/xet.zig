@@ -857,7 +857,7 @@ test "pack fills reversed files with one reconstruction and one shared GET" {
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
-    try xet.Pack.create(&client, dir.dir, "cache", &.{ .{ .id = second, .size = 3 }, .{ .id = first, .size = 3 } });
+    try client.createPack(dir.dir, "cache", &.{ .{ .id = second, .size = 3 }, .{ .id = first, .size = 3 } }, 1);
     const data = try dir.dir.readFileAlloc(io, "cache", a, .limited(8192));
     defer a.free(data);
     const pack = try xet.Pack.open(data);

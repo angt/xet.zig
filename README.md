@@ -16,16 +16,18 @@ caller-supplied `xet.Store`, so the library carries no Hub or filesystem policy.
 
 ## Design
 
-| Type | Role |
-| --- | --- |
-| `xet.Client` | HTTP transport for one CAS endpoint |
-| `xet.Upload` | packs files and schedules writes or returns work to the caller |
-| `xet.Download` | shares active byte ranges across concurrent reads |
-| `xet.Download.File` | plans verified local copies and remote fetches for one file |
-| `xet.Cache` | shares decoded Xorb ranges and lends verified file bytes |
-| `xet.Manifest` | owns the file layout and checked chunks from a shard |
-| `xet.Pack` | resolves whole files in a caller-owned mapping |
-| `xet.Store` | callback that receives Xorbs and shards |
+| Type                | Role                                                              |
+| ------------------- | ----------------------------------------------------------------- |
+| `xet.Client`        | HTTP transport for one CAS endpoint                               |
+| `xet.Upload`        | packs files and schedules writes or returns work to the caller    |
+| `xet.Download`      | shares active byte ranges across concurrent reads                 |
+| `xet.Download.File` | plans verified local copies and remote fetches for one file       |
+| `xet.Cache`         | shares decoded Xorb ranges and lends verified file bytes          |
+| `xet.Manifest`      | owns the file layout and checked chunks from a shard              |
+| `xet.Pack`          | lends slices from an immutable mapping                            |
+| `xet.Pack.Index`    | resolves IDs to file offsets and lengths using only the directory |
+| `xet.Pack.File`     | serves positional reads from an open pack                         |
+| `xet.Store`         | callback that receives Xorbs and shards                           |
 
 ## Requirements
 
@@ -62,26 +64,74 @@ through the writer but never flushes it, and a failed whole-file check can arriv
 after bytes reached it, so call `flush()` on success and treat partial output as
 disposable.
 
-## Read a local checkpoint pack
+## Choose where work runs
 
-`xet.Pack.create` downloads a set of unique binary file IDs into one temporary
-file and atomically replaces the named pack after whole-file verification.
-Pass a caller-owned immutable mapping to `open` and keep it alive while using
-the returned slices. The index is checked once per open. The payload is trusted
-local cache data. The caller chooses where to store the pack and when to evict it.
+The supplied `std.Io` handles transfers and, by default, parallel hashing.
+To run parallel chunking and verification tasks on a separate pool, set
+`compute` before starting transfers. Keep both runtimes alive through completion.
 
 ```zig
-try xet.Pack.create(&client, dir, "checkpoint.pack", entries);
+var cpu: std.Io.Threaded = .init(gpa, .{ .async_limit = .limited(4) });
+defer cpu.deinit();
+client.compute = cpu.io();
+```
+
+For a custom store, set `upload.compute` after `Upload.initConcurrent`, or pass
+`.compute` to `Upload.init`. Storage writes keep their own runtime. Use a
+thread-safe allocator across workers. `async` may execute inline and waiting for
+a threaded job can block the caller. For a latency-sensitive event loop,
+keep blocking work on workers. `Download.next` and `Upload.next` let the caller
+control dispatch. A download request can wait for capacity or an earlier read.
+
+## Read a local checkpoint pack
+
+A pack stores complete files by Xet ID. Pass one entry per distinct ID.
+The client verifies the downloads and atomically replaces the named file on
+success. Use one job for serial fills or a thread-safe allocator for parallel
+fills. Each worker batches small files into 64 KiB and streams larger files.
+
+```zig
+try client.createPack(dir, "checkpoint.pack", entries, 4);
+```
+
+For zero-copy reads, map the immutable file and keep the mapping alive for all
+borrowed slices. `getMany` fills results in request order. Missing IDs give null.
+
+```zig
 const pack = try xet.Pack.open(mapped_bytes);
 const shard = try pack.get(file_id) orelse return error.CacheMiss;
 ```
 
-Use `pack.getMany(ids, results)` for a batch. Each result borrows from the same
-mapping and a missing ID returns null. Both constructors batch small files
-that fit together in a worker's 64 KiB buffer and stream larger files.
-`create` uses one worker. For parallel fills, use
-`xet.Pack.createConcurrent(&client, dir, "checkpoint.pack", entries, jobs)`
-with a thread-safe client allocator.
+For a filesystem daemon, open the file once and bound the directory allocation.
+The caller owns the handle. Keep the pack at a stable address, and drain reads
+before closing that generation. Replacing the path leaves open readers on the
+old generation.
+
+```zig
+var local = try xet.Pack.File.init(gpa, io, file, .limited(64 << 20));
+defer local.deinit(gpa);
+local.fallback = client.source();
+
+var reads = try xet.Download.init(gpa, io, local.source(), .{});
+defer reads.deinit();
+try reads.read(file_id, offset, dest);
+```
+
+Only missing IDs use the optional fallback. A short local read fails. Keep
+each pack and its fallback within one authorization scope. Opening a pack checks
+the index checksum. The payload is trusted local data.
+
+To schedule storage yourself, `local.index.get(id)` and `getMany` return checked
+64-bit offsets and byte lengths. For a caller-owned index, read
+`Pack.Index.header_size` bytes, get the prefix length from
+`Pack.Index.byteLen(header, file_size)` and pass that prefix to
+`Pack.Index.open(prefix, file_size)`. Keep the prefix alive while using the index.
+
+To build a pack from a custom source, call
+`xet.Pack.create(gpa, io, dir, name, entries, source, jobs)`. The source provides
+`pub fn downloadMany(self: @This(), outputs: []const xet.Download.Output) !void`.
+It verifies each ID, writes to the borrowed writers and finishes all work
+before returning. Calls can overlap across jobs. The pack checks byte counts.
 
 ## Upload a set of files
 
@@ -200,7 +250,7 @@ operation even on a short fill. Dispatch outstanding work before calling
 operations before releasing their buffers and descriptors.
 
 A range read has no whole-file hash check. For a verified cache fill, use
-`client.download`, `downloadManyConcurrent` or `Pack.createConcurrent`. A mapped
+`client.download`, `downloadManyConcurrent` or `client.createPack`. A mapped
 hit from `Pack.get` can go straight to the caller without passing through the
 session.
 
@@ -352,7 +402,7 @@ file ID forward. For a partially changed file, append known runs from the
 destination's chunk index and write bytes only into the gaps.
 
 ```zig
-var upload = xet.Upload.init(gpa, destination, .{ .io = io });
+var upload = xet.Upload.init(gpa, destination, .{ .compute = io });
 defer upload.deinit();
 
 var file: xet.Upload.File = undefined;
