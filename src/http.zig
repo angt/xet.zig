@@ -730,25 +730,40 @@ pub const DownloadBatch = struct {
         };
     }
 
-    fn cached(cache: *Cache, outputs: []const Client.Output) !bool {
-        var views: [limit]Cache.View = undefined;
-        var count: usize = 0;
-        defer for (views[0..count]) |*view| view.release();
-        for (outputs) |out| {
-            if (out.chunks != null) return false;
-            views[count] = try cache.get(out.id, null) orelse return false;
-            count += 1;
+    fn writeCached(cache: *Cache, outputs: []const Client.Output, comptime reverse: bool) !usize {
+        var ids: [limit]hashing.Hash = undefined;
+        var n: usize = 0;
+        while (n < outputs.len) : (n += 1) {
+            const out = outputs[if (reverse) outputs.len - 1 - n else n];
+            if (out.chunks != null) break;
+            ids[n] = out.id;
         }
-        for (outputs, views[0..count]) |out, view| try out.writer.writeAll(view.bytes);
-        return true;
+        var buf: [limit]Cache.View = undefined;
+        const views = try cache.getPrefix(ids[0..n], &buf);
+        defer Cache.View.releaseAll(views);
+        for (views, 0..) |view, i| {
+            const out = outputs[if (reverse) outputs.len - 1 - i else i];
+            try out.writer.writeAll(view.bytes);
+        }
+        return views.len;
     }
 
-    fn run(client: *Client, outputs: []const Client.Output, workers: usize) anyerror!void {
+    fn run(client: *Client, batch: []const Client.Output, workers: usize) anyerror!void {
+        var outputs = batch;
+        if (batch.len > 1) {
+            if (client.cache) |cache| {
+                outputs = outputs[try writeCached(cache, outputs, false)..];
+                if (outputs.len == 0) return;
+                if (workers != 0 and outputs.len > 1) {
+                    const tail = try writeCached(cache, outputs[1..], true);
+                    outputs = outputs[0 .. outputs.len - tail];
+                }
+            }
+        }
         if (outputs.len == 1) {
             _ = try client.download(outputs[0].id, outputs[0].writer, .{ .chunks = outputs[0].chunks });
             return;
         }
-        if (client.cache) |cache| if (try cached(cache, outputs)) return;
         var arena = std.heap.ArenaAllocator.init(client.allocator);
         defer arena.deinit();
         const allocator = arena.allocator();

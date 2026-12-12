@@ -423,3 +423,40 @@ test "Xorb cache unwinds every pin if growing a borrowed vector fails" {
     };
     try std.testing.checkAllAllocationFailures(a, Check.run, .{ &s, &plan });
 }
+
+test "Xorb cache borrows a prefix once per ID and rolls back pins on cancellation" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var first = try s.plan(0, 1, "first");
+    defer first.deinit(a);
+    var next = try s.plan(1, 2, "next");
+    defer next.deinit(a);
+    const id = try fileId("aaa");
+    first.file_hash = id;
+    next.file_hash = try fileId("BBBB");
+    var cache = try Cache.init(a, io, .{ .max_entries = 2, .retain = false });
+    defer cache.deinit();
+    var warm = (try cache.borrowPlan(a, &first, s.opener(), .{})).?;
+    const ids = [_]xet.Hash{ id, id, next.file_hash.?, id };
+    var buf: [ids.len]Cache.View = undefined;
+    const prefix = try cache.getPrefix(&ids, &buf);
+    try std.testing.expectEqual(2, prefix.len);
+    try std.testing.expectEqual(prefix[0].bytes.ptr, prefix[1].bytes.ptr);
+    Cache.View.releaseAll(prefix);
+    Cache.View.releaseAll(try cache.getPrefix(&.{}, &.{}));
+
+    s.blocked = true;
+    var bytes: [4]u8 = undefined;
+    var producer = try io.concurrent(read, .{ &cache, &s, &next, &bytes });
+    defer producer.cancel(io) catch {};
+    try waitFor(&s.opens, 2);
+    var waiter = try io.concurrent(Cache.getPrefix, .{ &cache, &ids, &buf });
+    defer _ = waiter.cancel(io) catch {};
+    try waitFor(&cache, 1);
+    try std.testing.expectError(error.Canceled, waiter.cancel(io));
+    warm.release();
+    try std.testing.expectEqual(1, cache.stats().entries);
+    s.gate.set(io);
+    try producer.await(io);
+    try std.testing.expectEqual(0, cache.stats().entries);
+}

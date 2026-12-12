@@ -1380,3 +1380,69 @@ test "client borrows a cold HTTP file and serves a verified subrange without a s
     }
     try std.testing.expectEqual(0, cache.stats().entries);
 }
+
+test "mixed batches send only the missing middle file and preserve ordered writes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const chunk: xet.xorb.Chunk = .{ .data = "CCC", .hash = xet.hash.data("CCC") };
+    var object = try xet.xorb.serialize(a, &.{chunk}, .none);
+    defer object.deinit(a);
+    const missing = try xet.hash.file(a, object.nodes);
+
+    for ([_]bool{ false, true }) |independent| {
+        var replies = [_]support.HttpResponse{ .{}, .{ .body = object.bytes } };
+        var server = try support.Loopback.init(a, io, &replies);
+        defer server.deinit();
+        const url = try server.objectUrl(a);
+        defer a.free(url);
+        const plan = try makeReconJson(a, url, &object, 3, 0);
+        defer a.free(plan);
+        replies[0].body = plan;
+        try server.start();
+        var cache = try xet.Cache.init(a, io, .{ .max_entries = 3 });
+        defer cache.deinit();
+        var client = try xet.Client.init(a, io, server.origin, "");
+        defer client.deinit();
+        client.cache = &cache;
+        client.recon_version.store(1, .monotonic);
+
+        var ids: [2]xet.Hash = undefined;
+        var reader = std.Io.Reader.fixed(raw_records);
+        var sink = std.Io.Writer.Discarding.init(&.{});
+        for (&ids, [_][]const u8{ "AAA", "BBB" }, 0..) |*id, bytes, i| {
+            const start: u32 = @intCast(i);
+            id.* = try xet.hash.file(a, &.{.{ .hash = xet.hash.data(bytes), .size = 3 }});
+            try std.testing.expect(try cache.tryConsumeOpened(a, id.*, .{
+                .hash = xet.hash.data(raw_records),
+                .range = .{ .start = start, .end = start + 1 },
+                .unpacked_length = 3,
+            }, start, &reader, &sink.writer, null));
+        }
+        var buf: [9]u8 = undefined;
+        var nodes: std.ArrayList(xet.hash.Node) = .empty;
+        defer nodes.deinit(a);
+        if (independent) {
+            var left = std.Io.Writer.fixed(buf[0..3]);
+            var middle = std.Io.Writer.fixed(buf[3..6]);
+            var right = std.Io.Writer.fixed(buf[6..]);
+            try client.downloadManyConcurrent(&.{
+                .{ .id = ids[0], .writer = &left },
+                .{ .id = missing, .writer = &middle, .chunks = &nodes },
+                .{ .id = ids[1], .writer = &right },
+            }, 2);
+            try std.testing.expectEqualStrings("AAACCCBBB", &buf);
+        } else {
+            var writer = std.Io.Writer.fixed(&buf);
+            try client.downloadMany(&.{
+                .{ .id = ids[0], .writer = &writer },
+                .{ .id = ids[1], .writer = &writer },
+                .{ .id = missing, .writer = &writer, .chunks = &nodes },
+            });
+            try std.testing.expectEqualStrings("AAABBBCCC", &buf);
+        }
+        try server.finish();
+        try std.testing.expectEqual(2, server.exchanges.items.len);
+        try std.testing.expect(std.mem.endsWith(u8, server.exchanges.items[0].target, &xet.hash.toHex(missing)));
+        try std.testing.expectEqual(missing, try xet.hash.file(a, nodes.items));
+    }
+}

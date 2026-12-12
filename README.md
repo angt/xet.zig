@@ -236,14 +236,22 @@ For verified cache hits only, `cache.get` lends one contiguous slice and
 `cache.borrow` spans runs. Both can join a pending fill. `cache.write`
 leaves the writer untouched on a miss.
 
+For a queue of small files, `cache.getPrefix(ids, views)` fills caller-provided
+slots up to the first miss or multi-run file. It returns the occupied slice.
+Call `xet.Cache.View.releaseAll(slice)` after the last consumer finishes.
+The lookup and release each take the cache lock once per group. Waiting
+for an in-flight fill temporarily releases the lock.
+
 A whole-file fill publishes file slices after verifying the file ID. A partial
 read can reuse decoded data only through a reconstruction plan. Matching uses the
 Xorb hash and a covering chunk interval, even across files and URL changes.
 Each run has one inline file position. Shared and repeated runs can remember
 up to `max_entries` extra positions across the cache. Missing positions can
 still require a plan. Custom chunking strategies bypass
-the cache. A batch of fully cached single-run files skips reconstruction when
-it needs no chunk lists. Mixed batches can still fetch shared responses.
+the cache. Ordered batches can serve a prefix of verified single-run files
+from cache. Independent batches can also serve a cached suffix. Keeping the
+middle together lets a single grant cover nearby files even with cache hits
+between them. A requested chunk list still requires reconstruction.
 
 The cache reserves decoded data and frame offsets up front and evicts the
 least recently used idle runs. Consecutive terms covered by the same run

@@ -140,11 +140,20 @@ pub const View = struct {
     entry: *Entry,
 
     pub fn release(v: *View) void {
-        const c = v.cache;
+        releaseAll(v[0..1]);
+    }
+
+    /// Releases views borrowed from the same cache, under one lock.
+    pub fn releaseAll(views: []View) void {
+        if (views.len == 0) return;
+        const c = views[0].cache;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
-        c.unpin(v.entry);
-        v.* = undefined;
+        for (views) |*v| {
+            std.debug.assert(v.cache == c);
+            c.unpin(v.entry);
+            v.* = undefined;
+        }
     }
 };
 
@@ -152,6 +161,22 @@ pub const View = struct {
 /// Joins a matching fill. A miss or a failed fill returns null.
 pub fn get(c: *Cache, id: Hash, range: ?stream.ByteRange) !?View {
     return c.find(id, range, false);
+}
+
+/// Borrows consecutive whole-file hits up to the first miss or multi-run file.
+/// The returned prefix of `views` holds one pin per file. Release with View.releaseAll.
+pub fn getPrefix(c: *Cache, ids: []const Hash, views: []View) ![]View {
+    std.debug.assert(ids.len <= views.len);
+    if (ids.len == 0) return views[0..0];
+    try c.mutex.lock(c.io);
+    defer c.mutex.unlock(c.io);
+    var n: usize = 0;
+    errdefer for (views[0..n]) |v| c.unpin(v.entry);
+    for (ids) |id| {
+        views[n] = try c.findLocked(id, null, false) orelse break;
+        n += 1;
+    }
+    return views[0..n];
 }
 
 /// A pinned, nonempty interval in file order. Release once after the last I/O completes.
@@ -238,6 +263,10 @@ fn find(c: *Cache, id: Hash, range: ?stream.ByteRange, prefix: bool) !?View {
     if (range) |r| _ = try stream.rangeLength(r);
     try c.mutex.lock(c.io);
     defer c.mutex.unlock(c.io);
+    return c.findLocked(id, range, prefix);
+}
+
+fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, prefix: bool) !?View {
     var it = c.bucket(id).files;
     while (it) |f| : (it = f.next_file) {
         const e = f.entry;
