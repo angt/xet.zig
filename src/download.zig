@@ -99,7 +99,7 @@ pub fn readRanges(self: *Download, ranges: []const Range) !void {
 }
 
 fn execute(self: *Download, req: *Request) !void {
-    while (try self.next(req)) |work| {
+    while (try self.schedule(req, true)) |work| {
         var op = work;
         try op.run();
     }
@@ -203,9 +203,25 @@ const Slot = struct {
     readers: usize = 0,
     failure: ?anyerror = null,
 
-    /// Pin the producer's buffers across the copy. Neither the source nor memcpy holds the lock.
-    fn join(slot: *Slot, d: *Download, dest: Span) !bool {
+    /// Pin before unlocking so the producer cannot release its buffers during dispatch.
+    fn join(slot: *Slot, d: *Download, dest: Span, extra: ?Operation) !bool {
         slot.readers += 1;
+        var op = extra orelse return slot.wait(d, dest);
+        d.mutex.unlock(d.io);
+        var task = d.io.concurrent(Operation.run, .{&op}) catch null;
+        d.mutex.lockUncancelable(d.io);
+        const result = slot.wait(d, dest);
+        d.mutex.unlock(d.io);
+        defer d.mutex.lockUncancelable(d.io);
+        const joined = result catch |err| {
+            if (task) |*t| t.cancel(d.io) catch {} else op.deinit();
+            return err;
+        };
+        if (task) |*t| try t.await(d.io) else try op.run();
+        return joined;
+    }
+
+    fn wait(slot: *Slot, d: *Download, dest: Span) !bool {
         defer {
             slot.readers -= 1;
             if (slot.readers == 0 and slot.state == .done) slot.ready.signal(d.io);
@@ -225,6 +241,10 @@ const Slot = struct {
 /// Waits for overlapping reads or capacity. Complete issued work before waiting on it.
 /// Returns null when all destinations are filled. Discard the request on failure.
 pub fn next(self: *Download, req: *Request) !?Operation {
+    return self.schedule(req, false);
+}
+
+fn schedule(self: *Download, req: *Request, comptime dispatch: bool) !?Operation {
     if (req.pending == null) return null;
     try self.mutex.lock(self.io);
     defer self.mutex.unlock(self.io);
@@ -233,6 +253,7 @@ pub fn next(self: *Download, req: *Request) !?Operation {
         var last = span.bounds.end;
         var free: ?*Slot = null;
         var overlap: ?*Slot = null;
+        var multiple = false;
         for (self.slots) |*slot| {
             switch (slot.state) {
                 .free => if (free == null) {
@@ -242,8 +263,9 @@ pub fn next(self: *Download, req: *Request) !?Operation {
                 .reading => {
                     const b = slot.span.bounds;
                     if (b.end < start or b.start > last or !hashing.eql(slot.span.id(), span.id())) continue;
+                    if (overlap != null) multiple = true;
                     if (overlap == null or b.start < overlap.?.span.bounds.start) overlap = slot;
-                    if (b.start <= start) break;
+                    if (b.start <= start and (!dispatch or b.end >= last or multiple)) break;
                 },
             }
         }
@@ -251,7 +273,11 @@ pub fn next(self: *Download, req: *Request) !?Operation {
             const b = slot.span.bounds;
             if (b.start <= start or b.end >= last or req.tail == null) {
                 const shared = span.slice(@max(b.start, start), @min(b.end, last));
-                if (try slot.join(self, shared)) req.remove(shared.bounds);
+                const extra = if (dispatch and !multiple and free != null)
+                    self.edge(req, free.?, shared.bounds)
+                else
+                    null;
+                if (try slot.join(self, shared, extra)) req.remove(shared.bounds);
                 continue;
             }
             last = b.start - 1;
@@ -262,15 +288,32 @@ pub fn next(self: *Download, req: *Request) !?Operation {
             try self.capacity.wait(self.io, &self.mutex);
             continue;
         }
-        const slot = free.?;
-        slot.span = span.slice(start, last);
-        slot.output = .init(slot.span);
-        slot.state = .reading;
-        self.in_flight += len;
-        req.remove(slot.span.bounds);
-        return .{ .id = span.id(), .range = slot.span.bounds, .writer = &slot.output.writer, .session = self, .slot = slot };
+        return self.claim(req, free.?, span.slice(start, last));
     }
     return null;
+}
+
+/// Start one uncovered edge only if the entire edge fits the remaining budget.
+fn edge(self: *Download, req: *Request, slot: *Slot, shared: ByteRange) ?Operation {
+    const span = req.pending.?;
+    const b = span.bounds;
+    const gap = if (b.start < shared.start)
+        span.slice(b.start, shared.start - 1)
+    else if (shared.end < b.end)
+        span.slice(shared.end + 1, b.end)
+    else
+        return null;
+    if (gap.bounds.end - gap.bounds.start + 1 > self.max_bytes - self.in_flight) return null;
+    return self.claim(req, slot, gap);
+}
+
+fn claim(self: *Download, req: *Request, slot: *Slot, span: Span) Operation {
+    slot.span = span;
+    slot.output = .init(span);
+    slot.state = .reading;
+    self.in_flight += span.bounds.end - span.bounds.start + 1;
+    req.remove(span.bounds);
+    return .{ .id = span.id(), .range = span.bounds, .writer = &slot.output.writer, .session = self, .slot = slot };
 }
 
 /// A window into a sorted contiguous run. Bounds may clip either end of any destination.

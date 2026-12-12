@@ -460,3 +460,72 @@ test "Xorb cache borrows a prefix once per ID and rolls back pins on cancellatio
     try producer.await(io);
     try std.testing.expectEqual(0, cache.stats().entries);
 }
+
+test "verified offsets survive repeated aliases and eviction" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var first = try s.plan(0, 1, "first");
+    defer first.deinit(a);
+    const count = 128;
+    const terms: [count]xet.recon.Term = @splat(first.terms[0]);
+    var plan = try xet.recon.Plan.init(a, &terms, first.locations);
+    defer plan.deinit(a);
+    const expected: [3 * count]u8 = @splat('a');
+    const id = try fileId(&expected);
+    plan.file_hash = id;
+    var c = try Cache.init(a, io, .{ .max_entries = count, .max_bytes = 33 });
+    defer c.deinit();
+    var buf: [expected.len]u8 = undefined;
+    try read(&c, &s, &plan, &buf);
+    try read(&c, &s, &plan, &buf);
+    try std.testing.expectEqual(1, s.opens.load(.monotonic));
+    try std.testing.expectEqual(count - 1, c.extra_aliases);
+    try std.testing.expect(try c.get(id, null) == null);
+    for (0..count) |i| {
+        const pos = ((i * 73) % count) * 3;
+        var view = (try c.get(id, .{ .start = pos, .end = pos + 2 })).?;
+        defer view.release();
+        try std.testing.expectEqualStrings("aaa", view.bytes);
+    }
+    {
+        var hit = (try c.borrow(id, .{ .start = 1, .end = expected.len + 20 })).?;
+        defer hit.release();
+        try std.testing.expectEqual(expected.len - 1, hit.len);
+        try std.testing.expectEqual(count, hit.buffers().len);
+    }
+    var full = try s.plan(0, 3, "full");
+    defer full.deinit(a);
+    full.file_hash = try fileId("aaaBBBBcc");
+    try read(&c, &s, &full, buf[0..9]);
+    try std.testing.expectEqual(0, c.extra_aliases);
+    try std.testing.expect(try c.borrow(id, null) == null);
+    try std.testing.expectEqual(1, c.stats().evictions);
+}
+
+test "a verified whole run and a split layout can share file offsets" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var first = try s.plan(0, 1, "first");
+    defer first.deinit(a);
+    var last = try s.plan(1, 3, "last");
+    defer last.deinit(a);
+    var split = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
+    defer split.deinit(a);
+    const id = try fileId("aaaBBBBcc");
+    split.file_hash = id;
+    var full = try s.plan(0, 3, "full");
+    defer full.deinit(a);
+    full.file_hash = id;
+    var c = try Cache.init(a, io, .{ .max_entries = 3 });
+    defer c.deinit();
+    var bytes: [9]u8 = undefined;
+    try read(&c, &s, &split, &bytes);
+    try read(&c, &s, &full, &bytes);
+    try std.testing.expectEqual(3, c.stats().entries);
+    var view = (try c.get(id, null)).?;
+    defer view.release();
+    try std.testing.expectEqualStrings("aaaBBBBcc", view.bytes);
+    var range = (try c.get(id, .{ .start = 2, .end = 7 })).?;
+    defer range.release();
+    try std.testing.expectEqualStrings("aBBBBc", range.bytes);
+}

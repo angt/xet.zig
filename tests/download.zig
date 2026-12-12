@@ -1446,3 +1446,98 @@ test "mixed batches send only the missing middle file and preserve ordered write
         try std.testing.expectEqual(missing, try xet.hash.file(a, nodes.items));
     }
 }
+
+test "partial overlap starts only the missing edge and joins it before returning" {
+    const io = std.testing.io;
+    const Probe = struct {
+        memory: MemorySource = .{},
+        started: std.Io.Event = .unset,
+        edge: xet.Download.ByteRange = undefined,
+        fail: bool = false,
+        block: bool = false,
+
+        fn read(ctx: *anyopaque, id: xet.Hash, range: xet.Download.ByteRange, w: *std.Io.Writer) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.edge = range;
+            self.started.set(io);
+            if (self.fail) return error.EdgeFailed;
+            if (self.block) try std.Io.sleep(io, .fromSeconds(5), .awake);
+            try MemorySource.read(&self.memory, id, range, w);
+        }
+    };
+    const Case = enum { prefix, suffix, retry, failed_edge, failed_leader, cancel };
+    for (std.enums.values(Case)) |case| {
+        var probe: Probe = .{ .fail = case == .failed_edge, .block = case == .failed_leader or case == .cancel };
+        var d = try xet.Download.init(std.testing.allocator, io, .{ .context = &probe, .read_fn = Probe.read }, .{
+            .max_requests = 2,
+            .max_bytes = 12,
+        });
+        defer d.deinit();
+        const id = xet.hash.zero;
+        var src: [8]u8 = undefined;
+        var dest: [8]u8 = undefined;
+        const ranges = [_]xet.Download.Range{.{ .id = id, .start = 4, .dest = &src }};
+        var req = try xet.Download.Request.init(&ranges);
+        var leader = (try d.next(&req)).?;
+        var issued = true;
+        defer if (issued) leader.deinit();
+        const start: usize = if (case == .prefix) 0 else 8;
+        var follower = try io.concurrent(xet.Download.read, .{ &d, id, start, &dest });
+        defer follower.cancel(io) catch {};
+        try probe.started.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+        const gap: u64 = if (case == .prefix) 0 else 12;
+        try std.testing.expectEqual(gap, probe.edge.start);
+        try std.testing.expectEqual(gap + 3, probe.edge.end);
+        if (case == .cancel) try std.testing.expectError(error.Canceled, follower.cancel(io));
+        issued = false;
+        switch (case) {
+            .retry => leader.deinit(),
+            .failed_leader => leader.fail(error.LeaderFailed),
+            else => {
+                try leader.writer.writeAll(&.{ 4, 5, 6, 7, 8, 9, 10, 11 });
+                try leader.complete();
+            },
+        }
+        switch (case) {
+            .failed_edge => try std.testing.expectError(error.EdgeFailed, follower.await(io)),
+            .failed_leader => try std.testing.expectError(error.LeaderFailed, follower.await(io)),
+            .cancel => {},
+            else => {
+                try follower.await(io);
+                for (dest, start..) |b, i| try std.testing.expectEqual(i, b);
+                try std.testing.expectEqual(@as(usize, if (case == .retry) 2 else 1), probe.memory.calls.load(.monotonic));
+            },
+        }
+        try std.testing.expectEqual(0, d.in_flight);
+    }
+}
+
+test "partial overlap respects capacity and falls back when concurrency is unavailable" {
+    const a = std.testing.allocator;
+    var runtime = std.Io.Threaded.init(a, .{ .concurrent_limit = .nothing });
+    defer runtime.deinit();
+    const io = std.testing.io;
+    for ([_]usize{ 8, 12 }) |budget| {
+        var source: MemorySource = .{};
+        var d = try xet.Download.init(a, if (budget == 8) io else runtime.io(), source.source(), .{
+            .max_requests = 2,
+            .max_bytes = budget,
+        });
+        defer d.deinit();
+        const id = xet.hash.zero;
+        const top = std.math.maxInt(u64);
+        var src: [8]u8 = undefined;
+        var dest: [8]u8 = undefined;
+        const ranges = [_]xet.Download.Range{.{ .id = id, .start = top - 11, .dest = &src }};
+        var req = try xet.Download.Request.init(&ranges);
+        var leader = (try d.next(&req)).?;
+        var follower = try io.concurrent(xet.Download.read, .{ &d, id, top - 7, &dest });
+        defer follower.cancel(io) catch {};
+        try waitForReaders(&d, 1);
+        try std.testing.expectEqual(0, source.calls.load(.monotonic));
+        try leader.run();
+        try follower.await(io);
+        try std.testing.expectEqual(2, source.calls.load(.monotonic));
+        try std.testing.expectEqualSlices(u8, &.{ 248, 249, 250, 251, 252, 253, 254, 255 }, &dest);
+    }
+}

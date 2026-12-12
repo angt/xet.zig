@@ -172,8 +172,15 @@ try reads.readRanges(&.{
 Clamp each range at EOF. Use disjoint destinations and thread-safe allocators.
 The session splits oversized reads and limits concurrent source calls and
 logical bytes in flight. Transport buffers, decoder scratch and caller memory
-are outside this limit. A single read uses no scheduler allocation after init.
-Batches may allocate descriptors and worker state.
+are outside this limit. A single read uses preallocated scheduler slots.
+The I/O runtime may allocate task state. Batches can also allocate descriptors.
+
+When a read overlaps one active fill, `read` and `readRanges` can start the
+missing prefix or suffix while waiting for the shared bytes. This uses a spare
+slot only when the entire extra interval fits the remaining byte budget.
+If the runtime cannot run another task, the caller finishes that interval
+after the shared fill. Manual scheduling through `next` leaves every source
+call to the caller.
 
 The producer writes directly into its destinations. Other requests can copy
 overlapping bytes after a successful fill. A canceled waiter can leave early.
@@ -250,7 +257,10 @@ second plan. Prefer `download` upfront for large streaming transfers.
 
 For verified cache hits only, `cache.get` lends one contiguous slice and
 `cache.borrow` spans runs. Both can join a pending fill. `cache.write`
-leaves the writer untouched on a miss.
+leaves the writer untouched on a miss. The cache indexes verified positions
+by file offset within each hash bucket. After pinning the first run, a vector
+lookup follows consecutive positions under one lock. Waiting for a pending
+fill temporarily releases the lock.
 
 For a queue of small files, `cache.getPrefix(ids, views)` fills caller-provided
 slots up to the first miss or multi-run file. It returns the occupied slice.

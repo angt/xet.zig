@@ -43,8 +43,10 @@ extra_aliases: usize = 0,
 
 const Bucket = struct {
     xorbs: ?*Entry = null,
-    files: ?*Alias = null,
+    files: FileIndex = .{},
 };
+
+const FileIndex = std.Treap(*const Alias, Alias.order);
 
 const Alias = struct {
     id: Hash,
@@ -53,8 +55,25 @@ const Alias = struct {
     start: usize,
     len: usize,
     entry: *Entry,
-    next_file: ?*Alias = null,
+    node: FileIndex.Node = undefined,
     next_entry: ?*Alias = null,
+
+    fn order(a: *const Alias, b: *const Alias) std.math.Order {
+        if (a.offset != b.offset) return std.math.order(a.offset, b.offset);
+        if (a.entry != b.entry) return std.math.order(@intFromPtr(a.entry), @intFromPtr(b.entry));
+        return std.mem.order(u8, &a.id, &b.id);
+    }
+
+    fn atOrBefore(index: *FileIndex, offset: u64) ?*FileIndex.Node {
+        var it = index.root;
+        var found: ?*FileIndex.Node = null;
+        while (it) |n| {
+            const fits_start = n.key.offset <= offset;
+            if (fits_start) found = n;
+            it = n.children[@intFromBool(fits_start)];
+        }
+        return found;
+    }
 };
 
 const Entry = struct {
@@ -70,22 +89,20 @@ const Entry = struct {
     node: std.DoublyLinkedList.Node = .{},
 
     fn attach(e: *Entry, c: *Cache, file: Alias) void {
+        const files = &c.bucket(file.id).files;
+        var position = files.getEntryFor(&file);
+        if (position.node != null) return;
         const node = if (e.aliases == null) &e.first else node: {
             if (!c.options.retain or c.extra_aliases == c.options.max_entries) return;
-            var it = e.aliases;
-            while (it) |f| : (it = f.next_entry) {
-                if (f.offset == file.offset and hashing.eql(f.id, file.id)) return;
-            }
             const extra = c.allocator.create(Alias) catch return;
             c.extra_aliases += 1;
             break :node extra;
         };
-        const files = &c.bucket(file.id).files;
         node.* = file;
         node.next_entry = e.aliases;
-        node.next_file = files.*;
         e.aliases = node;
-        files.* = node;
+        position.key = node;
+        position.set(&node.node);
     }
 
     fn allocate(e: *Entry, a: Allocator) !void {
@@ -160,7 +177,7 @@ pub const View = struct {
 /// Borrows a complete file or one inclusive range covered by a single checked run.
 /// Joins a matching fill. A miss or a failed fill returns null.
 pub fn get(c: *Cache, id: Hash, range: ?stream.ByteRange) !?View {
-    return c.find(id, range, false);
+    return c.find(id, range, null);
 }
 
 /// Borrows consecutive whole-file hits up to the first miss or multi-run file.
@@ -173,7 +190,7 @@ pub fn getPrefix(c: *Cache, ids: []const Hash, views: []View) ![]View {
     var n: usize = 0;
     errdefer for (views[0..n]) |v| c.unpin(v.entry);
     for (ids) |id| {
-        views[n] = try c.findLocked(id, null, false) orelse break;
+        views[n] = try c.findLocked(id, null, null) orelse break;
         n += 1;
     }
     return views[0..n];
@@ -235,19 +252,24 @@ pub const Read = struct {
 /// Borrows the entire verified interval, including across Xorb boundaries.
 /// A miss releases any pins already acquired and returns null.
 pub fn borrow(c: *Cache, id: Hash, range: ?stream.ByteRange) !?Read {
-    const first = try c.find(id, range, true) orelse return null;
-    var result: Read = .{ .cache = c, .verified = true };
-    try result.append(first.entry, first.bytes);
-    errdefer result.release();
+    var cursor: Cursor = .{};
+    const first = try c.find(id, range, &cursor) orelse return null;
+    var result: Read = .{
+        .cache = c,
+        .verified = true,
+        .len = first.bytes.len,
+        .first = .{ .entry = first.entry, .bytes = first.bytes },
+    };
     const start = if (range) |r| r.start else 0;
     const end = if (range) |r| @min(r.end +| 1, first.file_size) else first.file_size;
+    if (start + result.len == end) return result;
+    defer if (start + result.len < end) result.release();
+    try c.mutex.lock(c.io);
+    defer c.mutex.unlock(c.io);
     while (start + result.len < end) {
         const rest: stream.ByteRange = .{ .start = start + result.len, .end = end - 1 };
-        var next = try c.find(id, rest, true) orelse {
-            result.release();
-            return null;
-        };
-        errdefer next.release();
+        const next = try c.findLocked(id, rest, &cursor) orelse return null;
+        errdefer c.unpin(next.entry);
         try result.append(next.entry, next.bytes);
     }
     return result;
@@ -259,22 +281,38 @@ pub fn write(c: *Cache, id: Hash, range: ?stream.ByteRange, sink: *Io.Writer) !?
     return try result.write(sink);
 }
 
-fn find(c: *Cache, id: Hash, range: ?stream.ByteRange, prefix: bool) !?View {
+fn find(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor) !?View {
     if (range) |r| _ = try stream.rangeLength(r);
     try c.mutex.lock(c.io);
     defer c.mutex.unlock(c.io);
-    return c.findLocked(id, range, prefix);
+    return c.findLocked(id, range, cursor);
 }
 
-fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, prefix: bool) !?View {
-    var it = c.bucket(id).files;
-    while (it) |f| : (it = f.next_file) {
+/// The previous run stays pinned while a vector is being assembled.
+const Cursor = struct {
+    last: ?*FileIndex.Node = null,
+
+    fn next(cursor: Cursor, id: Hash, start: u64) ?*FileIndex.Node {
+        const last = cursor.last orelse return null;
+        const node = last.next() orelse return null;
+        const f = node.key;
+        if (f.offset != start or f.entry.failed or !hashing.eql(f.id, id)) return null;
+        return node;
+    }
+};
+
+/// A cursor accepts a prefix. A standalone view must cover the entire range.
+fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor) !?View {
+    const start = if (range) |r| r.start else 0;
+    var it = if (cursor) |p| p.next(id, start) else null;
+    if (it == null) it = Alias.atOrBefore(&c.bucket(id).files, start);
+    while (it) |node| : (it = node.prev()) {
+        const f = node.key;
         const e = f.entry;
         if (e.failed or !hashing.eql(f.id, id)) continue;
-        const start = if (range) |r| r.start else 0;
         const end = if (range) |r| @min(r.end +| 1, f.size) else f.size;
         const limit = f.offset + f.len;
-        if (start >= end or start < f.offset or start >= limit or (!prefix and end > limit)) continue;
+        if (start >= end or start >= limit or (cursor == null and end > limit)) continue;
         c.pin(e);
         errdefer c.unpin(e);
         while (e.pending != null) try e.ready.wait(c.io, &c.mutex);
@@ -282,6 +320,7 @@ fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, prefix: bool) !?Vie
             c.unpin(e);
             return null;
         }
+        if (cursor) |p| p.last = node;
         c.counters.file_hits += 1;
         const relative: usize = @intCast(start - f.offset);
         const n: usize = @intCast(@min(end, limit) - start);
@@ -313,9 +352,8 @@ fn destroy(c: *Cache, e: *Entry) void {
     link.* = e.next_xorb;
     while (e.aliases) |f| {
         e.aliases = f.next_entry;
-        var file = &c.bucket(f.id).files;
-        while (file.* != f) file = &file.*.?.next_file;
-        file.* = f.next_file;
+        var position = c.bucket(f.id).files.getEntryForExisting(&f.node);
+        position.set(null);
         if (f != &e.first) {
             c.allocator.destroy(f);
             c.extra_aliases -= 1;
