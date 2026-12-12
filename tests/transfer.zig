@@ -64,6 +64,66 @@ fn uploadAll(session: *xet.upload.Session, destination: *support.MemoryStore) !v
     }
 }
 
+test "concurrent upload bounds Xorbs and publishes after the writes" {
+    const a = std.testing.allocator;
+    const Sink = struct {
+        objects: std.atomic.Value(usize) = .init(0),
+        shards: usize = 0,
+
+        fn put(raw: *anyopaque, item: xet.store.Store.Item) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            switch (item.kind) {
+                .xorb => {
+                    const footer = try xet.xorb.parseFooter(item.data);
+                    if (footer.chunk_count != 1) return error.InvalidObject;
+                    _ = self.objects.fetchAdd(1, .release);
+                },
+                .shard => {
+                    const reader = try xet.shard.Reader.init(item.data);
+                    if (self.objects.load(.acquire) != 8 or reader.footer.file_count != 1)
+                        return error.PrematurePublication;
+                    self.shards += 1;
+                },
+            }
+        }
+    };
+    var sink = Sink{};
+    const store = xet.store.Store{ .context = &sink, .put_fn = Sink.put };
+    try std.testing.expectError(error.InvalidConcurrency, xet.upload.Session.initConcurrent(a, std.testing.io, store, 0));
+    var upload = try xet.upload.Session.initConcurrent(a, std.testing.io, store, 2);
+    defer upload.deinit();
+
+    var fixed = try xet.chunker.Fixed.init(1);
+    const opts = xet.upload.Session.FileOptions{ .strategy = fixed.strategy(), .max_xorb_chunks = 1 };
+    const first = try upload.addBytes(0, "abcdefgh", opts);
+    try std.testing.expect(sink.objects.load(.acquire) >= 6);
+    try std.testing.expectEqual(0, upload.pending());
+    try std.testing.expect(upload.next() == null);
+    try std.testing.expectEqual(0, sink.shards);
+    try upload.flushBatch();
+    try std.testing.expectEqual(1, sink.shards);
+
+    var reader = std.Io.Reader.fixed("abcdefgh");
+    const second = try upload.addFile(1, &reader, opts);
+    try std.testing.expectEqual(first.file_hash, second.file_hash);
+    try upload.finish();
+    try std.testing.expectEqual(2, sink.shards);
+    try std.testing.expectEqual(8, sink.objects.load(.acquire));
+}
+
+test "a failed concurrent Xorb prevents shard publication" {
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a, .fail_on_put = 0 };
+    defer destination.deinit();
+    var upload = try xet.upload.Session.initConcurrent(a, std.testing.io, destination.store(), 1);
+    defer upload.deinit();
+    _ = try upload.addBytes(0, "tail", .{});
+    try std.testing.expectError(error.InjectedStoreFailure, upload.finish());
+    try std.testing.expectError(error.InjectedStoreFailure, upload.finish());
+    try std.testing.expectEqual(1, destination.puts);
+    try std.testing.expectEqual(0, destination.count(.shard));
+}
+
 test "flushBatch drains dependencies, drops plans and reuses chunks across batches" {
     const a = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = a };

@@ -1,5 +1,4 @@
-//! Session scoped packing and incremental file input for caller scheduled storage
-//! One Xorb can span completed files, and `close` seals the input so the last Xorb reaches `next`
+//! Pack files into shared Xorbs and write them through a store or caller-scheduled operations.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -10,6 +9,7 @@ const dedup = @import("dedup.zig");
 const hashing = @import("hash.zig");
 const shard = @import("shard.zig");
 const storage = @import("store.zig");
+const concurrent = @import("concurrent.zig");
 
 /// Caller identifier for one file in a session
 pub const FileId = usize;
@@ -85,7 +85,7 @@ const test_hook = if (builtin.is_test) struct {
     var finish: ?Hook = null;
 } else struct {};
 
-/// Plans files and queues storage work for the caller to run
+/// Plans files and sends Xorbs to the caller or a bounded store
 /// One producer owns planning and `next`, while workers complete issued operations
 pub const Session = struct {
     /// One file of this session
@@ -119,6 +119,8 @@ pub const Session = struct {
     io: ?std.Io,
     /// Reused by streaming uploads.
     read_buffer: []u8 = &.{},
+    /// Active only when the session schedules the storage writes
+    writes: ?concurrent.UploadStore = null,
     /// Work waiting for `next`
     queue: std.ArrayList(QueueNode) = .empty,
     /// First entry of `queue` that was not issued
@@ -158,10 +160,25 @@ pub const Session = struct {
         };
     }
 
+    /// Writes up to `window` Xorbs concurrently as files arrive.
+    /// The destination and allocator must be thread-safe. Keep the session at a
+    /// stable address. `finish` and `flushBatch` drain the writes before publishing.
+    pub fn initConcurrent(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        destination: storage.Store,
+        window: usize,
+    ) !Session {
+        var session = init(allocator, destination, .{ .io = io, .report_references = false });
+        session.writes = try .init(allocator, io, destination, window);
+        return session;
+    }
+
     /// Discards queued work, so every issued operation must be completed first
     pub fn deinit(self: *Session) void {
         std.debug.assert(self.active == null);
         std.debug.assert(self.in_flight.load(.acquire) == 0);
+        if (self.writes) |*writes| writes.deinit();
         for (self.queue.items[self.queue_head..]) |node| {
             node.work.deinit(self.allocator);
         }
@@ -290,6 +307,10 @@ pub const Session = struct {
         if (self.operation_failed.load(
             .acquire,
         ) or self.packing.writer.lost) return error.OperationFailed;
+        if (self.writes) |*writes| {
+            try self.close();
+            try writes.finish();
+        }
         if (!self.closed) return error.InputOpen;
         return self.packing.publish();
     }
@@ -303,13 +324,24 @@ pub const Session = struct {
         self.closed = false;
     }
 
-    /// Returns the number of queued and issued operations that are not completed
+    /// Returns the number of queued and issued operations for the caller
     pub fn pending(self: *const Session) usize {
         return self.queue.items.len - self.queue_head + self.in_flight.load(.acquire);
     }
 
     fn source(self: *Session) dedup.Source {
-        return .{ .context = self, .query_fn = query };
+        const external = self.external_source orelse return self.index.source();
+        return .{
+            .context = self,
+            .query_fn = query,
+            .may_contain_fn = if (external.may_contain_fn != null) mayContain else null,
+        };
+    }
+
+    fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
+        const self: *Session = @ptrCast(@alignCast(raw));
+        return self.index.source().mayContain(hash) or
+            if (self.external_source) |external| external.mayContain(hash) else false;
     }
 
     fn query(
@@ -342,6 +374,12 @@ pub const Session = struct {
         operation: storage.Operation,
     ) !storage.OperationDisposition {
         if (operation == .reference and !self.report_references) return .release;
+        if (operation == .store) {
+            if (self.writes) |*writes| {
+                try writes.enqueue(operation.store.item, operation.store.allocator);
+                return .retain;
+            }
+        }
         try self.queue.ensureUnusedCapacity(self.allocator, 1);
         const work: Work = switch (operation) {
             .store => |owned| .{ .store = owned.item },

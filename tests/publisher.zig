@@ -1202,15 +1202,92 @@ test "an open Xorb can surround a stored run" {
     }
 }
 
+test "dedup skips known misses but keeps lookahead across writes for possible matches" {
+    const a = std.testing.allocator;
+    const Index = struct {
+        queries: usize = 0,
+
+        fn mayContain(_: *anyopaque, hash: xet.Hash) bool {
+            return xet.hash.eql(hash, xet.hash.data("b")) or xet.hash.eql(hash, xet.hash.data("c"));
+        }
+
+        fn query(raw: *anyopaque, alloc: std.mem.Allocator, hashes: []const xet.Hash) !?xet.dedup.Match {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.queries += 1;
+            if (hashes.len < 2 or !xet.hash.eql(hashes[0], xet.hash.data("b")) or
+                !xet.hash.eql(hashes[1], xet.hash.data("c"))) return error.UnexpectedQuery;
+            return .{
+                .xorb_hash = xet.hash.data("existing"),
+                .chunk_index_start = 0,
+                .nodes = try alloc.dupe(xet.hash.Node, &.{
+                    .{ .hash = hashes[0], .size = 1 },
+                    .{ .hash = hashes[1], .size = 1 },
+                }),
+            };
+        }
+    };
+    var index: Index = .{};
+    var fixed = try xet.chunker.Fixed.init(1);
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var file = try xet.store.Publisher.init(a, destination.store(), .{
+        .strategy = fixed.strategy(),
+        .dedup_source = .{ .context = &index, .query_fn = Index.query, .may_contain_fn = Index.mayContain },
+    });
+    defer file.deinit();
+    try file.write("aa");
+    try std.testing.expectEqual(0, file.pending_bytes);
+    try file.write("b");
+    try std.testing.expectEqual(1, file.pending_bytes);
+    try file.write("cd");
+    var plan = try file.finishPlan();
+    defer plan.deinit(a);
+    try std.testing.expectEqual(1, index.queries);
+    try std.testing.expectEqual(1, plan.new_xorbs.len);
+    try std.testing.expectEqual(2, plan.new_xorbs[0].chunks.len);
+    try std.testing.expectEqual(2, plan.file.segments[2].chunk_index_end);
+    try std.testing.expectEqual(xet.hash.data("existing"), plan.file.segments[2].xorb_hash);
+}
+
+test "prepared input joins whole-file hashing on success and store failure" {
+    const a = std.testing.allocator;
+    const input = try a.alloc(u8, 1024 * 1024 + 17);
+    defer a.free(input);
+    var random = std.Random.DefaultPrng.init(42);
+    random.random().bytes(input);
+    const chunks = try xet.chunker.chunkBuffer(a, input);
+    defer a.free(chunks);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(input, &digest, .{});
+    for ([_]bool{ false, true }) |fail| {
+        var destination = support.MemoryStore{ .allocator = a, .fail_on_put = if (fail) 0 else null };
+        defer destination.deinit();
+        var file = try xet.store.Publisher.init(a, destination.store(), .{
+            .io = std.testing.io,
+            .max_xorb_chunks = 1,
+        });
+        defer file.deinit();
+        if (fail) {
+            try std.testing.expectError(error.InjectedStoreFailure, file.writePrepared(chunks));
+            try std.testing.expectError(error.WriteFailed, file.writePrepared(chunks));
+        } else {
+            try file.writePrepared(chunks);
+            var plan = try file.finishPlan();
+            defer plan.deinit(a);
+            try std.testing.expectEqual(xet.hash.fromStandard(digest), plan.file.sha256.?);
+        }
+    }
+}
+
 test "incremental dedup bounds copied bytes and releases the input after each write" {
     const a = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = a };
     defer destination.deinit();
     var index = xet.dedup.SessionIndex.init(a);
     defer index.deinit();
-    var file = try xet.store.Publisher.init(a, destination.store(), .{
-        .dedup_source = index.source(),
-    });
+    var source = index.source();
+    source.may_contain_fn = null;
+    var file = try xet.store.Publisher.init(a, destination.store(), .{ .dedup_source = source });
     defer file.deinit();
     const buf = try a.alloc(u8, 128 * 1024);
     defer a.free(buf);
@@ -1221,7 +1298,7 @@ test "incremental dedup bounds copied bytes and releases the input after each wr
         try file.write(buf[0..32000]);
         try file.write(buf[32000..]);
         @memset(buf, 0xff);
-        try std.testing.expect(file.pending_bytes <= 1024 * 1024);
+        try std.testing.expect(file.pending_bytes > 0 and file.pending_bytes <= 1024 * 1024);
     }
     var plan = try file.finishPlan();
     defer plan.deinit(a);

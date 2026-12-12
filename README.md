@@ -19,7 +19,7 @@ caller-supplied `xet.Store`, so the library carries no Hub or filesystem policy.
 | Type | Role |
 | --- | --- |
 | `xet.Client` | HTTP transport for one CAS endpoint |
-| `xet.Upload` | plans files and queues storage work for the caller |
+| `xet.Upload` | packs files and schedules writes or returns work to the caller |
 | `xet.Download` | shares active byte ranges across concurrent reads |
 | `xet.Download.File` | plans verified local copies and remote fetches for one file |
 | `xet.Cache` | shares decoded Xorb ranges and lends verified file bytes |
@@ -102,7 +102,7 @@ for (session.results()) |file|
     std.debug.print("{s}\n", .{xet.hash.toHex(file.file_hash)});
 ```
 
-Both HTTP and caller-scheduled uploads accept `addFile` for a reader, `addBytes`
+HTTP and custom stores accept `addFile` for a reader, `addBytes`
 for a slice and `addChunks` for trusted chunks. Each returns a file result.
 For a stream of writes, declare `var file: xet.Client.UploadSession.File = undefined;`
 and call `try session.beginFile(&file);`. Both backends initialize the file
@@ -110,7 +110,8 @@ in place and provide `write`, `reuse`, `finish` and a standard writer in
 `interface`. Check `file.err` after a writer failure and release the file
 with `file.deinit()`. Wait for publication before updating bucket paths.
 
-Deduplication looks ahead up to 64 chunks. Incremental writes retain at most
+Chunks known to be new are packed immediately. Deduplication can look ahead
+up to 64 chunks for a possible match. Incremental writes retain at most
 1 MiB of copied chunks for lookup, so a long stored run may take several
 queries. Contiguous chunks can borrow the input until the call returns.
 The chunker, open Xorb, queued operations and index use separate storage.
@@ -307,6 +308,32 @@ try saveManifest(file.file_hash, chunks.items);
 Set `.sha256 = false` when the destination only needs the Xet ID. Reuse the
 list's capacity between files with `clearRetainingCapacity()`. To scan local data
 without a connection, use `xet.chunker.Chunker` and `xet.chunker.Iterator`.
+
+## Stream to a custom store
+
+Use a bounded window when the store can accept concurrent Xorb writes.
+
+```zig
+var upload = try xet.Upload.initConcurrent(gpa, io, destination, 2);
+defer upload.deinit();
+
+for (readers, 0..) |reader, i| _ = try upload.addFile(i, reader, .{});
+try upload.finish();
+```
+
+One producer feeds the session. The allocator and store must be thread-safe.
+Keep the session at a stable address. The window limits outstanding Xorb writes
+in addition to the Xorb being packed. File plans, the chunk index and the read
+buffer use separate memory. Writes can complete out of order. `finish()` and
+`flushBatch()` wait for them before publishing a shard. A failure can leave
+unreferenced Xorbs at the destination.
+
+Set `upload.external_source` before adding files to supply a dedup index. An
+optional `may_contain_fn` can rule out a first chunk cheaply. Return true
+whenever unsure so the library keeps looking ahead for a matching run.
+
+For caller-managed scheduling or reference notifications use `Upload.init`.
+Only this mode exposes work through `next()` and `pending()`.
 
 ## Reuse data from a previous snapshot
 

@@ -1242,31 +1242,56 @@ pub const Publisher = struct {
     /// The caller guarantees matching hashes and boundaries for the chosen chunking strategy.
     /// A preceding byte-stream write must end on a chunk boundary.
     pub fn writePrepared(self: *Publisher, chunks: []const chunker.Chunk) !void {
+        return self.writeInput(chunks, true);
+    }
+
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+
+    fn hashPrepared(sha: *Sha256, chunks: []const chunker.Chunk) void {
+        for (chunks) |chunk| sha.update(chunk.data);
+    }
+
+    fn writeInput(self: *Publisher, input: anytype, final: bool) !void {
         if (self.failed) return error.WriteFailed;
         if (self.finished) return error.AlreadyFinished;
-        if (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending) return error.InvalidChunkBoundary;
+        const prepared = @TypeOf(input) == []const chunker.Chunk;
+        if (prepared and self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
+            return error.InvalidChunkBoundary;
         self.enter();
         defer self.leave();
         errdefer self.abort();
-        for (chunks) |chunk| {
-            if (chunk.data.len == 0 or chunk.data.len > constants.max_chunk_size) return error.InvalidChunkSize;
-            if (self.has_complete_sha256) self.file_sha256.update(chunk.data);
+
+        const size = if (prepared) size: {
+            var n: usize = 0;
+            for (input) |chunk| {
+                if (chunk.data.len == 0 or chunk.data.len > constants.max_chunk_size) return error.InvalidChunkSize;
+                n +|= chunk.data.len;
+            }
+            break :size n;
+        } else input.len;
+
+        const io = self.opts.io;
+        var next_sha: Sha256 = undefined;
+        var job: ?std.Io.Future(void) = null;
+        if (self.has_complete_sha256) {
+            const update = if (prepared) hashPrepared else Sha256.update;
+            if (io != null and (prepared or self.opts.strategy == null) and chunker.canBatch(size)) {
+                next_sha = self.file_sha256;
+                job = io.?.async(update, .{ &next_sha, input });
+            } else update(&self.file_sha256, input);
+        }
+        defer if (job) |*sha| {
+            sha.await(io.?);
+            self.file_sha256 = next_sha;
+        };
+
+        if (!prepared) return self.writeChunks(input, io, final);
+        for (input) |chunk| {
             try self.queueChunk(chunk, true);
             try self.requireLive();
         }
         try self.processPending();
         try self.requireLive();
-    }
-
-    fn writeInput(self: *Publisher, input: []const u8, final: bool) !void {
-        if (self.failed) return error.WriteFailed;
-        if (self.finished) return error.AlreadyFinished;
-        self.enter();
-        defer self.leave();
-        self.writeFallible(input, final) catch |err| {
-            self.abort();
-            return err;
-        };
     }
 
     /// Drops this file's buffered chunks
@@ -1332,23 +1357,6 @@ pub const Publisher = struct {
     fn addNode(self: *Publisher, node: hashing.Node) !void {
         try self.file_nodes.add(node);
         if (self.opts.chunks) |list| try list.append(self.allocator, node);
-    }
-
-    fn writeFallible(self: *Publisher, input: []const u8, final: bool) !void {
-        if (!self.has_complete_sha256) return self.writeChunks(input, self.opts.io, final);
-        if (self.opts.io) |io| {
-            if (self.opts.strategy == null and chunker.canBatch(input.len)) {
-                var next_sha = self.file_sha256;
-                var sha = io.async(std.crypto.hash.sha2.Sha256.update, .{ &next_sha, input });
-                defer {
-                    sha.await(io);
-                    self.file_sha256 = next_sha;
-                }
-                return self.writeChunks(input, io, final);
-            }
-        }
-        self.file_sha256.update(input);
-        return self.writeChunks(input, null, final);
     }
 
     fn equalRun(a: []const u8, b: []const u8) bool {
@@ -1674,6 +1682,7 @@ pub const Publisher = struct {
         {
             try self.processOne(source);
         }
+        if (self.pending_len == 0 and !try self.mayContain(source, chunk.hash)) return self.addNew(chunk);
         const index = (self.pending_head + self.pending_len) % dedup_window;
         self.pending_chunks[index] = .{
             .data = if (borrow) chunk.data else try self.allocator.dupe(u8, chunk.data),
@@ -1702,7 +1711,24 @@ pub const Publisher = struct {
         while (self.pending_len != 0) try self.processOne(source);
     }
 
+    fn mayContain(self: *Publisher, source: DedupSource, hash: hashing.Hash) !bool {
+        const check = source.may_contain_fn orelse return true;
+        const possible = check(source.context, hash);
+        try self.requireLive();
+        return possible;
+    }
+
     fn processOne(self: *Publisher, source: DedupSource) !void {
+        try self.queryPending(source);
+        while (self.pending_len != 0) {
+            const first = self.pending_chunks[self.pending_head];
+            if (try self.mayContain(source, first.hash)) break;
+            try self.addNew(first);
+            self.dropPending(1);
+        }
+    }
+
+    fn queryPending(self: *Publisher, source: DedupSource) !void {
         var hashes: [dedup_window]hashing.Hash = undefined;
         for (0..self.pending_len) |index| {
             hashes[index] = self.pending_chunks[(self.pending_head + index) % dedup_window].hash;

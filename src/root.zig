@@ -5,7 +5,7 @@
 pub const Client = @import("http.zig").Client;
 /// Bounded decoded Xorb runs shared by range readers and verified downloads
 pub const Cache = @import("cache.zig");
-/// Plans files and queues storage work for the caller to run
+/// Packs files and schedules storage writes or hands them to the caller
 pub const Upload = @import("upload.zig").Session;
 /// Schedules byte ranges and shares in-flight reads between callers
 pub const Download = @import("download.zig");

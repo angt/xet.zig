@@ -1159,7 +1159,7 @@ pub const UploadSession = struct {
         };
         var opts = storage.PublisherOptions.fromPack(self.opts);
         opts.io = self.client.http_client.io;
-        opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query };
+        opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query, .may_contain_fn = GlobalDedup.mayContain };
         file.* = .{ .session = self, .id = id };
         try self.packing.beginInto(&file.publisher, opts, null);
     }
@@ -1280,6 +1280,13 @@ const GlobalDedup = struct {
     fn addXorb(raw: *anyopaque, item: shard.Xorb) !void {
         const self: *GlobalDedup = @ptrCast(@alignCast(raw));
         try self.index.addXorb(item);
+    }
+
+    fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
+        const session: *UploadSession = @ptrCast(@alignCast(raw));
+        const self = &session.global;
+        if (self.first_query or dedup.eligible(hash) or self.index.source().mayContain(hash)) return true;
+        return if (session.dedup_source) |source| source.mayContain(hash) else false;
     }
 
     fn query(

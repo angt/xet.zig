@@ -43,6 +43,15 @@ pub const Source = struct {
         chunk_hashes: []const hashing.Hash,
     ) anyerror!?Match,
 
+    /// Optional cheap negative check. False guarantees that no stored run starts here.
+    may_contain_fn: ?*const fn (context: *anyopaque, hash: hashing.Hash) bool = null,
+
+    /// Returns true for an unknown result so the caller still queries the source.
+    pub fn mayContain(self: Source, hash: hashing.Hash) bool {
+        const check = self.may_contain_fn orelse return true;
+        return check(self.context, hash);
+    }
+
     /// Returns a checked match, or null when no chunk exists yet
     /// Returns `error.InvalidDedupMatch` when the answer is inconsistent
     pub fn query(self: Source, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !?Match {
@@ -273,7 +282,12 @@ pub const SessionIndex = struct {
 
     /// Returns a `Source` that borrows this index
     pub fn source(self: *SessionIndex) Source {
-        return .{ .context = self, .query_fn = query };
+        return .{ .context = self, .query_fn = query, .may_contain_fn = mayContain };
+    }
+
+    fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
+        const self: *const SessionIndex = @ptrCast(@alignCast(raw));
+        return self.global.shards.items.len != 0 or self.entries.contains(hash);
     }
 
     fn query(raw: *anyopaque, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !?Match {
