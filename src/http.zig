@@ -267,12 +267,13 @@ pub const Client = struct {
         var remaining = outputs;
         while (remaining.len != 0) {
             const count = @min(remaining.len, DownloadBatch.limit);
-            try DownloadBatch.run(self, remaining[0..count], 0);
+            try DownloadBatch.run(self, remaining[0..count], null);
             remaining = remaining[count..];
         }
     }
 
-    /// Downloads whole files with up to `max_batches` batches at once
+    /// Downloads whole files with up to `max_batches` batches at once.
+    /// Idle batch workers can help with independent reads in a remaining batch.
     /// Ready files in a batch can be reordered to share contiguous ranges of one Xorb.
     /// Size hints schedule large files independently. Concurrent windows group up to 4096 outputs
     /// and stream each distinct file once to its writers.
@@ -332,32 +333,17 @@ pub const Client = struct {
     }
 
     fn downloadUnique(self: *Client, outputs: []const Output, max_batches: usize) !void {
-        if (DownloadBatch.nextBatchSize(outputs) == outputs.len)
-            return DownloadBatch.run(self, outputs, max_batches);
-        const Completion = union(enum) { batch: anyerror!void };
-        var batches: usize = 0;
-        var uncounted = outputs;
-        while (uncounted.len != 0 and batches < max_batches) : (batches += 1) {
-            uncounted = uncounted[DownloadBatch.nextBatchSize(uncounted)..];
-        }
-        const window = batches;
-        const slots = try self.allocator.alloc(Completion, window);
-        defer self.allocator.free(slots);
-        var jobs = std.Io.Select(Completion).init(self.http_client.io, slots);
-        defer jobs.cancelDiscard();
         var remaining = outputs;
-        var pending: usize = 0;
-        while (remaining.len != 0 or pending != 0) {
-            while (pending < window and remaining.len != 0) {
-                const count = DownloadBatch.nextBatchSize(remaining);
-                const args = .{ self, remaining[0..count], max_batches / window };
-                jobs.concurrent(.batch, DownloadBatch.run, args) catch jobs.async(.batch, DownloadBatch.run, args);
-                remaining = remaining[count..];
-                pending += 1;
-            }
-            try (try jobs.await()).batch;
-            pending -= 1;
+        var count: usize = 0;
+        while (remaining.len != 0 and count < max_batches) : (count += 1) {
+            remaining = remaining[DownloadBatch.nextBatchSize(remaining)..];
         }
+        var spare: DownloadBatch.Counter = .init(max_batches - count);
+        if (count == 1) return DownloadBatch.run(self, outputs, &spare);
+        var next: DownloadBatch.Counter = .init(0);
+        try concurrent.runWorkers(self.allocator, self.http_client.io, count, DownloadBatch.worker, .{
+            self, outputs, &next, &spare,
+        });
     }
 
     fn downloadPlan(
@@ -659,7 +645,24 @@ pub const DownloadBatch = struct {
     /// One worker may reorder independent outputs to share a covering Xorb range.
     pub fn download(self: DownloadBatch, outputs: []const Client.Output) !void {
         std.debug.assert(outputs.len > 0 and outputs.len <= limit);
-        return run(self.client, outputs, 1);
+        var spare: Counter = .init(0);
+        return run(self.client, outputs, &spare);
+    }
+
+    const Counter = std.atomic.Value(usize);
+
+    fn worker(client: *Client, outputs: []const Client.Output, next: *Counter, spare: *Counter) !void {
+        defer _ = spare.fetchAdd(1, .monotonic);
+        var i = next.load(.monotonic);
+        while (i < outputs.len) {
+            const end = i + nextBatchSize(outputs[i..]);
+            if (next.cmpxchgStrong(i, end, .monotonic, .monotonic)) |other| {
+                i = other;
+                continue;
+            }
+            try run(client, outputs[i..end], spare);
+            i = next.load(.monotonic);
+        }
     }
 
     fn nextBatchSize(outputs: []const Client.Output) usize {
@@ -748,13 +751,13 @@ pub const DownloadBatch = struct {
         return views.len;
     }
 
-    fn run(client: *Client, batch: []const Client.Output, workers: usize) anyerror!void {
+    fn run(client: *Client, batch: []const Client.Output, spare: ?*Counter) anyerror!void {
         var outputs = batch;
         if (batch.len > 1) {
             if (client.cache) |cache| {
                 outputs = outputs[try writeCached(cache, outputs, false)..];
                 if (outputs.len == 0) return;
-                if (workers != 0 and outputs.len > 1) {
+                if (spare != null and outputs.len > 1) {
                     const tail = try writeCached(cache, outputs[1..], true);
                     outputs = outputs[0 .. outputs.len - tail];
                 }
@@ -788,8 +791,8 @@ pub const DownloadBatch = struct {
         const body = if (reply == .ok) reply.ok else {
             if (split and n > 1 and outputs.len > 2) {
                 const half = outputs.len / 2;
-                try run(client, outputs[0..half], workers);
-                return run(client, outputs[half..], workers);
+                try run(client, outputs[0..half], spare);
+                return run(client, outputs[half..], spare);
             }
             for (outputs) |output| _ = try client.download(output.id, output.writer, .{ .chunks = output.chunks });
             return;
@@ -821,30 +824,38 @@ pub const DownloadBatch = struct {
                 if (loc.byte_range != null) f.loc = loc;
             }
         }
-        if (workers == 0) return readFiles(client, files);
+        const available = spare orelse return readFiles(client, files);
         std.mem.sort(File, files, {}, File.less);
-        const io = client.http_client.io;
-        var jobs: [limit - 1]std.Io.Future(anyerror!void) = undefined;
+        try readIndependent(client, files, available);
+    }
+
+    fn readIndependent(client: *Client, files: []const File, spare: *Counter) !void {
+        const Completion = union(enum) { done: anyerror!void };
+        var slots: [limit - 1]Completion = undefined;
+        var jobs = std.Io.Select(Completion).init(client.http_client.io, &slots);
+        defer jobs.cancelDiscard();
+        var pending: usize = 0;
         var rest = files;
-        var used: usize = 0;
-        const lanes = @min(workers, files.len);
-        while (used + 1 < lanes) {
-            var end = std.math.divCeil(usize, rest.len, lanes - used) catch unreachable;
+        while (rest.len != 0) {
+            const idle = spare.load(.monotonic);
+            var end: usize = if (idle == 0) 1 else @divCeil(rest.len, idle + 1);
             while (end < rest.len and share(rest[end - 1], rest[end])) end += 1;
-            if (end == rest.len) break;
-            const args = .{ client, rest[0..end] };
-            jobs[used] = io.concurrent(readFiles, args) catch io.async(readFiles, args);
-            used += 1;
+            if (idle == 0 or end == rest.len) {
+                try readFiles(client, rest[0..end]);
+            } else {
+                if (spare.cmpxchgWeak(idle, idle - 1, .monotonic, .monotonic) != null) continue;
+                const args = .{ client, rest[0..end], spare };
+                jobs.concurrent(.done, readGroup, args) catch jobs.async(.done, readGroup, args);
+                pending += 1;
+            }
             rest = rest[end..];
         }
-        var failure: ?anyerror = null;
-        readFiles(client, rest) catch |err| {
-            failure = err;
-        };
-        for (jobs[0..used]) |*job| job.await(io) catch |err| {
-            if (failure == null) failure = err;
-        };
-        if (failure) |err| return err;
+        for (0..pending) |_| try (try jobs.await()).done;
+    }
+
+    fn readGroup(client: *Client, files: []const File, spare: *Counter) anyerror!void {
+        defer _ = spare.fetchAdd(1, .monotonic);
+        try readFiles(client, files);
     }
 
     fn share(a: File, b: File) bool {
@@ -2036,4 +2047,53 @@ test "size hints keep small outputs batched and duplicate large files together" 
     try std.testing.expectEqual(@as(usize, 1), DownloadBatch.nextBatchSize(&.{ a, b }));
     const many: [DownloadBatch.limit + 1]Client.Output = @splat(small);
     try std.testing.expectEqual(DownloadBatch.limit, DownloadBatch.nextBatchSize(&many));
+}
+
+test "independent reads borrow a worker released after the first group" {
+    const Sink = struct {
+        writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+        spare: *DownloadBatch.Counter,
+        release: bool,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const self: *@This() = @fieldParentPtr("writer", w);
+            if (self.release) {
+                _ = self.spare.fetchAdd(1, .monotonic);
+            } else if (self.spare.load(.monotonic) != 0) return error.WriteFailed;
+            return std.Io.Writer.countSplat(data, splat);
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var cache = try Cache.init(a, io, .{});
+    defer cache.deinit();
+    var client = try Client.init(a, io, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    client.cache = &cache;
+
+    var spare: DownloadBatch.Counter = .init(0);
+    var first: Sink = .{ .spare = &spare, .release = true };
+    var second: Sink = .{ .spare = &spare, .release = false };
+    var buf: [1]u8 = undefined;
+    var last: std.Io.Writer = .fixed(&buf);
+    var terms: [3]recon.Term = undefined;
+    var locations: [3]recon.Location = undefined;
+    var files: [3]DownloadBatch.File = undefined;
+    for (&files, &terms, &locations, "abc", [_]*std.Io.Writer{ &first.writer, &second.writer, &last }) |*file, *term, *loc, byte, writer| {
+        const hash = hashing.data(&.{byte});
+        const id = try hashing.file(a, &.{.{ .hash = hash, .size = 1 }});
+        term.* = .{ .hash = hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+        loc.* = .{ .hash = hash, .range = term.range, .url = "local", .byte_range = null };
+        var reader = std.Io.Reader.fixed(&.{ 0, 1, 0, 0, 0, 1, 0, 0, byte });
+        var discard = std.Io.Writer.Discarding.init(&.{});
+        try std.testing.expect(try cache.tryConsumeOpened(a, id, term.*, 0, &reader, &discard.writer, null));
+        file.* = .{
+            .out = .{ .id = id, .writer = writer },
+            .plan = .{ .terms = term[0..1], .locations = loc[0..1], .file_hash = id },
+            .loc = null,
+        };
+    }
+    try DownloadBatch.readIndependent(&client, &files, &spare);
+    try std.testing.expectEqualStrings("c", last.buffered());
+    try std.testing.expectEqual(1, spare.load(.monotonic));
 }

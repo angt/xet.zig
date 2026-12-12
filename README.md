@@ -123,8 +123,10 @@ Keep the source alive throughout the session. Return null for a miss.
 
 `downloadMany(outputs)` reads whole files in input order, batching as many as
 fit. With independent writers and a thread-safe client allocator,
-`downloadManyConcurrent(outputs, 4)` keeps up to four batches in flight, and
-repeated IDs within a window share one verified stream.
+`downloadManyConcurrent(outputs, 4)` keeps up to four batches in flight.
+As batches finish, idle workers help with independent reads in the remaining
+batches. Files that can share one object request stay together. Repeated IDs
+within a window share one verified stream.
 
 For independent byte ranges with known offsets, pass disjoint destination slices
 in any order. Within a call the client joins overlapping and adjacent ranges of
