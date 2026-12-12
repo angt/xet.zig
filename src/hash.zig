@@ -1,16 +1,17 @@
-//! A 32-byte Xet hash, stored as little-endian u64 words
-//! Chunks objects files and Merkle nodes all use this type
+//! Xet hashes for chunks, Xorbs, files and Merkle nodes. Use `toHex` and `fromHex` for
+//! the text representation.
 
 const std = @import("std");
 const constants = @import("constants.zig");
 
-/// A 32-byte Xet hash, stored as little-endian u64 words
+/// A 32-byte Xet hash stored as four little-endian 64-bit words.
 pub const Hash = [32]u8;
 
-/// The hash of an empty input and the placeholder for an absent hash
+/// ID of an empty file. Also used as a placeholder for an absent hash.
 pub const zero: Hash = @splat(0);
 
-/// Converts a big-endian digest to Xet's little-endian u64 words
+/// Reverses the bytes within each 64-bit word to convert between digest order and
+/// Xet's in-memory representation.
 pub fn fromStandard(digest: [32]u8) Hash {
     const order_in_words = comptime std.simd.iota(i32, 32) ^ @as(@Vector(32, i32), @splat(7));
     return @shuffle(u8, @as(@Vector(32, u8), digest), undefined, order_in_words);
@@ -41,7 +42,7 @@ pub fn internal(bytes: []const u8) Hash {
     return keyed(constants.internal_node_key, bytes);
 }
 
-/// Hashes the verifier output of `hashes` with the verification key
+/// Hashes the concatenated chunk hashes with the verification key.
 pub fn verification(hashes: []const Hash) Hash {
     return keyed(constants.verification_key, std.mem.sliceAsBytes(hashes));
 }
@@ -62,7 +63,8 @@ pub fn verificationNodes(nodes: []const Node) Hash {
     return out;
 }
 
-/// Formats a hash as 64 lowercase hexadecimal characters
+/// Formats a Xet hash as 64 lowercase hex digits, most significant byte first within
+/// each 64-bit word.
 pub fn toHex(value: Hash) [64]u8 {
     const Bytes = @Vector(32, u8);
     const bytes: Bytes = fromStandard(value);
@@ -71,7 +73,8 @@ pub fn toHex(value: Hash) [64]u8 {
     return digits + @select(u8, digits > @as(Chars, @splat(9)), @as(Chars, @splat('a' - 10)), @as(Chars, @splat('0')));
 }
 
-/// Parses 64 hexadecimal characters into a hash
+/// Parses 64 Xet hex digits in either case. Other lengths or characters return
+/// `error.InvalidHash`.
 pub fn fromHex(text: []const u8) error{InvalidHash}!Hash {
     if (text.len != 64) return error.InvalidHash;
     const Bytes = @Vector(64, u8);
@@ -180,15 +183,15 @@ pub fn xorb(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     return aggregate(allocator, nodes);
 }
 
-/// Returns the file ID for `nodes`
-/// An empty file hashes to zero
+/// Returns the file ID for ordered chunk nodes. An empty file has ID `zero`.
 pub fn file(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     if (nodes.len == 0) return zero;
     const root = try aggregate(allocator, nodes);
     return keyed(zero, &root);
 }
 
-/// Builds a Merkle root while chunks arrive, without keeping every node
+/// Builds a Merkle root incrementally with bounded storage. Use `fileHash` for a file
+/// ID and `root` for a Xorb ID.
 pub const Aggregator = struct {
     /// Pending nodes per tree level
     levels: [max_levels][10]Node = undefined,
@@ -208,8 +211,8 @@ pub const Aggregator = struct {
         self.size = 0;
     }
 
-    /// Adds one chunk node and merges levels as they fill up
-    /// Returns `error.TooManyChunks` when the tree would grow past its depth
+    /// Adds a chunk in file order. Returns `error.SizeOverflow` for a byte count
+    /// overflow or `error.TooManyChunks` when the tree would exceed its limits.
     pub fn add(self: *Aggregator, node: Node) !void {
         const size = std.math.add(u64, self.size, node.size) catch return error.SizeOverflow;
         self.leaves = std.math.add(u64, self.leaves, 1) catch return error.TooManyChunks;
@@ -232,8 +235,7 @@ pub const Aggregator = struct {
         try self.addAt(level + 1, parent);
     }
 
-    /// Returns the Merkle root of everything added
-    /// The receiver is unchanged, so the caller can keep adding nodes
+    /// Returns the current Merkle root without consuming the accumulator.
     pub fn root(self: *const Aggregator) !Hash {
         if (self.leaves == 0) return zero;
         if (self.leaves == 1) return self.levels[0][0].hash;

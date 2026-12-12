@@ -1,4 +1,5 @@
-//! Decoded Xorb runs for one authorized store. Only checked file ranges get a file ID.
+//! Decoded Xorb ranges for one authorization scope. Only whole-file verification
+//! publishes entries that callers can look up directly by file ID.
 
 const std = @import("std");
 const Io = std.Io;
@@ -12,20 +13,27 @@ const concurrent = @import("concurrent.zig");
 const verify = @import("verify.zig");
 const constants = @import("constants.zig");
 
+/// Admission limits for decoded runs. Both limits must be positive.
 pub const Options = struct {
-    /// Includes decoded bytes and their frame offsets, including in-flight reservations.
+    /// Budget for decoded bytes and frame offsets, including in-flight reservations.
+    /// Metadata and worker scratch are separate.
     max_bytes: usize = constants.max_xorb_size + constants.max_xorb_chunks * @sizeOf(u64),
-    /// Also bounds the index and the number of independently pinned runs.
+    /// Maximum resident runs. Also bounds the index and terms per admitted plan.
     max_entries: usize = 1024,
-    /// Set to false to share only overlapping lifetimes.
+    /// When false, the last release drops the run. Overlapping readers can still share
+    /// it.
     retain: bool = true,
 };
 
+/// Current reservations and cumulative lookup counters for this cache.
 pub const Stats = struct {
     bytes: usize = 0,
     entries: usize = 0,
+    /// Verified file slices found, counted per run.
     file_hits: u64 = 0,
+    /// Plan terms served by existing runs, including pending fills.
     xorb_hits: u64 = 0,
+    /// Pins acquired while a run was still being filled.
     joins: u64 = 0,
     evictions: u64 = 0,
     /// Reservations that could not evict enough idle data because other entries were pinned.
@@ -135,7 +143,8 @@ const Entry = struct {
     }
 };
 
-/// The allocator and Io must support concurrent use. Keep the cache at a stable address during use.
+/// Creates an empty cache. Use the same `std.Io` as the client and a thread-safe
+/// allocator when sharing it. Keep the cache at a stable address.
 pub fn init(allocator: Allocator, io: Io, opts: Options) !Cache {
     if (opts.max_entries == 0 or opts.max_bytes == 0) return error.InvalidOptions;
     const buckets = try allocator.alloc(Bucket, opts.max_entries);
@@ -151,6 +160,7 @@ pub fn deinit(c: *Cache) void {
     c.* = undefined;
 }
 
+/// Returns a consistent snapshot of usage and counters.
 pub fn stats(c: *Cache) Stats {
     c.mutex.lockUncancelable(c.io);
     defer c.mutex.unlock(c.io);
@@ -164,11 +174,12 @@ pub const View = struct {
     cache: *Cache,
     entry: *Entry,
 
+    /// Releases the pin and invalidates the borrowed bytes.
     pub fn release(v: *View) void {
         releaseAll(v[0..1]);
     }
 
-    /// Releases views borrowed from the same cache, under one lock.
+    /// Releases a batch of live views from the same cache under one lock.
     pub fn releaseAll(views: []View) void {
         if (views.len == 0) return;
         const c = views[0].cache;
@@ -188,8 +199,8 @@ pub fn get(c: *Cache, id: Hash, range: ?stream.ByteRange) !?View {
     return c.find(id, range, null);
 }
 
-/// Borrows consecutive whole-file hits up to the first miss or multi-run file.
-/// The returned prefix of `views` holds one pin per file. Release with View.releaseAll.
+/// Borrows whole files until the first miss or multi-run file. Provide at least one
+/// view slot per ID. Release the returned prefix with `View.releaseAll`.
 pub fn getPrefix(c: *Cache, ids: []const Hash, views: []View) ![]View {
     std.debug.assert(ids.len <= views.len);
     if (ids.len == 0) return views[0..0];
@@ -216,12 +227,14 @@ pub const Read = struct {
 
     const Segment = struct { bytes: []const u8, entry: *Entry };
 
-    /// Pass directly to Io.Writer.writeVecAll. Keep the Read in place while using the vector.
+    /// Returns a vector for `std.Io.Writer.writeVecAll`. Keep this value at a stable
+    /// address until the last consumer finishes.
     pub fn buffers(r: *Read) [][]const u8 {
         if (r.many.len != 0) return r.many.items(.bytes);
         return (&r.first.bytes)[0..1];
     }
 
+    /// Releases every pin and any vector storage. Invalidates all borrowed slices.
     pub fn release(r: *Read) void {
         const c = r.cache;
         c.mutex.lockUncancelable(c.io);
@@ -600,15 +613,19 @@ fn fits(c: *Cache, term: recon.Term) bool {
         term.range.end - term.range.start <= constants.max_xorb_chunks and charge(term) <= c.options.max_bytes;
 }
 
+/// Options for filling an authorized plan through the cache.
 pub const ReadOptions = struct {
     /// Runtime for parallel verification. Defaults to the cache runtime.
     compute: ?Io = null,
+    /// Maximum concurrent fills. One disables parallel verification.
     window: usize = 1,
+    /// For whole-file plans, append the verified chunk sequence with the transfer
+    /// allocator.
     chunks: ?*std.ArrayList(hashing.Node) = null,
 };
 
-/// Returns null before writing anything when the normal streaming path should take over.
-/// Only whole-file plans publish a verified file alias. A partial plan still needs a grant.
+/// Writes a cached or freshly decoded plan. Null requests streaming fallback and
+/// leaves the writer untouched. The caller flushes the writer.
 pub fn tryConsume(
     c: *Cache,
     a: Allocator,
@@ -621,8 +638,9 @@ pub fn tryConsume(
     return try result.write(sink);
 }
 
-/// Borrows an authorized reconstruction, filling missing runs. Null requests streaming fallback.
-/// Partial plans never publish a verified file alias. The plan may be freed on return.
+/// Borrows an authorized plan's bytes, filling missing runs. Null requests streaming
+/// fallback. Only a whole-file check allows future hits by file ID. The returned read
+/// can outlive the plan and must be released once.
 pub fn borrowPlan(
     c: *Cache,
     a: Allocator,

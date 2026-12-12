@@ -1,4 +1,4 @@
-//! Download tests that run against the public module
+//! Download integration tests.
 
 const std = @import("std");
 const xet = @import("xet");

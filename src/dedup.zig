@@ -1,12 +1,11 @@
-//! Global and session chunk deduplication
-//! A match names an existing Xorb range that already holds a run of chunks
+//! Finds previously stored runs of chunks in an upload session or a shard index.
 
 const std = @import("std");
 const hashing = @import("hash.zig");
 const shard = @import("shard.zig");
 
-/// One run of chunks that already exists in a stored Xorb
-/// The nodes are owned and released with the allocator passed to `query`
+/// A stored run. The caller releases its owned nodes with the allocator passed to
+/// `Source.query`.
 pub const Match = struct {
     /// Hashes and sizes of the matching chunks
     nodes: []hashing.Node,
@@ -30,13 +29,14 @@ pub const Match = struct {
     }
 };
 
-/// Finds the longest existing prefix of a list of chunk hashes
+/// Looks up an existing prefix of the requested chunk hashes. Prefer the longest
+/// matching run.
 pub const Source = struct {
     /// Caller state passed to `query_fn`
     context: *anyopaque,
-    /// Finds a match for the given chunk hashes
-    /// Use the supplied allocator only for scratch and the returned nodes.
-    /// The caller may discard it as soon as the match is consumed.
+    /// Return null on a miss. Allocate the result nodes with the supplied allocator.
+    /// Use it only for scratch and the returned nodes. The caller can discard it as
+    /// soon as the match is consumed.
     query_fn: *const fn (
         context: *anyopaque,
         allocator: std.mem.Allocator,
@@ -52,8 +52,8 @@ pub const Source = struct {
         return check(self.context, hash);
     }
 
-    /// Returns a checked match, or null when no chunk exists yet
-    /// Returns `error.InvalidDedupMatch` when the answer is inconsistent
+    /// Checks that a match describes a prefix of `hashes`. A miss returns null.
+    /// Inconsistent metadata returns `error.InvalidDedupMatch`.
     pub fn query(self: Source, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !?Match {
         if (hashes.len == 0 or hashes.len > std.math.maxInt(u32)) return error.InvalidDedupQuery;
         if (try self.query_fn(self.context, allocator, hashes)) |found| {
@@ -75,8 +75,8 @@ pub const Source = struct {
     }
 };
 
-/// Chunk lookup over several MDB shards
-/// Each shard keeps its own HMAC key, and the index evicts the oldest shard first
+/// Chunk lookup over several MDB shards.
+/// Each shard keeps its own HMAC key, and the index evicts the oldest shard first.
 pub const ShardIndex = struct {
     /// Shards from oldest to newest
     shards: std.ArrayList(Shard) = .empty,
@@ -112,8 +112,8 @@ pub const ShardIndex = struct {
         self.* = .{};
     }
 
-    /// Adds one shard and takes ownership of `bytes`
-    /// Returns false when the shard is expired or larger than the budget, so nothing is kept
+    /// Consumes `bytes` even on failure. Returns false if the shard has expired or
+    /// exceeds the budget. A zero budget is unlimited.
     pub fn addOwned(self: *ShardIndex, allocator: std.mem.Allocator, bytes: []u8, now: i64) !bool {
         var owned = true;
         defer if (owned) allocator.free(bytes);
@@ -178,12 +178,12 @@ pub fn eligible(chunk_hash: hashing.Hash) bool {
     return std.mem.readInt(u64, chunk_hash[24..32], .little) % 1024 == 0;
 }
 
-/// Chunk lookup for one upload session
-/// Local metadata uses raw hashes while global shards keep their HMAC keys
+/// Chunk lookup for one upload session.
+/// Local metadata uses raw hashes while global shards keep their HMAC keys.
 pub const SessionIndex = struct {
     /// Allocator for every owned list
     allocator: std.mem.Allocator,
-    /// Latest chunk with a given hash
+    /// Head of the chain of placements for each chunk hash, newest first.
     entries: hashing.Map(*const Chunk) = .empty,
     /// Xorbs added to this session
     xorbs: std.ArrayList(Xorb) = .empty,
@@ -217,13 +217,13 @@ pub const SessionIndex = struct {
         self.* = undefined;
     }
 
-    /// Adds a shard to the global index and takes ownership of `bytes`
+    /// Transfers `bytes` to the global index, including on error or rejection.
     pub fn addGlobalOwned(self: *SessionIndex, bytes: []u8, now: i64) !bool {
         return self.global.addOwned(self.allocator, bytes, now);
     }
 
-    /// Adds the chunks of one Xorb
-    /// The metadata is copied so it outlives the store that produced it
+    /// Adds the chunks of one Xorb.
+    /// The metadata is copied so it outlives the store that produced it.
     pub fn addXorb(self: *SessionIndex, object: shard.Xorb) !void {
         const xorb_index = self.xorbs.items.len;
         const chunks = try self.allocator.alloc(Chunk, object.chunks.len);
@@ -261,8 +261,8 @@ pub const SessionIndex = struct {
         return .{ .xorb_count = self.xorbs.items.len };
     }
 
-    /// Drops every Xorb added after the checkpoint
-    /// Chunks that shadowed older ones are restored
+    /// Removes Xorbs added after the checkpoint and restores any older placements they
+    /// shadowed.
     pub fn rollback(self: *SessionIndex, checkpoint_point: *?Checkpoint) void {
         const point = checkpoint_point.* orelse return;
         checkpoint_point.* = null;

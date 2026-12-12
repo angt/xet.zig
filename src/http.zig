@@ -1,6 +1,4 @@
-//! HTTP client for a Xet content addressed store
-//! The client uploads Xorbs and shards and downloads files through recon plans
-//! The application supplies the endpoint and the access token
+//! HTTP transport for Xet object storage, reconstruction and deduplication.
 
 const constants = @import("constants.zig");
 const std = @import("std");
@@ -37,23 +35,27 @@ pub const Error = error{
     ResponseTooLarge,
 };
 
-/// Connection to one Xet store
-/// Create it with `init` and release it with `deinit`
+/// One CAS endpoint and its connection pool. Configure the client before sharing it.
+/// Keep it at a stable address while any session, store, opener or source refers to
+/// it.
 pub const Client = struct {
-    /// An upload session that can stream several files
+    /// One producer can pack several files and share deduplication metadata.
     pub const UploadSession = module.UploadSession;
     /// A shared range scheduler bound to this client.
     pub const DownloadSession = Download;
-    /// Options for one download
+    /// Whole-file downloads check the file ID. Partial reads use inclusive byte
+    /// offsets.
     pub const DownloadOptions = struct {
-        /// Inclusive byte range to decode instead of the whole file
+        /// Bytes to read, including both endpoints. Null requests the complete file.
         range: ?stream.ByteRange = null,
-        /// Caller chunk boundaries used for the whole-file check
+        /// Must match the upload boundaries. A custom strategy bypasses the decoded
+        /// cache.
         strategy: ?chunker.Strategy = null,
-        /// Append verified whole-file chunks in order using the client allocator
-        /// Discard appended entries on failure. Incompatible with a byte range
+        /// Appends whole-file chunks in order with the client allocator. Discard new
+        /// entries on error. Incompatible with `range`.
         chunks: ?*std.ArrayList(hashing.Node) = null,
-        /// At most this many terms are fetched at once, and one decodes serially
+        /// Maximum concurrent reconstruction terms. One selects serial processing.
+        /// Zero is invalid.
         window: usize = 8,
 
         fn cacheOptions(opts: DownloadOptions, client: *const Client) Cache.ReadOptions {
@@ -66,17 +68,18 @@ pub const Client = struct {
         }
     };
 
-    /// Allocator for the connection and every request
+    /// Use a thread-safe allocator for concurrent requests or parallel transfers.
     allocator: std.mem.Allocator,
     /// Store origin without a version suffix
     endpoint: []u8,
     /// Authorization header value
     bearer: []u8,
-    /// Optional private directory that hints at recent shards
+    /// Borrowed private directory for upload deduplication hints. Keep it open for the
+    /// lifetime of the client.
     shard_cache: ?std.Io.Dir = null,
-    /// Optional borrowed cache. Use one per authorization scope and keep it alive across reads.
+    /// Borrowed decoded data for one authorization scope. Cache hits may bypass HTTP.
     cache: ?*Cache = null,
-    /// Optional runtime for parallel chunking and hashing. Defaults to the transport runtime.
+    /// Runtime for parallel chunking and verification. Null uses the HTTP runtime.
     compute: ?std.Io = null,
     /// The HTTP connection pool
     http_client: std.http.Client,
@@ -91,8 +94,8 @@ pub const Client = struct {
     /// Bytes sent by uploads so far
     upload_bytes: u64 = 0,
 
-    /// Creates a client for a store
-    /// `endpoint` is a bare origin or an origin ending in `/v1` or `/v2`
+    /// Copies the endpoint and token. Pass the origin with an optional `/v1` or `/v2`
+    /// suffix and the token without the Bearer scheme.
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
@@ -123,7 +126,7 @@ pub const Client = struct {
         };
     }
 
-    /// Closes the connection and releases its storage
+    /// Releases the pool and credentials. Finish all requests and sessions first.
     pub fn deinit(self: *Client) void {
         self.http_client.deinit();
         self.allocator.free(self.endpoint);
@@ -131,19 +134,21 @@ pub const Client = struct {
         self.* = undefined;
     }
 
-    /// Returns the number of bytes uploaded so far
+    /// Counts flushed binary request bodies, including attempts later rejected by the
+    /// server.
     pub fn uploadedBytes(self: *Client) u64 {
         self.upload_bytes_mutex.lockUncancelable(self.http_client.io);
         defer self.upload_bytes_mutex.unlock(self.http_client.io);
         return self.upload_bytes;
     }
 
-    /// Returns a store that sends objects to this client
+    /// Returns a store that borrows this client.
     pub fn store(self: *Client) storage.Store {
         return .{ .context = self, .put_fn = putObject };
     }
 
-    /// Returns an opener that reads objects through this client
+    /// Opens object URLs through this client. Close each reader through the same
+    /// opener.
     pub fn opener(self: *Client) stream.Opener {
         return .{
             .context = self,
@@ -154,7 +159,9 @@ pub const Client = struct {
         };
     }
 
-    /// Creates a session that shares dedup metadata across files
+    /// Shares Xorbs and deduplication metadata across files. Keep the session at a
+    /// stable address while in use. Call `finish` to publish and `deinit` to free
+    /// resources.
     pub fn uploadSession(
         self: *Client,
         allocator: std.mem.Allocator,
@@ -177,8 +184,7 @@ pub const Client = struct {
         };
     }
 
-    /// Reads `reader` to the end and publishes the file
-    /// The Xorbs and the shard are stored before the call returns
+    /// Reads to EOF and publishes the file's Xorbs and shard before returning.
     pub fn upload(
         self: *Client,
         reader: *std.Io.Reader,
@@ -191,9 +197,9 @@ pub const Client = struct {
         return session.results()[0];
     }
 
-    /// Writes one file to `sink` and returns the bytes written
-    /// `opts.range` selects a byte range, which is not checked against the file ID
-    /// A failed whole-file check can arrive after bytes reached `sink`
+    /// Writes the requested bytes and returns their count. The caller flushes `sink`.
+    /// A whole-file hash failure may follow writes to `sink`. Discard partial output
+    /// on error. Range requests do not perform a whole-file check.
     pub fn download(
         self: *Client,
         id: hashing.Hash,
@@ -211,9 +217,9 @@ pub const Client = struct {
         return self.downloadPlan(&plan, sink, opts);
     }
 
-    /// Borrows decoded buffers until release, fetching missing data through this client.
-    /// Returns null when caching is disabled or the plan needs streaming via download.
-    /// A range fetched without a whole-file check has verified set to false.
+    /// Borrows decoded data, fetching missing runs as needed. Release the result after
+    /// the last consumer finishes. Null indicates that the caller should stream via
+    /// `download`. Check `Read.verified` before relying on whole-file verification.
     pub fn borrow(self: *Client, id: hashing.Hash, opts: DownloadOptions) !?Cache.Read {
         try opts.validate();
         const cache = self.cache orelse return null;
@@ -226,6 +232,7 @@ pub const Client = struct {
         return cache.borrowPlan(self.allocator, &plan, self.opener(), opts.cacheOptions(self));
     }
 
+    /// A byte offset and a caller-owned destination for one file.
     pub const ReadRange = Download.Range;
 
     /// Shares in-flight reads between callers using this client's credentials.
@@ -234,7 +241,8 @@ pub const Client = struct {
         return Download.init(allocator, self.http_client.io, self.source(), opts);
     }
 
-    /// Reads exact byte ranges through this client's connection pool.
+    /// Returns a range source that borrows this client. Each call checks the byte
+    /// count.
     pub fn source(self: *Client) Download.Source {
         return .{ .context = self, .read_fn = readRange };
     }
@@ -246,25 +254,26 @@ pub const Client = struct {
             return error.SizeMismatch;
     }
 
-    /// Fills independent buffers in any input order. Overlapping and adjacent ranges share a download.
-    /// Partial reads have the same integrity contract as download with a range.
-    /// Use disjoint destinations and a thread-safe allocator when concurrency exceeds one.
-    /// On failure some buffers may be partially filled.
+    /// Fills disjoint destinations in any order. Overlapping and adjacent ranges of
+    /// the same file share a request. Empty destinations are skipped. Pass a positive
+    /// concurrency limit and a thread-safe allocator for parallel reads. Output may be
+    /// partial on error.
     pub fn readRanges(self: *Client, ranges: []const ReadRange, concurrency: usize) !void {
         return self.source().readRanges(self.allocator, self.http_client.io, ranges, concurrency);
     }
 
-    /// One verified file and its destination.
+    /// One whole-file download. The caller owns the writer and optional chunk list.
     pub const Output = Download.Output;
 
-    /// Atomically build a local pack from verified downloads.
+    /// Downloads distinct file IDs into a temporary pack and verifies them before
+    /// replacing `name`. Use one job for serial fills or a thread-safe allocator for
+    /// parallel fills.
     pub fn createPack(self: *Client, dir: std.Io.Dir, name: []const u8, entries: []const Pack.Entry, jobs: usize) !void {
         try Pack.create(self.allocator, self.http_client.io, dir, name, entries, DownloadBatch{ .client = self }, jobs);
     }
 
-    /// Downloads whole files in order
-    /// Common or adjacent ranges may share one request
-    /// The writers stay caller-owned and are not flushed, so output can be partial on failure
+    /// Downloads whole files in order. Neighboring ranges can share one request.
+    /// The caller flushes each writer. An error can leave partial output.
     pub fn downloadMany(self: *Client, outputs: []const Output) !void {
         var remaining = outputs;
         while (remaining.len != 0) {
@@ -274,12 +283,10 @@ pub const Client = struct {
         }
     }
 
-    /// Downloads whole files with up to `max_batches` batches at once.
-    /// Idle batch workers can help with independent reads in a remaining batch.
-    /// Ready files in a batch can be reordered to share contiguous ranges of one Xorb.
-    /// Size hints schedule large files independently. Concurrent windows group up to 4096 outputs
-    /// and stream each distinct file once to its writers.
-    /// The writers and chunk lists must be independent and the client allocator thread-safe
+    /// Runs up to `max_batches` batches at once. One delegates to `downloadMany`.
+    /// With more than one, each window of up to 4096 outputs shares a verified stream
+    /// per distinct ID. Workers may reorder files and help with unfinished batches.
+    /// Supply independent writers and chunk lists and a thread-safe allocator.
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
         if (max_batches == 0) return error.InvalidConcurrency;
         if (outputs.len == 0 or max_batches == 1) return self.downloadMany(outputs);
@@ -515,8 +522,9 @@ pub const Client = struct {
         return req;
     }
 
-    /// Fetches the recon plan for one file
-    /// A null `range` asks for the whole file and checks the file ID
+    /// Fetches an owned plan. Release it with `plan.deinit(client.allocator)`.
+    /// A whole-file plan stores the expected ID for verification during decoding.
+    /// Fetching metadata alone does not verify the file.
     pub fn getPlan(
         self: *Client,
         file_hash: hashing.Hash,
@@ -635,8 +643,8 @@ const Fan = struct {
     }
 };
 
-/// Batches up to 48 file IDs and checks every file against its trusted root
-/// A shared GET keeps one signed URL and one Xorb for eligible files
+/// Requests at most `limit` file IDs at a time. Files covered by one grant can share
+/// an object request. Each file is checked against its own ID.
 pub const DownloadBatch = struct {
     pub const limit = Download.batch_limit;
     const max_bytes = 8 * 1024 * 1024;
@@ -1061,13 +1069,13 @@ pub const DownloadBatch = struct {
     }
 };
 
-/// One file being added to an upload session
-/// The handle borrows the session and must be released before the session ends
+/// An incremental file. Release it before the session it borrows.
 pub const UploadFile = uploading.FileFor(UploadSession, UploadSession.rollback, UploadSession.finishFile);
 
-/// Streams several files and publishes their metadata together
-/// One session shares Xorbs and dedup metadata across its files
+/// Packs files sequentially while Xorb uploads can overlap. Call `flushBatch` between
+/// batches or `finish` to publish the final batch. Always call `deinit`.
 pub const UploadSession = struct {
+    /// An incremental file borrowed from this session.
     pub const File = UploadFile;
 
     /// Connection used for every request
@@ -1078,9 +1086,11 @@ pub const UploadSession = struct {
     opts: storage.PackOptions,
     /// Optional caller index of chunks present at this destination, consulted before network probes.
     dedup_source: ?storage.DedupSource = null,
-    /// Whether the first chunk probe runs per file or once per session
+    /// Allow an initial remote lookup per file or per session, in addition to sampled
+    /// chunks. Local matches take precedence.
     first_chunk_probe: enum { per_file, per_session } = .per_file,
-    /// Most Xorbs sent at once, set before the first file
+    /// Maximum outstanding Xorb uploads. Set before the first file. One disables
+    /// overlap.
     upload_window: usize = 2,
     /// Reused buffer for large file reads
     read_buffer: []u8 = &.{},
@@ -1096,7 +1106,7 @@ pub const UploadSession = struct {
     active: ?u64 = null,
     /// Identifier for the next file
     next_file_id: u64 = 0,
-    /// True while a publication is in progress
+    /// Blocks new files during publication and once the session has finished.
     finished: bool = false,
     /// Queue of Xorbs still being sent
     pending: ?concurrent.UploadStore = null,
@@ -1129,7 +1139,8 @@ pub const UploadSession = struct {
         try self.pending.?.enqueue(item, owner);
     }
 
-    /// Releases every buffer and the shared packing state
+    /// Releases the session and cancels pending uploads. Finish publication first if
+    /// the files should be visible.
     pub fn deinit(self: *UploadSession) void {
         if (self.pending) |*pending| pending.deinit();
         self.allocator.free(self.read_buffer);
@@ -1140,8 +1151,8 @@ pub const UploadSession = struct {
         self.* = undefined;
     }
 
-    /// Starts one file in this session
-    /// Only one file can be active at a time
+    /// Initializes `file` in place. Only one file can be active. Call `file.deinit()`
+    /// even if writing or finishing fails.
     pub fn beginFile(self: *UploadSession, file: *UploadFile) !void {
         if (self.finished) return error.AlreadyFinished;
         if (self.packing.writer.lost) return error.OperationFailed;
@@ -1201,8 +1212,7 @@ pub const UploadSession = struct {
         return file.finish();
     }
 
-    /// Adds a whole file from a reader
-    /// The metadata is published later by `finish` or `flushBatch`
+    /// Reads a complete file and queues its metadata for `flushBatch` or `finish`.
     pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !storage.PublishResult {
         var file: UploadFile = undefined;
         try self.beginFile(&file);
@@ -1223,8 +1233,8 @@ pub const UploadSession = struct {
         try self.packing.publish();
     }
 
-    /// Publishes the finished files now and keeps the dedup index
-    /// The session stays usable and later batches may repeat a file
+    /// Publishes completed files, releases batch plans and keeps the index and
+    /// results. A successful flush survives failures in later batches.
     pub fn flushBatch(self: *UploadSession) !void {
         try self.beginPublication();
         try self.publishBatch();
@@ -1232,7 +1242,7 @@ pub const UploadSession = struct {
         self.finished = false;
     }
 
-    /// Publishes every finished file and closes the session
+    /// Waits for pending uploads and publishes remaining shards. Ends the session.
     pub fn finish(self: *UploadSession) !void {
         try self.beginPublication();
         const owned = try self.results_list.toOwnedSlice(self.allocator);
@@ -1241,7 +1251,8 @@ pub const UploadSession = struct {
         self.published = owned;
     }
 
-    /// Returns the results of a finished session, in file order
+    /// Borrows all results in input order after a successful `finish`, including
+    /// earlier batches. Empty before `finish`. Valid until `deinit`.
     pub fn results(self: *const UploadSession) []const storage.PublishResult {
         return self.published;
     }
@@ -1687,7 +1698,7 @@ fn parsePlan(
     return plan;
 }
 
-/// Four origin-scoped hint slots kept beside the caller's private directory
+/// Number of hint files per CAS origin in the caller's private directory.
 const hint_slots = 4;
 
 fn hintName(origin: [64]u8, slot: usize) [70]u8 {

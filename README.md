@@ -1,18 +1,58 @@
 # xet.zig
 
-Zig library for Xet, the content-addressed storage protocol behind Hugging
-Face's Hub.
+A Zig 0.17.1 library for streaming, storing and restoring files with the Xet
+protocol used by Hugging Face. It depends only on the Zig standard library.
 
-It reads and writes Xet file IDs, Xorbs and MDB shards, and moves them over
-HTTP. Everything comes from `std`, so the module has no dependencies. A `Client`
-talks to an authenticated CAS endpoint, while `xet.Upload` hands objects to a
-caller-supplied `xet.Store`, so the library carries no Hub or filesystem policy.
+The application supplies an allocator and `std.Io`. For HTTP transfers it also
+supplies a content-addressed storage (CAS) endpoint and access token. The
+application maps paths to Xet file IDs and decides when to publish those paths.
 
-- Streaming uploads from `std.Io.Reader` and downloads into `std.Io.Writer`
-- Sessions that share Xorbs and dedup metadata across files
-- Chunk manifests for callers that keep their own index
-- Reuse of stored chunk runs when only part of a file changed
-- Restore planning with a pluggable resolver for term locations
+## Quick start
+
+From a Zig project with a `build.zig.zon`, run
+
+```sh
+zig fetch --save=xet git+https://github.com/angt/xet.zig
+```
+
+Add the module to your executable in `build.zig`.
+
+```zig
+const xet = b.dependency("xet", .{ .target = target, .optimize = optimize });
+exe.root_module.addImport("xet", xet.module("xet"));
+```
+
+This example uploads a stream and downloads it by its Xet file ID.
+
+```zig
+const std = @import("std");
+const xet = @import("xet");
+
+fn roundTrip(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    endpoint: []const u8,
+    token: []const u8,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+) !xet.Hash {
+    var client = try xet.Client.init(gpa, io, endpoint, token);
+    defer client.deinit();
+
+    const file = try client.upload(reader, .{});
+    _ = try client.download(file.file_hash, writer, .{});
+    try writer.flush();
+    return file.file_hash;
+}
+```
+
+Pass the raw token. The client adds `Bearer`. Use `xet.hash.toHex` and
+`xet.hash.fromHex` to convert between binary IDs and their 64-digit Xet form.
+
+Whole-file downloads verify the file ID. A failure can arrive after bytes
+reach the writer. For a local file, write to a temporary file and publish it
+only after the download and flush succeed. Range reads alone cannot verify
+the whole file.
 
 ## Design
 
@@ -29,116 +69,17 @@ caller-supplied `xet.Store`, so the library carries no Hub or filesystem policy.
 | `xet.Pack.File`     | serves positional reads from an open pack                         |
 | `xet.Store`         | callback that receives Xorbs and shards                           |
 
-## Requirements
+Xet splits files into chunks and stores groups of chunks in objects called
+Xorbs. A shard records the Xorb ranges needed to reconstruct each file.
+A local pack holds complete, decoded files and can serve reads offline.
 
-Zig 0.17.1. The application supplies the allocator and `std.Io`. Use the
-same I/O runtime for the client and cache. Keep that runtime alive until all
-readers, writers and borrowed buffers have finished.
+## Upload a directory
 
-## Installation
-
-```sh
-zig fetch --save git+https://github.com/angt/xet.zig
-```
-
-```zig
-const xet = b.dependency("xet", .{ .target = target, .optimize = optimize });
-exe.root_module.addImport("xet", xet.module("xet"));
-```
-
-## Quick start
-
-```zig
-const xet = @import("xet");
-
-var client = try xet.Client.init(gpa, io, endpoint, token);
-defer client.deinit();
-
-const file = try client.upload(reader, .{});
-_ = try client.download(file.file_hash, writer, .{});
-try writer.flush();
-```
-
-`upload` publishes the Xorbs and the shard before it returns. `download` writes
-through the writer but never flushes it, and a failed whole-file check can arrive
-after bytes reached it, so call `flush()` on success and treat partial output as
-disposable.
-
-## Choose where work runs
-
-The supplied `std.Io` handles transfers and, by default, parallel hashing.
-To run parallel chunking and verification tasks on a separate pool, set
-`compute` before starting transfers. Keep both runtimes alive through completion.
-
-```zig
-var cpu: std.Io.Threaded = .init(gpa, .{ .async_limit = .limited(4) });
-defer cpu.deinit();
-client.compute = cpu.io();
-```
-
-For a custom store, set `upload.compute` after `Upload.initConcurrent`, or pass
-`.compute` to `Upload.init`. Storage writes keep their own runtime. Use a
-thread-safe allocator across workers. `async` may execute inline and waiting for
-a threaded job can block the caller. For a latency-sensitive event loop,
-keep blocking work on workers. `Download.next` and `Upload.next` let the caller
-control dispatch. A download request can wait for capacity or an earlier read.
-
-## Read a local checkpoint pack
-
-A pack stores complete files by Xet ID. Pass one entry per distinct ID.
-The client verifies the downloads and atomically replaces the named file on
-success. Use one job for serial fills or a thread-safe allocator for parallel
-fills. Each worker batches small files into 64 KiB and streams larger files.
-
-```zig
-try client.createPack(dir, "checkpoint.pack", entries, 4);
-```
-
-For zero-copy reads, map the immutable file and keep the mapping alive for all
-borrowed slices. `getMany` fills results in request order. Missing IDs give null.
-
-```zig
-const pack = try xet.Pack.open(mapped_bytes);
-const shard = try pack.get(file_id) orelse return error.CacheMiss;
-```
-
-For a filesystem daemon, open the file once and bound the directory allocation.
-The caller owns the handle. Keep the pack at a stable address, and drain reads
-before closing that generation. Replacing the path leaves open readers on the
-old generation.
-
-```zig
-var local = try xet.Pack.File.init(gpa, io, file, .limited(64 << 20));
-defer local.deinit(gpa);
-local.fallback = client.source();
-
-var reads = try xet.Download.init(gpa, io, local.source(), .{});
-defer reads.deinit();
-try reads.read(file_id, offset, dest);
-```
-
-Only missing IDs use the optional fallback. A short local read fails. Keep
-each pack and its fallback within one authorization scope. Opening a pack checks
-the index checksum. The payload is trusted local data.
-
-To schedule storage yourself, `local.index.get(id)` and `getMany` return checked
-64-bit offsets and byte lengths. For a caller-owned index, read
-`Pack.Index.header_size` bytes, get the prefix length from
-`Pack.Index.byteLen(header, file_size)` and pass that prefix to
-`Pack.Index.open(prefix, file_size)`. Keep the prefix alive while using the index.
-
-To build a pack from a custom source, call
-`xet.Pack.create(gpa, io, dir, name, entries, source, jobs)`. The source provides
-`pub fn downloadMany(self: @This(), outputs: []const xet.Download.Output) !void`.
-It verifies each ID, writes to the borrowed writers and finishes all work
-before returning. Calls can overlap across jobs. The pack checks byte counts.
-
-## Upload a set of files
-
-Use one session so the files share Xorbs and dedup metadata. `.per_file` asks the
-server about the first chunk of every file and can discover more existing data.
-`.per_session` asks once and only samples later chunks, which is faster for a new
-snapshot.
+Use one session to share Xorbs and deduplication metadata across files.
+Feed it from one producer. For a new snapshot, `.per_session` reduces remote
+lookups by allowing an initial probe once per session. The default `.per_file`
+allows one per file. Both policies also sample eligible chunks. A local
+match can avoid a remote request.
 
 ```zig
 var session = try client.uploadSession(gpa, .{});
@@ -152,58 +93,55 @@ for (session.results()) |file|
     std.debug.print("{s}\n", .{xet.hash.toHex(file.file_hash)});
 ```
 
-HTTP and custom stores accept `addFile` for a reader, `addBytes`
-for a slice and `addChunks` for trusted chunks. Each returns a file result.
-For a stream of writes, declare `var file: xet.Client.UploadSession.File = undefined;`
-and call `try session.beginFile(&file);`. Both backends initialize the file
-in place and provide `write`, `reuse`, `finish` and a standard writer in
-`interface`. Check `file.err` after a writer failure and release the file
-with `file.deinit()`. Wait for publication before updating bucket paths.
+- `addFile` reads a stream. `addBytes` accepts a complete slice. `addChunks`
+  accepts trusted chunks with matching hashes and boundaries.
+- For incremental writes, call `session.beginFile(&file)` with a
+  `xet.Client.UploadSession.File`. Use `file.write` or `&file.interface`.
+  Inspect `file.err` on `error.WriteFailed`. Call `file.finish()` to queue its
+  metadata and `file.deinit()` to release it.
+- `flushBatch` publishes completed files between batches and frees their
+  plans. The session keeps its index and results. A later failure cannot
+  undo a successful flush.
+- `finish` waits for outstanding Xorbs and publishes the remaining shards.
+  `results()` borrows the ordered results until `session.deinit()`.
 
-Chunks known to be new are packed immediately. Deduplication can look ahead
-up to 64 chunks for a possible match. Incremental writes retain at most
-1 MiB of copied chunks for lookup, so a long stored run may take several
-queries. Contiguous chunks can borrow the input until the call returns.
-The chunker, open Xorb, queued operations and index use separate storage.
+Set `session.dedup_source` to consult a caller index after the session index
+and shard hints, before a network probe. Keep the index alive through the
+session. Use the query allocator for scratch and returned nodes only.
+A negative `may_contain_fn` result must rule out a match.
 
-Call `flushBatch()` between files to publish each batch and release its file
-plans. A flushed batch is visible immediately and survives a later failure. The
-session keeps its chunk index and ordered results across flushes.
+The publisher can look ahead up to 64 chunks. Incremental writes keep at
+most 1 MiB of copied chunk data for this lookup. The chunker, open Xorb,
+pending writes, file plans and index use separate memory.
 
-Set `session.dedup_source` to an `xet.Upload.Source` to reuse a caller-owned
-index of chunks known to exist at the destination. The session checks its own
-index and shard hints first, then the caller index, then the remote probe policy.
-Keep the source alive throughout the session. Return null for a miss.
-Use the query allocator for temporary storage and the returned nodes only.
-Keep long-lived index data on your own allocator.
+## Download files
 
-## Download a set of files
-
-`downloadMany(outputs)` reads whole files in input order, batching as many as
-fit. With independent writers and a thread-safe client allocator,
-`downloadManyConcurrent(outputs, 4)` keeps up to four batches in flight.
-As batches finish, idle workers help with independent reads in the remaining
-batches. Files that can share one object request stay together. Repeated IDs
-within a window share one verified stream.
-
-For independent byte ranges with known offsets, pass disjoint destination slices
-in any order. Within a call the client joins overlapping and adjacent ranges of
-the same file and fetches up to the requested number of runs concurrently.
-Each range has the same integrity guarantees as a partial `download`. The caller
-controls payload memory by choosing how many slices to submit together.
+`downloadMany` processes whole files in order. With independent writers and
+chunk lists, `downloadManyConcurrent` can reorder work and share requests
+for nearby ranges of a Xorb.
 
 ```zig
-try client.readRanges(&.{
-    .{ .id = shard_b, .start = expert_b_offset, .dest = expert_b },
-    .{ .id = shard_a, .start = expert_a_offset, .dest = expert_a },
+try client.downloadManyConcurrent(&.{
+    .{ .id = id_a, .writer = writer_a, .size = size_a },
+    .{ .id = id_b, .writer = writer_b },
 }, 4);
 ```
 
-## Share reads across callers
+The last argument limits concurrent batches. A value of one uses the ordered
+path. With more than one, duplicate IDs within each window of 4,096 outputs
+share a verified stream. `size` is an optional scheduling hint. The caller
+owns and flushes the writers.
 
-Keep one session per authorized store. Resolve paths to immutable file IDs in
-the application and pin an ID for each open handle. FUSE, NFS and prefetch
-workers can call the same session concurrently.
+For an in-memory destination, pass a `std.Io.Writer.fixed` over the buffer.
+Workers can decode directly into disjoint slices. Keep the buffer exclusive
+until the call returns. Discard its contents on failure, including bytes
+prefetched beyond the writer's logical end.
+
+## Read ranges
+
+For a single batch, use `client.readRanges(ranges, concurrency)`. For a filesystem
+daemon or concurrent prefetchers, share one session per authorized store.
+Pin an immutable file ID for each open handle.
 
 ```zig
 var reads = try client.downloadSession(gpa, .{
@@ -212,59 +150,57 @@ var reads = try client.downloadSession(gpa, .{
 });
 defer reads.deinit();
 
-try reads.read(id, offset, dst);
+try reads.read(id, offset, dest);
 try reads.readRanges(&.{
     .{ .id = id, .start = a, .dest = first },
     .{ .id = id, .start = b, .dest = second },
 });
 ```
 
-Clamp each range at EOF. Use disjoint destinations and thread-safe allocators.
-The session splits oversized reads and limits concurrent source calls and
-logical bytes in flight. Transport buffers, decoder scratch and caller memory
-are outside this limit. A single read uses preallocated scheduler slots.
-The I/O runtime may allocate task state. Batches can also allocate descriptors.
+Clamp requests at EOF. `read` and `readRanges` fill exactly the destination
+length. Use disjoint buffers, even for overlapping file ranges. Batches
+accept any order and merge overlapping or adjacent ranges of the same file.
+`Download.ByteRange` uses an inclusive last byte. Xorb chunk ranges use an
+exclusive end index.
 
-When a read overlaps one active fill, `read` and `readRanges` can start the
-missing prefix or suffix while waiting for the shared bytes. This uses a spare
-slot only when the entire extra interval fits the remaining byte budget.
-If the runtime cannot run another task, the caller finishes that interval
-after the shared fill. Manual scheduling through `next` leaves every source
-call to the caller.
+The session limits simultaneous source calls and logical bytes in flight.
+It splits oversized requests. Caller buffers, transport buffers, decoder
+scratch and task storage are separate. A single read uses preallocated slots.
+Batches can allocate descriptors.
 
-The producer writes directly into its destinations. Other requests can copy
-overlapping bytes after a successful fill. A canceled waiter can leave early.
-If the producer returns `error.Canceled`, waiting readers retry the missing
-bytes. Other errors propagate to the waiters. Finish all calls before releasing
-the session or its client. The session keeps no completed payloads. A later
-read fetches again unless the source provides a cache.
+Concurrent readers share overlapping bytes while a fill is active. A free
+slot can fetch a missing prefix or suffix within the byte budget. Waiters
+retry if the producer is canceled. Other errors propagate. Once all readers
+finish, only the underlying source or a cache can serve a later hit.
 
-For a custom backend, pass a `Download.Source` to `Download.init(gpa, io, source,
-options)`. The source writes an inclusive interval to a borrowed writer. To
-schedule the work yourself, initialize `Download.Request` with a sorted,
-contiguous run and call `reads.next(&request)`. Each operation exposes `id`,
-`range` and `writer`. Call `op.run()` to use the source, or fill the writer and
-call `op.complete()` or `op.fail(err)` exactly once. Completion consumes the
-operation even on a short fill. Dispatch outstanding work before calling
-`next` again, since it can wait for capacity or overlapping work. Join issued
-operations before releasing their buffers and descriptors.
+### Schedule requests yourself
 
-A range read has no whole-file hash check. For a verified cache fill, use
-`client.download`, `downloadManyConcurrent` or `client.createPack`. A mapped
-hit from `Pack.get` can go straight to the caller without passing through the
-session.
+Pass a `Download.Source` to `Download.init` to supply a backend. The source
+writes exactly one inclusive interval into a borrowed writer. To dispatch
+individual operations, use a sorted, gap-free run of ranges for one ID.
 
-When the destination is already in memory, pass a `std.Io.Writer.fixed` over
-it. Whole-file downloads can decode directly into the unused buffer, with
-workers filling disjoint slices and the caller advancing the writer in file
-order. Keep the buffer exclusive until the call returns. Discard its contents
-on error, including any prefetched bytes past the writer's end.
+```zig
+var request = try xet.Download.Request.init(ranges);
+while (try reads.next(&request)) |issued| {
+    var op = issued;
+    try op.run();
+}
+```
 
-## Share Xorb data between readers and fills
+This loop runs each operation immediately. A scheduler can instead fill
+`op.writer` and call `op.complete()` or `op.fail(err)` exactly once. Use
+`op.deinit()` to abandon an unstarted operation. Both `run` and `complete`
+consume it even on error.
 
-Attach a cache before starting any workers. Keep one per authorization scope.
-A hit can skip the network entirely, so the application must still authorize
-each open. Drop the cache when access changes.
+Dispatch each operation before asking for the next one. `next` can wait for
+capacity or another reader. A null result ends dispatch. Join all issued
+operations before releasing the ranges, buffers or session, including on error.
+
+## Cache decoded Xorbs
+
+Attach a cache before starting workers. Use the same I/O runtime for the cache
+and client. A hit can bypass the network, so authorize each open and isolate
+caches by authorization scope. Retire a cache when access changes.
 
 ```zig
 var cache = try xet.Cache.init(gpa, io, .{
@@ -275,8 +211,17 @@ defer cache.deinit();
 client.cache = &cache;
 defer client.cache = null;
 
+_ = try client.download(id, writer, .{});
+try writer.flush();
+```
+
+For a writer, `download` already sends cached slices as a vector. To hold
+the bytes for a reply, borrow them. A filesystem daemon can release the
+borrow when its last I/O completes.
+
+```zig
 const opts: xet.Client.DownloadOptions = .{
-    .range = .{ .start = offset, .end = offset + len - 1 },
+    .range = .{ .start = first_byte, .end = last_byte },
 };
 if (try client.borrow(id, opts)) |hit| {
     var read = hit;
@@ -285,74 +230,90 @@ if (try client.borrow(id, opts)) |hit| {
 } else {
     _ = try client.download(id, writer, opts);
 }
+try writer.flush();
 ```
 
-For a file or socket writer, call `client.download` directly. It already sends
-cached runs as a vector. Use `client.borrow` when a filesystem reply or other
-consumer needs to keep the bytes alive. Pass a nonempty inclusive range or
-omit it for the entire file. A single run needs no descriptor allocation.
-Multiple runs share one vector of immutable slices, without a contiguous copy.
+Keep `read` at a stable address after taking its vector. Release it exactly
+once, including on cancellation. A single run needs no descriptor allocation.
 
-Keep the `Cache.Read` in place once you take its vector. The slice descriptors
-are mutable for `writeVecAll`, which restores them after partial writes.
-Release exactly once **after** the last operation completes, including on
-cancellation. No cache lock is held during the write. Keep the cache at a
-stable address and use a thread-safe allocator.
+- `client.borrow` can fetch missing data. It returns null when the cache is
+  disabled or the plan needs streaming. A retry through `download` can fetch
+  a second plan. Prefer `download` directly for large streaming transfers.
+- `read.verified` is true for verified files and subranges borrowed from them.
+  A partial fill requires a reconstruction plan and cannot publish a verified
+  file entry. A whole-file check can reuse decoded runs across files.
+- For verified hits only, `cache.get` lends one contiguous slice and
+  `cache.borrow` can span runs. `cache.write` leaves the writer untouched on
+  a miss. `cache.getPrefix(ids, views)` stops at the first miss or multi-run
+  file. Provide at least one slot per ID and call `xet.Cache.View.releaseAll`
+  on the returned prefix.
+- `max_bytes` covers decoded data and frame offsets, including reservations.
+  `max_entries` limits runs and the number of terms in an admitted plan.
+  Metadata and worker scratch cost extra. Oversized plans or a fully pinned
+  cache can fall back to streaming. `cache.stats()` reports usage and hits.
+- `.retain = false` shares active fills and drops runs after the last release.
+  Leave `client.cache` null to disable the decoded cache. A `Download` session
+  can still share in-flight reads. Custom chunking bypasses the cache.
 
-`client.borrow` can fetch a plan and fill missing data. A newly fetched range
-has `read.verified == false`. A whole file or a hit on a verified file has
-`read.verified == true`. A disabled cache, empty output, custom chunking or
-insufficient capacity can return `null`. Retrying via `download` can fetch a
-second plan. Prefer `download` upfront for large streaming transfers.
+A custom backend can use `cache.borrowPlan` or `cache.tryConsume` with a
+`Download.File.Plan` and `Download.File.Opener`. A null result requests the
+ordinary streaming path. A successful borrow can outlive the plan.
 
-For verified cache hits only, `cache.get` lends one contiguous slice and
-`cache.borrow` spans runs. Both can join a pending fill. `cache.write`
-leaves the writer untouched on a miss. The cache indexes verified positions
-by file offset within each hash bucket. After pinning the first run, a vector
-lookup follows consecutive positions under one lock. Waiting for a pending
-fill temporarily releases the lock.
+## Read an immutable pack
 
-For a queue of small files, `cache.getPrefix(ids, views)` fills caller-provided
-slots up to the first miss or multi-run file. It returns the occupied slice.
-Call `xet.Cache.View.releaseAll(slice)` after the last consumer finishes.
-The lookup and release each take the cache lock once per group. Waiting
-for an in-flight fill temporarily releases the lock.
+Build a pack from one `xet.Pack.Entry` per distinct file ID. The client
+verifies the files and atomically replaces the named pack on success. Use
+one job for a serial fill. Each worker batches small files in a 64 KiB
+buffer and streams larger files.
 
-A whole-file fill publishes file slices after verifying the file ID. A partial
-read can reuse decoded data only through a reconstruction plan. Matching uses the
-Xorb hash and a covering chunk interval, even across files and URL changes.
-Each run has one inline file position. Shared and repeated runs can remember
-up to `max_entries` extra positions across the cache. Missing positions can
-still require a plan. Custom chunking strategies bypass
-the cache. Ordered batches can serve a prefix of verified single-run files
-from cache. Independent batches can also serve a cached suffix. Keeping the
-middle together lets a single grant cover nearby files even with cache hits
-between them. A requested chunk list still requires reconstruction.
+```zig
+try client.createPack(dir, "checkpoint.pack", entries, 4);
+```
 
-The cache reserves decoded data and frame offsets up front and evicts the
-least recently used idle runs. Consecutive terms covered by the same run
-count once against the byte budget. `max_entries` separately bounds the
-index and the number of terms in an admitted plan. Metadata, worker scratch,
-transport buffers and caller buffers are extra. Whole-file fills can use
-temporary hashes for repeated runs and large parallel transfers. A hash
-can be reused only at a canonical chunk boundary.
-Plans that exceed either limit or cannot evict enough idle data stream through
-the ordinary path. Set `.retain = false` for in-flight sharing only. Leave
-`client.cache` null to disable both. `cache.stats()` returns a snapshot of usage,
-pins that joined a fill, hits, evictions and capacity bypasses.
+Opening a pack checks the directory checksum. Payload bytes are trusted
+local data. Keep each generation immutable while readers use it.
 
-A custom backend can pass an `xet.Download.File.Plan` and
-`xet.Download.File.Opener` to `cache.borrowPlan` or `cache.tryConsume`.
-A null result requests the caller's normal streaming path and leaves the
-writer untouched. A successful borrow is independent of the plan's lifetime.
+For borrowed slices, keep a read-only mapping alive through the last use.
+`getMany` fills results in request order. Missing IDs produce null.
+
+```zig
+const pack = try xet.Pack.open(mapped_bytes);
+const bytes = try pack.get(id) orelse return error.CacheMiss;
+try writer.writeAll(bytes);
+```
+
+For positional reads, open the file once and cap the directory allocation.
+The caller owns the file handle. The optional fallback serves missing IDs
+in the same authorization scope. A short local read fails.
+
+```zig
+var local = try xet.Pack.File.init(gpa, io, file, .limited(64 << 20));
+defer local.deinit(gpa);
+local.fallback = client.source();
+
+var reads = try xet.Download.init(gpa, io, local.source(), .{});
+defer reads.deinit();
+try reads.read(id, offset, dest);
+```
+
+To schedule storage yourself, `local.index.get(id)` and `getMany` resolve
+64-bit offsets and byte lengths. For a caller-owned index, read
+`Pack.Index.header_size` bytes. Use `Pack.Index.byteLen(header, file_size)`
+to size the prefix from offset zero. Keep that prefix alive while using
+`Pack.Index.open(prefix, file_size)`.
+
+To build a pack from a custom source, use
+`xet.Pack.create(gpa, io, dir, name, entries, source, jobs)`. The source's
+public `downloadMany` method receives `[]const xet.Download.Output`. It
+must verify each file ID and finish using all writers before returning.
+Calls can overlap across jobs. The pack checks the byte counts.
 
 ## Keep a chunk manifest
 
-Pass a caller-owned list to record one entry per chunk, including reused
-chunks. Whole-file downloads accept the same list through `.chunks`, both in
-`xet.Client.download` and in each `xet.Client.Output`. The same slice of
-`xet.hash.Node` works with `xet.Download.File.init` and `xet.Upload.Run`. Keep the
-Xorb placements separately when you need to reuse runs on upload.
+Upload and whole-file download options accept a caller-owned `.chunks` list.
+Use the same allocator as the transfer. Here `gpa` is the client allocator
+and `saveManifest` is an application callback. Discard newly appended entries
+on failure and clear the list between files.
 
 ```zig
 var chunks: std.ArrayList(xet.hash.Node) = .empty;
@@ -365,13 +326,17 @@ const file = try client.upload(reader, .{
 try saveManifest(file.file_hash, chunks.items);
 ```
 
-Set `.sha256 = false` when the destination only needs the Xet ID. Reuse the
-list's capacity between files with `clearRetainingCapacity()`. To scan local data
-without a connection, use `xet.chunker.Chunker` and `xet.chunker.Iterator`.
+Set `.sha256 = false` when the destination needs only the Xet ID. Requesting
+chunk hashes on download requires reconstruction even on a verified file hit.
+Keep Xorb placements separately for upload reuse. A normal HTTP reconstruction
+does not include the expected chunk hashes. For offline scans, use
+`xet.chunker.Chunker` or `xet.chunker.Iterator`.
 
-## Stream to a custom store
+## Write to a custom store
 
-Use a bounded window when the store can accept concurrent Xorb writes.
+Implement `xet.Store.put_fn` for Xorbs and shards. The object bytes are
+borrowed for the duration of the call. A bounded session can overlap
+storage writes with ingestion.
 
 ```zig
 var upload = try xet.Upload.initConcurrent(gpa, io, destination, 2);
@@ -381,25 +346,17 @@ for (readers, 0..) |reader, i| _ = try upload.addFile(i, reader, .{});
 try upload.finish();
 ```
 
-One producer feeds the session. The allocator and store must be thread-safe.
-Keep the session at a stable address. The window limits outstanding Xorb writes
-in addition to the Xorb being packed. File plans, the chunk index and the read
-buffer use separate memory. Writes can complete out of order. `finish()` and
-`flushBatch()` wait for them before publishing a shard. A failure can leave
-unreferenced Xorbs at the destination.
+The window limits outstanding Xorb writes in addition to the open Xorb.
+Writes may finish out of order. `finish` and `flushBatch` wait for them before
+publishing shards. A failure can leave unreferenced Xorbs at the destination.
+Set `upload.external_source` before adding files to supply a deduplication index.
 
-Set `upload.external_source` before adding files to supply a dedup index. An
-optional `may_contain_fn` can rule out a first chunk cheaply. Return true
-whenever unsure so the library keeps looking ahead for a matching run.
+### Reuse existing chunks and dispatch writes
 
-For caller-managed scheduling or reference notifications use `Upload.init`.
-Only this mode exposes work through `next()` and `pending()`.
-
-## Reuse data from a previous snapshot
-
-If a trusted snapshot or change journal proves a whole file unchanged, carry its
-file ID forward. For a partially changed file, append known runs from the
-destination's chunk index and write bytes only into the gaps.
+If a trusted snapshot proves a file unchanged, carry its ID forward. For a
+partial edit, reuse runs from Xorbs already at the destination. Both HTTP
+and custom upload files support `reuse`. This example uses a custom store
+and dispatches the resulting operations on the caller's thread.
 
 ```zig
 var upload = xet.Upload.init(gpa, destination, .{ .compute = io });
@@ -408,7 +365,7 @@ defer upload.deinit();
 var file: xet.Upload.File = undefined;
 try upload.beginFile(&file, file_index, .{});
 defer file.deinit();
-try file.reuse(prefix); // xet.Upload.Run
+try file.reuse(prefix);
 try file.write(changed_bytes);
 try file.reuse(suffix);
 const result = try file.finish();
@@ -424,78 +381,85 @@ try upload.finish();
 return result.file_hash;
 ```
 
-A run carries a stored Xorb hash, a starting chunk index and a borrowed slice of
-`xet.hash.Node`. The caller proves the destination still holds that Xorb and that
-the nodes describe its chunks. Splices must fall on chunk boundaries of the new
-file, and after an insertion or deletion the chunker must resynchronize before a
-suffix is reused. Reuse still computes the Xet file ID and segment checks, but
-skips the optional whole-file SHA-256.
+A `xet.Upload.Run` names a Xorb, its starting chunk and the matching nodes.
+Splice only at chunk boundaries of the new file. After an insertion or deletion,
+wait for the chunker to resynchronize before reusing a suffix. Direct reuse
+computes the Xet ID and segment checks but omits the optional SHA-256.
 
-Use `manifest.runs()` to iterate the original Xorb placements in file order.
-Each `next()` returns an `xet.Upload.Run` that borrows the manifest's chunks.
-Both upload backends accept these runs through `file.reuse` when the destination
-has the data. A normal HTTP reconstruction alone lacks the chunk hashes needed
-to build a manifest.
+One producer owns planning and `next`. For large inputs, drain `next` during
+ingestion as well as after `close` to bound queued memory. Keep each operation
+alive until its write completes. Call `complete` on success or `deinit` to
+abandon it and prevent publication. Reference operations need no write.
+Set `.report_references = false` to skip them. With manual dispatch, drain
+and retry if `flushBatch` returns `error.PendingOperations`.
 
-One thread owns each `Upload` planner and its open file. Drain `upload.next()`
-during ingestion, call `upload.close()` to queue the final Xorb, then drain
-again. Keep each issued operation alive until its storage write completes and
-release it with `op.complete()` or `op.deinit()`. Reference operations only need
-`op.complete()`, since the destination already holds that Xorb. Publish with
-`flushBatch()` or `finish()` after draining.
+## Restore from a shard
 
-## Restore files from a snapshot
-
-Open one index per shard, then plan and dispatch each file. The index borrows the
-immutable shard bytes and can be shared by workers.
+Build one index over immutable shard bytes. Each plan owns its metadata
+and can outlive the index. `manifest.runs()` yields borrowed `xet.Upload.Run`
+values in file order. A restore cursor uses an optional `Download.File.Base`
+to find chunks already present locally.
 
 ```zig
 const index = try xet.Manifest.Index.init(shard_bytes);
+var manifest = try index.plan(gpa, id);
+defer manifest.deinit(gpa);
 
-for (file_ids) |id| {
-    var target = try index.plan(gpa, id);
-    defer target.deinit(gpa);
-
-    var cursor = try target.cursor(gpa, base);
-    defer cursor.deinit();
-    // Dispatch operations from cursor.next() to the storage backend.
+var cursor = try manifest.cursor(gpa, base);
+defer cursor.deinit();
+while (try cursor.next()) |issued| {
+    var op = issued;
+    defer op.deinit();
+    switch (op) {
+        .copy => |copy| try copy.write(try localBytes(copy.source), writer),
+        .fetch => |*fetch| _ = try fetch.write(gpa, opener, writer),
+    }
 }
+try writer.flush();
 ```
 
-`base` is an optional `xet.Download.File.Base` that finds chunks already present
-locally, so they are copied instead of fetched. Pass `null` to fetch every chunk.
-Each operation is either a `copy`, which checks the bytes against the expected
-chunk, or a `fetch`, which decodes one run from a Xorb.
+Here `localBytes` reads the application's base match. `copy.write` checks its
+size and hash. Preserve local data needed by later copies when updating in
+place. Pass `null` as the base to fetch every chunk.
 
-Set `cursor.resolver` to choose where terms are read from, for example frames
-the caller can fetch itself. The callback returns a location for a term, or
-`null` to use the plan's locations. `xet.Download.File.Frames` parses a stored
-object's frame table and produces the byte range for a term:
+Shard plans identify Xorbs by hash and have empty URLs. Supply an opener
+that understands those hashes, or set `cursor.resolver` to provide locations
+for missing runs. Returning null selects the plan location. A resolved URL
+must remain valid through the fetch. `Download.File.Frames.range` converts a
+half-open chunk range into an inclusive byte range in the encoded object.
+
+## Choose where work runs
+
+The application owns the allocator and I/O runtime. Use thread-safe allocators
+and callbacks for concurrent work. Configure clients and sessions before
+starting workers. Keep borrowed objects at stable addresses until all users
+finish, then release them in reverse order.
+
+By default, the client's transport runtime also schedules parallel hashing.
+To use a separate compute pool, set `compute` before the first transfer.
 
 ```zig
-const Stored = struct {
-    frames: xet.Download.File.Frames,
-    url: []const u8,
+var cpu: std.Io.Threaded = .init(gpa, .{ .async_limit = .limited(4) });
+defer cpu.deinit();
+client.compute = cpu.io();
+defer client.compute = null;
 
-    fn locate(ctx: *anyopaque, term: xet.Download.File.Term) !?xet.Download.File.Location {
-        const self: *const Stored = @ptrCast(@alignCast(ctx));
-        if (!xet.hash.eql(self.frames.hash, term.hash)) return null;
-        return .{
-            .hash = term.hash,
-            .range = term.range,
-            .url = self.url,
-            .byte_range = try self.frames.range(term.range.start, term.range.end),
-        };
-    }
-};
+_ = try client.download(id, writer, .{});
+try writer.flush();
 ```
+
+For a custom store, set `upload.compute` after `Upload.initConcurrent` or pass
+`.compute` to `Upload.init`. This leaves storage scheduling with its original
+runtime. `std.Io.async` may execute inline. Joining a threaded job can block
+the caller. Keep blocking work off a latency-sensitive event loop.
 
 ## Development
 
 ```sh
+zig build test
 zig build test -Doptimize=ReleaseSafe
 zig fmt --check src tests bench build.zig
 zig build docs
 ```
 
-Benchmarks live in [`bench/README.md`](bench/README.md).
+See the [benchmarks](bench/README.md) for snapshot, range and checkpoint tests.

@@ -1,12 +1,12 @@
-/// Smallest canonical chunk size in bytes
+/// Minimum size for an interior canonical chunk. The final chunk can be shorter.
 pub const min_chunk_size = 8 * 1024;
 /// Largest canonical chunk size in bytes
 pub const max_chunk_size = 128 * 1024;
-/// Size at which a Xorb is finished during an upload
+/// Default target for decoded Xorb bytes during upload.
 pub const target_xorb_size = 8 * 1024 * 1024;
-/// Largest Xorb the wire format allows
+/// Maximum decoded size of one Xorb in bytes.
 pub const max_xorb_size = 64 * 1024 * 1024;
-/// Most chunks one Xorb can hold
+/// Maximum number of chunks in a Xorb.
 pub const max_xorb_chunks = 8 * 1024;
 /// Bits of the rolling hash that must be zero at a chunk boundary
 pub const gear_mask: u64 = 0xffff000000000000;

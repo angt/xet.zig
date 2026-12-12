@@ -1,5 +1,4 @@
-//! MDB shard V2 files: recon records and lookup tables
-//! A shard maps file IDs to the Xorbs and chunks that rebuild them
+//! MDB v2 shards map file IDs to ordered Xorb ranges and their chunk metadata.
 
 const std = @import("std");
 const hashing = @import("hash.zig");
@@ -35,7 +34,7 @@ pub const Segment = struct {
     chunk_index_end: u32,
 };
 
-/// One file record: its ID and the segments that rebuild it
+/// A file ID and the segments needed to reconstruct it.
 pub const File = struct {
     /// File ID
     hash: hashing.Hash,
@@ -62,7 +61,7 @@ pub const File = struct {
     }
 };
 
-/// One Xorb record: its ID, size and chunk list
+/// A Xorb ID, size and chunk list.
 pub const Xorb = struct {
     /// Object hash
     hash: hashing.Hash,
@@ -230,8 +229,8 @@ fn chunkLess(_: void, a: ChunkLocation, b: ChunkLocation) bool {
     return a.prefix() < b.prefix();
 }
 
-/// Encodes a complete shard
-/// Sorts the inputs so the same records always produce the same bytes
+/// Encodes a shard in deterministic order. Sorts private copies of the input slices.
+/// The caller owns the returned bytes.
 pub fn serialize(
     allocator: std.mem.Allocator,
     files_input: []const File,
@@ -245,7 +244,8 @@ pub fn serialize(
     return serializePrepared(allocator, files, xorbs);
 }
 
-/// Checks and sorts borrowed records in place and returns the distinct Xorbs
+/// Validates records, sorts both slices in place and returns the distinct prefix of
+/// `xorbs`.
 pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
     for (files) |file| try file.validate();
     std.mem.sort(File, files, {}, fileLess);
@@ -380,8 +380,8 @@ pub const Footer = struct {
     footer_offset: usize,
 };
 
-/// Reads records and lookups from shard bytes the caller owns
-/// Keep the bytes alive and unchanged while the reader is in use
+/// Borrows immutable shard bytes. Keep them alive for the reader, its iterators and
+/// any record views. Use `decode` to make an owned copy.
 pub const Reader = struct {
     /// The complete shard
     data: []const u8,

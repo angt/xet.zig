@@ -5,13 +5,13 @@ const Allocator = std.mem.Allocator;
 const A = std.atomic.Value(usize);
 const Self = @This();
 
-/// Allocator that really serves the memory
+/// Allocator used for the measured allocations.
 child: Allocator,
 /// Successful allocator calls
 calls: A = .init(0),
 /// Bytes that are allocated right now
 live: A = .init(0),
-/// Most bytes that were allocated at once
+/// Peak live bytes tracked by this allocator.
 peak: A = .init(0),
 
 /// Returns this counter as an allocator

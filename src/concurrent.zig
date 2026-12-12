@@ -1,5 +1,5 @@
-//! Bounded concurrent transfers built on `std.Io.Select`
-//! Uploads, downloads and whole-file checks run a small window of tasks at once
+//! Bounded transfers with `std.Io.Select`. Transport tasks stay on the transfer
+//! runtime. Verification can use a separate compute runtime.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -32,13 +32,12 @@ pub fn runWorkers(a: std.mem.Allocator, io: std.Io, count: usize, comptime worke
     for (0..count) |_| try (try jobs.await()).done;
 }
 
-/// Store wrapper that sends up to `window` Xorbs at once
-/// Shards wait for the outstanding Xorbs and then go out in order
-/// Needs a thread-safe allocator and a thread-safe downstream store
+/// Queues up to `window` Xorb writes. Shards wait for preceding writes. The allocator
+/// and downstream store must support concurrent use.
 pub const UploadStore = struct {
     /// Allocator for the task pool and the staged copies
     allocator: std.mem.Allocator,
-    /// Io used to run the tasks
+    /// Runtime for storage writes.
     io: std.Io,
     /// Store that receives every object
     downstream: storage.Store,
@@ -82,7 +81,8 @@ pub const UploadStore = struct {
         };
     }
 
-    /// Wait for nothing and release the staged buffers and the pool
+    /// Cancels outstanding work and waits for it to stop before releasing the buffers.
+    /// Call `finish` first to observe write failures.
     pub fn deinit(self: *UploadStore) void {
         self.select.cancelDiscard();
         for (self.pool) |*task| task.releaseBuffer(self.allocator);
@@ -100,7 +100,9 @@ pub const UploadStore = struct {
         return self.enqueue(object, null);
     }
 
-    /// Borrows the bytes when owner is null and takes ownership on success otherwise
+    /// With no owner, copies Xorb bytes before queuing. With an owner, takes the bytes
+    /// on success and eventually frees them through that allocator. Shards are written
+    /// synchronously after pending Xorbs finish.
     pub fn enqueue(self: *UploadStore, object: storage.Object, owner: ?std.mem.Allocator) !void {
         if (object.kind == .shard) {
             try self.finish();
@@ -187,15 +189,16 @@ pub const ConsumeOptions = struct {
     compute: ?std.Io = null,
     /// Terms fetched at once
     window: usize = 4,
-    /// Bounds prefetch by `window * max_term_size`, larger terms stream serially
+    /// Bounds prefetched term data by `window * max_term_size`. Larger terms stream
+    /// serially.
     max_term_size: usize = constants.max_xorb_size,
     /// Caller chunk boundaries used for the whole-file check
     strategy: ?chunker.Strategy = null,
     chunks: ?*std.ArrayList(hashing.Node) = null,
 };
 
-/// Decodes prefetched terms into `sink` and returns the bytes written
-/// Output keeps file order even when terms finish out of order
+/// Decodes prefetched terms in file order and returns the byte count, even when
+/// requests finish out of order.
 pub fn consume(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -207,8 +210,8 @@ pub fn consume(
     return consumePass(allocator, io, plan, opener, sink, opts, false);
 }
 
-/// Decodes and verifies one whole file from immutable storage
-/// Uses the canonical chunk boundaries, so the file ID check needs no strategy
+/// Decodes a whole file from immutable storage and verifies its ID with canonical
+/// chunk boundaries.
 pub fn consumeFile(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -719,8 +722,7 @@ const Context = struct {
 };
 
 const TermTask = struct {
-    /// One term being fetched or decoded by a worker
-    /// State shared by every task of one pass
+    /// Shared state for this reconstruction pass.
     context: *Context,
     /// Index of the term in the plan
     index: usize = undefined,

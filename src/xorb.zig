@@ -1,5 +1,5 @@
-//! Xorb objects: chunk streams with a V1 footer that describes every chunk
-//! A Xorb packs many chunks, optionally compressed, into one uploaded object
+//! A Xorb stores a sequence of independently encoded chunks. A complete object also
+//! carries a v1 footer with hashes and frame boundaries.
 
 const std = @import("std");
 const chunker = @import("chunker.zig");
@@ -9,7 +9,7 @@ const lz4 = @import("lz4.zig");
 const shard = @import("shard.zig");
 const stream = @import("stream.zig");
 
-/// Compression applied to one chunk
+/// Encoding of an individual chunk.
 pub const Compression = enum(u8) {
     /// Stored as is
     none = 0,
@@ -35,7 +35,7 @@ pub const Serialized = struct {
     hash: hashing.Hash,
     /// Total decoded size of every chunk
     raw_size: u64,
-    /// Per-chunk byte ranges used by shard records
+    /// Decoded chunk offsets and sizes for shard records.
     chunks: []shard.Chunk,
     /// Per-chunk hash and size used for Merkle roots
     nodes: []hashing.Node,
@@ -145,14 +145,13 @@ fn footerLength(chunk_count: usize) u32 {
     return @intCast(92 + 40 * chunk_count);
 }
 
-/// Builds one Xorb from chunks that arrive one at a time
-/// Borrows chunk data only during `add`
+/// Builds one Xorb incrementally. Each `add` borrows the input only for that call.
 pub const Serializer = struct {
     /// Compression applied to every chunk
     compression: Compression,
     /// The encoded chunk stream
     output: std.ArrayList(u8) = .empty,
-    /// Per-chunk byte ranges
+    /// Decoded chunk offsets and sizes for shard records.
     chunks: std.ArrayList(shard.Chunk) = .empty,
     /// End offset of each encoded chunk
     packed_boundaries: std.ArrayList(u32) = .empty,
@@ -178,8 +177,9 @@ pub const Serializer = struct {
         self.* = undefined;
     }
 
-    /// Encodes one chunk
-    /// Returns `error.InvalidChunkSize` when the chunk or the whole object is too large
+    /// Encodes one nonempty chunk using the supplied hash. Returns
+    /// `error.InvalidChunkSize` for a size violation or `error.InvalidRange` for too
+    /// many chunks.
     pub fn add(self: *Serializer, allocator: std.mem.Allocator, chunk: Chunk) !void {
         if (self.chunks.items.len == constants.max_xorb_chunks) return error.InvalidRange;
         if (chunk.data.len == 0 or chunk.data.len > constants.max_chunk_size)
@@ -213,8 +213,8 @@ pub const Serializer = struct {
         self.raw_size = raw_size;
     }
 
-    /// Writes the footer and returns the finished object
-    /// Clears the builder so it can start another Xorb
+    /// Appends the footer and transfers the serialized object to the caller. The
+    /// serializer can be reused.
     pub fn finish(self: *Serializer, allocator: std.mem.Allocator) !Serialized {
         const chunk_count = self.chunks.items.len;
         if (chunk_count == 0) return error.InvalidRange;
@@ -276,8 +276,8 @@ pub fn serialize(
     return serializer.finish(allocator);
 }
 
-/// Frame table borrowed from a V1 footer
-/// Chunk indices are half-open and `range` returns inclusive byte offsets
+/// A frame table that borrows a v1 footer. Parsing the table alone does not verify the
+/// payload.
 pub const Frames = struct {
     /// Object hash from the footer
     hash: hashing.Hash,
@@ -293,9 +293,8 @@ pub const Frames = struct {
         return initTail(object, object.len);
     }
 
-    /// Reads the frame table from the end of an object
-    /// `input` must include the whole footer and its four-byte trailer
-    /// Keep it alive and unchanged while the table is in use
+    /// Parses the tail of an object of known size. Include the whole footer and
+    /// four-byte trailer. Keep the bytes immutable for the lifetime of the table.
     pub fn initTail(input: []const u8, object_size: u64) !Frames {
         if (input.len > object_size or input.len < 4 + 60) return error.InvalidXorb;
         const info_length = std.mem.readInt(u32, input[input.len - 4 ..][0..4], .little);
@@ -330,7 +329,8 @@ pub const Frames = struct {
         return .{ .body_length = body_length, .chunk_count = count, .hash = hash, .ends = boundaries };
     }
 
-    /// Returns the object bytes that hold chunks `first` to `end`
+    /// Converts the half-open chunk range `[first, end)` to an inclusive byte range in
+    /// the encoded Xorb.
     pub fn range(self: Frames, first: u32, end: u32) !stream.ByteRange {
         if (first >= end or end > self.chunk_count) return error.InvalidRange;
         return .{
@@ -468,8 +468,7 @@ fn discardExact(source: *std.Io.Reader, count: usize) !void {
     };
 }
 
-/// Decodes chunks `start` to `end` into `sink` and returns the bytes written
-/// Keeps one compressed and one decoded chunk in memory at a time
+/// Decodes `[start, end)` one frame at a time and returns the decoded byte count.
 pub fn decodeStream(
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
@@ -480,7 +479,8 @@ pub fn decodeStream(
     return decodeStreamSized(allocator, source, start, end, null, sink);
 }
 
-/// Decodes chunks `start` to `end`, checking each size against `expected`
+/// Decodes `[start, end)` and checks chunk sizes when `expected` is present. Hash
+/// checks belong to the caller.
 pub fn decodeStreamSized(
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
@@ -492,8 +492,8 @@ pub fn decodeStreamSized(
     return decodeFrames(allocator, source, start, end, expected, sink, null);
 }
 
-/// Decodes chunks `start` to `end` into `sink` and returns the bytes written
-/// Checks optional expected sizes and records optional cumulative decoded frame ends
+/// Decodes `[start, end)` and returns the decoded byte count. If supplied, `expected`
+/// checks frame sizes and `ends` receives the cumulative decoded end of each frame.
 pub fn decodeFrames(
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,

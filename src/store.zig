@@ -1,5 +1,5 @@
-//! Storage independent packaging and publishing
-//! Xorbs are handed to a `Store`, and a shard records where every file's chunks live
+//! Packs chunks into Xorbs and records their locations in shards. The application
+//! supplies the destination for both object types.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -29,21 +29,21 @@ pub const Object = struct {
     raw_size: u64,
 };
 
-/// Destination for Xorbs and shards
-/// The application decides where the bytes go
+/// Receives Xorbs and shards. Keep the callback context alive through the last write.
 pub const Store = struct {
     /// One object handed to a `Store`
     pub const Item = Object;
 
-    /// Caller state passed to `put_fn`
+    /// State shared by the storage callbacks.
     context: *anyopaque,
+    /// Stores an object synchronously. Copy any bytes needed after the call returns.
     put_fn: *const fn (context: *anyopaque, object: Object) anyerror!void,
-    /// Accepts a finished Xorb when its bytes can be transferred
-    /// On success the store frees object.data with allocator. On error the caller owns it
+    /// Optional ownership transfer for a completed Xorb. On success the store must
+    /// free `object.data` with the supplied allocator. On error the caller keeps
+    /// ownership.
     take_fn: ?*const fn (context: *anyopaque, object: Object, allocator: std.mem.Allocator) anyerror!void = null,
 
-    /// Stores one object
-    /// `object.data` is borrowed for this call only
+    /// Calls `put_fn` with `object.data` borrowed for this call only.
     pub fn put(self: Store, object: Object) !void {
         return self.put_fn(self.context, object);
     }
@@ -53,21 +53,21 @@ pub const Store = struct {
 pub const PackOptions = struct {
     /// Include the optional whole-file SHA-256 in shard metadata
     sha256: bool = true,
-    /// Append chunk hashes and sizes in file order using the transfer allocator
-    /// The caller owns the list and discards appended entries if the file fails
-    /// Slices passed to reuse must be independent of this list
+    /// Append nodes in file order using the transfer allocator. Discard newly appended
+    /// entries if the file fails. Keep any nodes passed to `reuse` separate from this
+    /// list.
     chunks: ?*std.ArrayList(hashing.Node) = null,
     /// Compression applied to every chunk
     compression: xorb.Compression = .lz4,
-    /// Size at which a Xorb is finished
+    /// Target decoded bytes per Xorb. A single chunk can exceed this target.
     max_xorb_size: u64 = constants.target_xorb_size,
-    /// Most chunks one Xorb can hold
+    /// Maximum chunks per Xorb.
     max_xorb_chunks: u32 = constants.max_xorb_chunks,
     /// Caller chunk boundaries, or null for the canonical boundaries
     strategy: ?chunker.Strategy = null,
 
-    /// Checks the limits
-    /// Returns `error.InvalidOptions` when a limit is zero or out of range
+    /// Checks the limits.
+    /// Returns `error.InvalidOptions` when a limit is zero or out of range.
     pub fn validate(self: PackOptions) !void {
         if (self.max_xorb_size == 0 or self.max_xorb_size > constants.max_xorb_size or
             self.max_xorb_chunks == 0 or self.max_xorb_chunks > constants.max_xorb_chunks)
@@ -75,8 +75,8 @@ pub const PackOptions = struct {
     }
 };
 
-/// Returns a store that drops Xorbs and rejects shards
-/// Useful when a listener takes over storage
+/// Returns a store that drops Xorbs and rejects shards.
+/// Useful when a listener takes over storage.
 pub fn noStore() Store {
     return .{ .context = undefined, .put_fn = discard };
 }
@@ -85,8 +85,8 @@ fn discard(_: *anyopaque, object: Object) !void {
     if (object.kind == .shard) return error.InvalidOperation;
 }
 
-/// Called with every Xorb this writer closes
-/// Segments with a placeholder hash can resolve once the hash is known
+/// Called with every Xorb this writer closes.
+/// Segments with a placeholder hash can resolve once the hash is known.
 pub const NewXorbListener = struct {
     /// Caller state passed to `callback`
     context: *anyopaque,
@@ -127,10 +127,10 @@ pub const FlushListener = struct {
 pub const OperationListener = struct {
     /// Caller state passed to `callback`
     context: *anyopaque,
-    /// Returning `.retain` for a store transfers its bytes to the listener
-    /// The listener then frees `item.data` with the supplied allocator
-    /// On `.release` or error the writer frees the bytes
-    /// Reference nodes stay borrowed and their disposition is ignored
+    /// Returning `.retain` for a store transfers its bytes to the listener.
+    /// The listener then frees `item.data` with the supplied allocator.
+    /// On `.release` or error the writer frees the bytes.
+    /// Reference nodes stay borrowed and their disposition is ignored.
     callback: *const fn (
         context: *anyopaque,
         operation: Operation,
@@ -234,14 +234,15 @@ pub const XorbWriter = struct {
         };
     }
 
-    /// Remembers the state a later rollback returns to
-    /// Returns `error.ActivePublisher` while a file owns the Xorb
+    /// Remembers the state a later rollback returns to.
+    /// Returns `error.ActivePublisher` while a file owns the Xorb.
     pub fn mark(self: *XorbWriter) !void {
         try self.requireIdle();
         self.advanceFloor();
     }
 
-    /// Accepts one file's plan: moves the floor past its chunks and spends its claim
+    /// Commits the file's chunks as the new rollback point and releases the
+    /// publisher's claim.
     fn acceptPlan(self: *XorbWriter, gen: u64) void {
         if (self.active_publisher != gen) return;
         self.advanceFloor();
@@ -254,21 +255,21 @@ pub const XorbWriter = struct {
         self.carries_committed = false;
     }
 
-    /// Drops the abandoned file's chunks and its new Xorb metadata
-    /// Returns `error.ActivePublisher` while a file owns the Xorb
+    /// Drops the abandoned file's chunks and its new Xorb metadata.
+    /// Returns `error.ActivePublisher` while a file owns the Xorb.
     pub fn rollback(self: *XorbWriter) !void {
         try self.requireIdle();
         self.rollbackWith(false);
     }
 
-    /// Drops the abandoned file's chunks but keeps stored Xorbs reusable
-    /// Returns `error.ActivePublisher` while a file owns the Xorb
+    /// Drops the abandoned file's chunks but keeps stored Xorbs reusable.
+    /// Returns `error.ActivePublisher` while a file owns the Xorb.
     pub fn discardBuffered(self: *XorbWriter) !void {
         try self.requireIdle();
         self.rollbackWith(true);
     }
 
-    /// Owner cleanup for the claiming file, so it also spends that claim
+    /// Rolls back the active publisher and releases its claim.
     fn rollbackOwned(self: *XorbWriter, gen: u64, keep_stored: bool) void {
         if (self.active_publisher) |active| {
             if (active != gen) return;
@@ -302,8 +303,8 @@ pub const XorbWriter = struct {
         if (self.active_publisher != null) return error.ActivePublisher;
     }
 
-    /// Encodes one chunk into the open Xorb
-    /// Returns `error.ActivePublisher` while a file owns the Xorb
+    /// Encodes one chunk into the open Xorb.
+    /// Returns `error.ActivePublisher` while a file owns the Xorb.
     pub fn add(self: *XorbWriter, chunk: chunker.Chunk) !void {
         try self.requireIdle();
         return self.addActive(chunk);
@@ -318,8 +319,8 @@ pub const XorbWriter = struct {
         entry.value_ptr.* = index;
     }
 
-    /// Closes the open Xorb and returns its hash
-    /// Returns `error.ActivePublisher` while a file owns the Xorb
+    /// Closes the open Xorb and returns its hash.
+    /// Returns `error.ActivePublisher` while a file owns the Xorb.
     pub fn flush(self: *XorbWriter) !hashing.Hash {
         try self.requireIdle();
         return self.flushActive();
@@ -409,15 +410,15 @@ pub const XorbWriter = struct {
         return self.op_listener_gen;
     }
 
-    /// Removes the observer installed under `gen`
-    /// A stale file cannot disconnect the listener a newer file installed
+    /// Removes the observer installed under `gen`.
+    /// A stale file cannot disconnect the listener a newer file installed.
     pub fn releaseOperationListener(self: *XorbWriter, gen: u64) void {
         if (self.op_listener_gen != gen) return;
         self.op_listener = null;
     }
 
-    /// Interleaved publishers would describe overlapping ranges of one Xorb
-    /// The checkpoint keeps an abandoned file from reaching past its start
+    /// Interleaved publishers would describe overlapping ranges of one Xorb.
+    /// The checkpoint keeps an abandoned file from reaching past its start.
     fn claimPublisher(self: *XorbWriter) !u64 {
         if (self.active_publisher != null) return error.ActivePublisher;
         self.publisher_gen +%= 1;
@@ -426,14 +427,14 @@ pub const XorbWriter = struct {
         return self.publisher_gen;
     }
 
-    /// A spent token cannot release the claim a later publisher owns
+    /// A stale token cannot release a newer publisher's claim.
     fn releasePublisher(self: *XorbWriter, gen: u64) void {
         if (self.active_publisher != gen) return;
         self.active_publisher = null;
     }
 
-    /// Hands over the stored Xorb metadata and returns the list
-    /// Returns `error.ActivePublisher` while a file owns the Xorb
+    /// Hands over the stored Xorb metadata and returns the list.
+    /// Returns `error.ActivePublisher` while a file owns the Xorb.
     pub fn takeXorbs(self: *XorbWriter) ![]shard.Xorb {
         try self.requireIdle();
         const owned = try self.xorbs.toOwnedSlice(self.allocator);
@@ -445,19 +446,19 @@ pub const XorbWriter = struct {
 
 /// Limits, compression and listeners for one file publisher
 pub const PublisherOptions = struct {
-    /// Io used for parallel hashing of large writes
+    /// Optional runtime for parallel chunking and hashing.
     io: ?std.Io = null,
     /// Include the optional whole-file SHA-256 in shard metadata
     sha256: bool = true,
-    /// Append chunk hashes and sizes in file order using the transfer allocator
-    /// The caller owns the list and discards appended entries if the file fails
-    /// Slices passed to reuse must be independent of this list
+    /// Append nodes in file order using the transfer allocator. Discard newly appended
+    /// entries if the file fails. Keep any nodes passed to `reuse` separate from this
+    /// list.
     chunks: ?*std.ArrayList(hashing.Node) = null,
     /// Compression applied to every chunk
     compression: xorb.Compression = .lz4,
-    /// Size at which a Xorb is finished
+    /// Target decoded bytes per Xorb. A single chunk can exceed this target.
     max_xorb_size: u64 = constants.target_xorb_size,
-    /// Most chunks one Xorb can hold
+    /// Maximum chunks per Xorb.
     max_xorb_chunks: u32 = constants.max_xorb_chunks,
     /// Caller chunk boundaries, or null for the canonical boundaries
     strategy: ?chunker.Strategy = null,
@@ -470,7 +471,8 @@ pub const PublisherOptions = struct {
     /// Writer shared across publishers instead of one Xorb per file
     xorb_writer: ?*XorbWriter = null,
 
-    /// Copies the packing limits and compression
+    /// Copies packing options without installing a writer, callbacks or a compute
+    /// runtime.
     pub fn fromPack(opts: PackOptions) PublisherOptions {
         return .{
             .chunks = opts.chunks,
@@ -512,8 +514,8 @@ pub const Package = struct {
     }
 };
 
-/// Packs one complete file into Xorbs and a shard
-/// An empty input produces only a shard
+/// Packs one complete file into Xorbs and a shard.
+/// An empty input produces only a shard.
 pub fn pack(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -736,17 +738,17 @@ fn freeDecodedFile(allocator: std.mem.Allocator, file: shard.File) void {
     allocator.free(file.verification);
 }
 
-/// What publishing one file reports
+/// File metadata computed during packing. Publication may still be pending.
 pub const PublishResult = struct {
     /// File ID
     file_hash: hashing.Hash,
     /// File size in bytes
     size: u64,
-    /// Number of segments in the file
+    /// Segment count. Several segments can refer to the same Xorb.
     xorb_count: u64,
 };
 
-/// Owned recon metadata for one file, ready to publish
+/// Owned reconstruction metadata for one file, ready to publish.
 pub const Plan = struct {
     /// Writer that still holds the open Xorb the segments may name
     origin: ?*const XorbWriter = null,
@@ -784,8 +786,8 @@ pub const Plan = struct {
         };
     }
 
-    /// Publishes the plan and returns what it reports
-    /// Consumes the plan metadata, even on failure
+    /// Publishes the plan and returns what it reports.
+    /// Consumes the plan metadata, even on failure.
     pub fn publish(self: *Plan, allocator: std.mem.Allocator, destination: Store) !PublishResult {
         const info = self.result();
         defer self.deinit(allocator);
@@ -797,8 +799,8 @@ pub const Plan = struct {
     }
 };
 
-/// Collects file and new Xorb metadata before one publish
-/// Xorb payloads are stored separately by the writer
+/// Collects file and new Xorb metadata before one publish.
+/// Xorb payloads are stored separately by the writer.
 pub const BatchPublisher = struct {
     /// Allocator for the collected plans
     allocator: std.mem.Allocator,
@@ -826,9 +828,9 @@ pub const BatchPublisher = struct {
         self.* = undefined;
     }
 
-    /// Adds one plan to the batch
-    /// Success transfers the plan and empties the caller's value
-    /// Failure leaves the plan owned by the caller
+    /// Adds one plan to the batch.
+    /// Success transfers the plan and empties the caller's value.
+    /// Failure leaves the plan owned by the caller.
     pub fn append(self: *BatchPublisher, plan: *Plan) !void {
         if (self.finished) return error.AlreadyFinished;
         var count: usize = 0;
@@ -867,8 +869,8 @@ pub const BatchPublisher = struct {
         return self.finishWith(&.{});
     }
 
-    /// Publishes the batch together with borrowed Xorb metadata
-    /// Returns `error.XorbLeftOpen` while a segment still awaits its open Xorb
+    /// Publishes the batch together with borrowed Xorb metadata.
+    /// Returns `error.XorbLeftOpen` while a segment still awaits its open Xorb.
     pub fn finishWith(self: *BatchPublisher, extra_xorbs: []const shard.Xorb) !void {
         if (self.finished) return error.AlreadyFinished;
         if (self.waiting.items.len != 0) return error.XorbLeftOpen;
@@ -959,8 +961,8 @@ fn putRecords(
     try putShard(destination, bytes, raw_size);
 }
 
-/// Binds file plans and their one open Xorb at a stable address
-/// The address must not move after `begin` until every file handle is released
+/// Shares one open Xorb across files. Keep this value at a stable address from `begin`
+/// or `beginInto` until the last file handle has been released.
 pub const Packing = struct {
     /// The shared open Xorb
     writer: XorbWriter,
@@ -1084,14 +1086,14 @@ pub const Packing = struct {
     }
 };
 
-/// Most chunks one publisher buffers while waiting for a dedup answer
+/// Maximum number of chunks held while looking for a matching run.
 pub const dedup_window = 64;
 
 /// Only chunks that must outlive a write count against this limit.
 const dedup_buffer_size = 1024 * 1024;
 
-/// Packs one file into a Xorb and its shard record
-/// Buffers the file metadata, its chunker and up to `dedup_window` dedup chunks
+/// Packs a file into one or more Xorbs and builds its shard record. Holds the chunker,
+/// file metadata and up to `dedup_window` chunks for deduplication.
 pub const Publisher = struct {
     const empty_sha256 = blk: {
         @setEvalBranchQuota(10000);
@@ -1154,7 +1156,7 @@ pub const Publisher = struct {
     has_complete_sha256: bool = true,
     /// Xorb named by the segment that can still be extended
     reused_xorb: ?hashing.Hash = null,
-    /// That segment
+    /// Index of the last segment extended by a reused run.
     reuse_index: ?usize = null,
     /// Chunks waiting for a dedup answer
     pending_chunks: [dedup_window]chunker.Chunk = undefined,
@@ -1167,8 +1169,8 @@ pub const Publisher = struct {
     /// Number of waiting chunks
     pending_len: usize = 0,
 
-    /// Creates a publisher for one file
-    /// Borrows the dedup source, listeners, shared writer and callback metadata
+    /// Creates a publisher for one file.
+    /// Borrows the dedup source, listeners, shared writer and callback metadata.
     pub fn init(
         allocator: std.mem.Allocator,
         destination: Store,
@@ -1227,8 +1229,8 @@ pub const Publisher = struct {
         self.dropPending(self.pending_len);
     }
 
-    /// Adds the next bytes of the file
-    /// An error makes the publisher terminal, so later calls fail
+    /// Adds the next bytes of the file.
+    /// An error makes the publisher terminal, so later calls fail.
     pub fn write(self: *Publisher, input: []const u8) !void {
         return self.writeInput(input, false);
     }
@@ -1294,8 +1296,8 @@ pub const Publisher = struct {
         try self.requireLive();
     }
 
-    /// Drops this file's buffered chunks
-    /// Does nothing after a newer file claims the shared writer
+    /// Drops this file's buffered chunks.
+    /// Does nothing after a newer file claims the shared writer.
     pub fn abort(self: *Publisher) void {
         self.drop(false);
     }
@@ -1310,7 +1312,7 @@ pub const Publisher = struct {
         self.depth += 1;
     }
 
-    /// Performs the rollback a cancelled call deferred until it stopped reading
+    /// Performs deferred rollback once the canceled callback has stopped reading.
     fn leave(self: *Publisher) void {
         self.depth -= 1;
         if (self.depth != 0 or !self.pending_drop) return;
@@ -1346,7 +1348,7 @@ pub const Publisher = struct {
         if (self.failed) return error.WriteFailed;
     }
 
-    /// Accepts the finished plan, which commits this file's chunks
+    /// Commits this file's chunks after the session accepts its plan.
     pub fn acceptPlan(self: *Publisher) !void {
         if (self.failed) return error.WriteFailed;
         if (!self.plan_ready) return error.PlanNotFinished;
@@ -1450,8 +1452,8 @@ pub const Publisher = struct {
         try self.requireLive();
     }
 
-    /// Finishes the file and publishes it on its own
-    /// Returns `error.XorbLeftOpen` when the file uses a shared writer
+    /// Finishes the file and publishes it on its own.
+    /// Returns `error.XorbLeftOpen` when the file uses a shared writer.
     pub fn finish(self: *Publisher) !PublishResult {
         if (self.shared_writer != null) return error.XorbLeftOpen;
         var plan = try self.finishPlan();
@@ -1518,10 +1520,9 @@ pub const Publisher = struct {
         return list.toOwnedSlice(allocator);
     }
 
-    /// Adds a run of chunks that a stored Xorb already holds
-    /// The destination must hold the Xorb and `nodes` must match its stored range
-    /// Splices must fall on chunk boundaries of the new file
-    /// Direct reuse keeps the file ID but omits the whole-file SHA-256
+    /// Appends a stored run. The caller guarantees that the destination holds the Xorb
+    /// and that its nodes match the stored range. Splice only at chunk boundaries of
+    /// the new file. Computes the Xet ID and omits the optional whole-file SHA-256.
     pub fn reuse(
         self: *Publisher,
         object_hash: hashing.Hash,

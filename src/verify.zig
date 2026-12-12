@@ -1,18 +1,18 @@
-//! Recomputes a file identity while bytes stream past
-//! The verifier can forward the same bytes to a writer
+//! Recomputes the Xet file ID while streaming bytes, optionally forwarding them to a
+//! writer.
 
 const std = @import("std");
 const hashing = @import("hash.zig");
 const chunker = @import("chunker.zig");
 
-/// Input size above which chunk hashing runs on several cores
+/// Minimum size for the parallel verification path when enabled.
 pub const parallel_threshold = 4 * 1024 * 1024;
 
 /// Number of decoded frames verified in one group
 pub const frame_group = 16;
 
-/// Recomputes a complete file identity and optionally forwards the bytes
-/// Write bytes with `update` or through the embedded writer, then call `finish`
+/// Feed bytes through `update` to hash them, or through the writer to forward them as
+/// well. Call `finish` to compare the resulting ID.
 pub const Verifier = struct {
     /// Allocator used for buffered chunk tails
     allocator: std.mem.Allocator,
@@ -27,8 +27,8 @@ pub const Verifier = struct {
     /// First error raised inside the writer interface
     error_value: ?anyerror = null,
 
-    /// Creates a verifier that forwards to `output`
-    /// A null `strategy` verifies the canonical Xet file identity
+    /// Creates a verifier that forwards to `output`.
+    /// A null `strategy` verifies the canonical Xet file identity.
     pub fn initWith(
         allocator: std.mem.Allocator,
         output: ?*std.Io.Writer,
@@ -105,7 +105,7 @@ pub const Verifier = struct {
         if (self.chunks) |list| try list.append(self.allocator, node);
     }
 
-    /// Updates the canonical identity using the supplied Io for large fragments
+    /// Updates the canonical file ID using the supplied `std.Io` for large fragments.
     pub fn updateBatch(self: *Verifier, io: std.Io, input: []const u8) anyerror!void {
         if (!chunker.canBatch(input.len)) return self.update(input);
         var it = chunker.Iterator{ .input = input, .io = io };
@@ -190,8 +190,8 @@ pub const Verifier = struct {
         try self.write(input);
     }
 
-    /// Adds count copies of a term and forwards their bytes in one writer call
-    /// nodes covers a canonical prefix when the term begins at a chunk boundary
+    /// Adds `count` copies of a term and forwards their bytes. When the term starts on
+    /// a canonical boundary, `nodes` describes its precomputed prefix.
     pub fn writeTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node, count: usize) !void {
         for (0..count) |_| try self.updateTerm(input, nodes);
         if (self.output) |sink| {
@@ -213,8 +213,8 @@ pub const Verifier = struct {
         try self.update(input[covered..]);
     }
 
-    /// Adds the last chunk and checks the identity against `expected`
-    /// Returns `error.HashMismatch` when the bytes do not match
+    /// Adds the last chunk and checks the identity against `expected`.
+    /// Returns `error.HashMismatch` when the bytes do not match.
     pub fn finish(self: *Verifier, expected: hashing.Hash) !void {
         const bytes = self.interface.buffered();
         if (bytes.len != 0) self.output.?.advance(bytes.len);

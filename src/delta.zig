@@ -1,5 +1,4 @@
-//! Source independent chunk reuse and fetch planning for downloads
-//! A download either copies a chunk from a local base or fetches it from an object
+//! Plans local copies and remote fetches for a file with known chunk hashes.
 
 const module = @This();
 const std = @import("std");
@@ -19,8 +18,8 @@ pub const TargetChunk = struct {
     size: u32,
 };
 
-/// A base chunk the matcher found
-/// The handle can hold a memory slice, a file range or a remote chunk reference
+/// A caller-defined handle to local data. The cursor transfers matching handles to
+/// copy operations, which release them on deinitialization.
 pub const BaseMatch = struct {
     /// Matcher state for this match
     context: *anyopaque,
@@ -34,7 +33,7 @@ pub const BaseMatch = struct {
     }
 };
 
-/// Finds existing chunks for the chunks of a target file
+/// Matches target chunks against an existing source. Return null for a miss.
 pub const Base = struct {
     /// Caller state passed to `match_fn`
     context: *anyopaque,
@@ -47,16 +46,16 @@ pub const Base = struct {
     }
 };
 
-/// Produces one chunk from a base match
-/// Holds the target chunk by value and owns the match until `Operation.deinit`
+/// Owns a base match until `Operation.deinit`. The caller reads the match and passes
+/// the bytes to `write`.
 pub const Copy = struct {
     /// The chunk this operation produces
     target: TargetChunk,
     /// The base chunk this operation reads
     source: BaseMatch,
 
-    /// Checks `bytes` against the target and writes them to `sink`
-    /// Returns `error.SizeMismatch` or `error.HashMismatch` on bad input
+    /// Checks the size and chunk hash before writing `bytes` to `sink`. A mismatch
+    /// returns `error.SizeMismatch` or `error.HashMismatch`.
     pub fn write(self: Copy, bytes: []const u8, sink: *std.Io.Writer) !void {
         if (bytes.len != self.target.size) return error.SizeMismatch;
         if (!hashing.eql(hashing.data(bytes), self.target.hash)) return error.HashMismatch;
@@ -64,8 +63,8 @@ pub const Copy = struct {
     }
 };
 
-/// Produces one run of chunks from an object
-/// Holds its term and location by value, and borrows the expected chunks and URL bytes
+/// Fetches one run of chunks. The term and location are copied, but the expected
+/// chunks and URL bytes must remain valid through the read.
 pub const Fetch = struct {
     /// Byte offset of the run in the file
     offset: u64,
@@ -76,15 +75,15 @@ pub const Fetch = struct {
     /// Where the term can be read from
     locations: [1]recon.Location,
 
-    /// Replaces the location after an asynchronous metadata lookup
-    /// The location must cover the term and its URL must outlive the read
+    /// Replaces the location after an asynchronous metadata lookup.
+    /// The location must cover the term and its URL must outlive the read.
     pub fn useLocation(self: *Fetch, location: recon.Location) !void {
         try recon.checkLocation(&.{location}, self.terms[0]);
         self.locations[0] = location;
     }
 
-    /// Decodes the run and verifies each chunk against its expected hash
-    /// Only an issued fetch needs a transport location
+    /// Decodes a run and checks each chunk against its expected hash. The caller
+    /// flushes `sink` and discards partial output on error.
     pub fn write(
         self: *Fetch,
         allocator: std.mem.Allocator,
@@ -95,7 +94,8 @@ pub const Fetch = struct {
         return recon.consumeVerified(allocator, &target, opener, self.expected_chunks, sink);
     }
 
-    /// Returns a plan that borrows this fetch and its target metadata
+    /// Returns a borrowed plan valid while the fetch and its target metadata remain
+    /// alive. Do not call `Plan.deinit` on it.
     pub fn plan(self: *Fetch) recon.Plan {
         return .{
             .terms = &self.terms,
@@ -121,8 +121,8 @@ pub const Operation = union(enum) {
     }
 };
 
-/// A complete download program for one file
-/// Borrows target metadata and owns every base match the operations hold
+/// A complete download program for one file.
+/// Borrows target metadata and owns every base match the operations hold.
 pub const Program = struct {
     /// Expected size of the file
     size: u64,
@@ -162,9 +162,9 @@ pub const Cursor = struct {
     /// Frame table of one Xorb
     pub const Frames = @import("xorb.zig").Frames;
 
-    /// Finds a location for a term that the plan does not cover
-    /// Called for missing runs only, and null selects the plan location
-    /// A returned URL must stay valid until the issued fetch finishes
+    /// Optionally overrides the location for each run missing from the base. Returning
+    /// null selects a location from the plan. Keep the URL valid until the fetch
+    /// finishes.
     pub const Resolver = struct {
         /// Caller state passed to `locate_fn`
         context: *anyopaque,
@@ -178,7 +178,7 @@ pub const Cursor = struct {
     expected_chunks: []const recon.ExpectedChunk,
     /// Source of base matches, or null to fetch every chunk
     base: ?module.Base,
-    /// Optional lookup for terms the plan does not cover
+    /// Optional override for the location of each fetch.
     resolver: ?Resolver = null,
     size: u64,
     /// Index of the next chunk to produce
@@ -199,8 +199,8 @@ pub const Cursor = struct {
         match: ?module.BaseMatch,
     };
 
-    /// Creates a cursor over one file
-    /// The cursor borrows the target plan and the expected chunks
+    /// Validates a whole-file plan against the expected chunks. Keep the plan and
+    /// nodes alive through the last issued fetch.
     pub fn init(
         allocator: std.mem.Allocator,
         target: *const recon.Plan,
@@ -218,15 +218,16 @@ pub const Cursor = struct {
         };
     }
 
-    /// Releases the locator and any held match
+    /// Releases the locator and any unissued match. The caller owns operations already
+    /// returned by `next`.
     pub fn deinit(self: *Cursor) void {
         self.releaseLookahead();
         self.locator.deinit();
         self.* = undefined;
     }
 
-    /// Returns the next operation, or null at the end of the file
-    /// Copy handles are independently owned and matcher errors leave the position retryable
+    /// Returns an owned operation in file order or null at EOF. Call `op.deinit()`
+    /// after use. A matcher error leaves the current position retryable.
     pub fn next(self: *Cursor) !?module.Operation {
         if (self.lookahead == null) {
             if (self.next_chunk == self.expected_chunks.len) return null;
@@ -356,9 +357,9 @@ pub fn plan(
     return .{ .size = cursor.size, .operations = try operations.toOwnedSlice(allocator) };
 }
 
-/// Checks that the plan describes `expected_chunks` and returns the file size
+/// Checks that the plan describes `expected_chunks` and returns the file size.
 /// Returns `error.SizeMismatch`, `error.InvalidRange` or `error.HashMismatch`
-/// when the plan and the chunks disagree
+/// when the plan and the chunks disagree.
 pub fn validateTarget(
     target: *const recon.Plan,
     expected_chunks: []const recon.ExpectedChunk,

@@ -1,4 +1,5 @@
 //! Shared range reads for one immutable, caller-authorized namespace.
+//! The session coordinates active requests. Retention belongs to the source.
 
 const std = @import("std");
 const Io = std.Io;
@@ -8,29 +9,36 @@ const Download = @This();
 
 /// Plans verified local copies and remote fetches for one file.
 pub const File = @import("delta.zig").Cursor;
+/// Inclusive byte offsets. Both endpoints refer to bytes in the file.
 pub const ByteRange = @import("stream.zig").ByteRange;
 
 /// Maximum number of independent whole files in one reconstruction request.
 pub const batch_limit = 48;
 
-/// One file and the writer that receives it
+/// Destination for one whole file. The caller owns and flushes the writer.
 pub const Output = struct {
     id: hashing.Hash,
     writer: *std.Io.Writer,
-    /// Optional list of verified chunks in file order.
+    /// Appends verified chunks in file order using the client allocator. Discard
+    /// appended entries on failure.
     chunks: ?*std.ArrayList(hashing.Node) = null,
-    /// Optional size hint used only for scheduling concurrent whole-file downloads
+    /// Optional scheduling hint for concurrent downloads. The caller still checks any
+    /// required output size.
     size: ?u64 = null,
 };
 
+/// Limits shared by all readers in one session. Both values must be positive.
 pub const Options = struct {
     /// Maximum simultaneous source calls across all readers.
     max_requests: usize = 16,
-    /// Maximum logical bytes being filled. Larger reads are split.
+    /// Maximum logical bytes in flight. Large reads are split. Buffers and runtime
+    /// allocations are separate.
     max_bytes: u64 = 64 << 20,
 };
 
-/// An exact positional read into a borrowed writer. Calls may run concurrently.
+/// An exact positional read. Calls may overlap. The source must write the full
+/// inclusive interval or return an error. It may borrow the writer only during the
+/// call.
 pub const Source = struct {
     context: *anyopaque,
     read_fn: *const fn (*anyopaque, hashing.Hash, ByteRange, *Io.Writer) anyerror!void,
@@ -40,7 +48,8 @@ pub const Source = struct {
         return self.read_fn(self.context, id, range, writer);
     }
 
-    /// One batch without a persistent scheduler. No scheduling allocation for one ordered run.
+    /// Reads one batch without a persistent session. One ordered run of nonempty
+    /// destinations needs no scheduling allocation.
     pub fn readRanges(
         self: Source,
         allocator: std.mem.Allocator,
@@ -53,7 +62,7 @@ pub const Source = struct {
     }
 };
 
-/// A nonempty or empty file range and its caller-owned destination.
+/// Reads `dest.len` bytes from `start`. Batched reads skip empty destinations.
 pub const Range = struct {
     id: hashing.Hash,
     start: u64,
@@ -81,7 +90,8 @@ in_flight: u64 = 0,
 mutex: Io.Mutex = .init,
 capacity: Io.Condition = .init,
 
-/// Only the bounded table is allocated here. Payloads live in caller destinations.
+/// Allocates scheduler slots. The caller owns the source and destination storage. Keep
+/// the session at a stable address during use.
 pub fn init(allocator: std.mem.Allocator, io: Io, source: Source, opts: Options) !Download {
     if (opts.max_requests == 0) return error.InvalidConcurrency;
     if (opts.max_bytes == 0) return error.InvalidOptions;
@@ -97,7 +107,8 @@ pub fn deinit(self: *Download) void {
     self.* = undefined;
 }
 
-/// Fills exactly dest.len bytes. Concurrent callers must use disjoint destinations.
+/// Fills exactly `dest.len` bytes. Clamp at EOF and use disjoint destinations for
+/// concurrent calls. An error may leave partial data.
 pub fn read(self: *Download, id: hashing.Hash, start: u64, dest: []u8) anyerror!void {
     const ranges = [_]Range{.{ .id = id, .start = start, .dest = dest }};
     var req = try Request.init(&ranges);
@@ -118,13 +129,15 @@ fn execute(self: *Download, req: *Request) !void {
     }
 }
 
-/// A contiguous run of sorted, borrowed destinations for caller-scheduled I/O.
-/// Keep the descriptors and buffers alive until the last operation completes.
+/// A contiguous run of ranges for one file. Keep the descriptors and buffers alive
+/// until all issued operations have finished.
 pub const Request = struct {
     pending: ?Span,
     /// Joining a middle interval leaves two holes. Drain the prefix first.
     tail: ?Span = null,
 
+    /// Pass nonempty ranges sorted by start with no gaps. Overlaps are allowed. An
+    /// empty list or a single empty destination needs no work.
     pub fn init(ranges: []const Range) !Request {
         if (ranges.len == 0 or (ranges.len == 1 and ranges[0].dest.len == 0)) return .{ .pending = null };
         for (ranges, 0..) |r, i| {
@@ -154,7 +167,8 @@ pub const Request = struct {
     }
 };
 
-/// One missing interval. Call run, or fill writer and report complete or fail exactly once.
+/// One missing interval. Dispatch it before requesting more work. Every operation must
+/// be consumed exactly once, including on cancellation.
 pub const Operation = struct {
     id: hashing.Hash,
     range: ByteRange,
@@ -162,6 +176,8 @@ pub const Operation = struct {
     session: *Download,
     slot: *Slot,
 
+    /// Fills the interval from the source and reports completion. Consumes the
+    /// operation even on error.
     pub fn run(self: *Operation) !void {
         self.session.source.read(self.id, self.range, self.writer) catch |err| {
             self.fail(err);
@@ -170,7 +186,8 @@ pub const Operation = struct {
         try self.complete();
     }
 
-    /// Rejects a short fill before any reader can copy it.
+    /// Reports a manual fill. A short fill fails before any waiter can copy it.
+    /// Consumes the operation on success or failure.
     pub fn complete(self: *Operation) !void {
         self.slot.output.finish() catch |err| {
             self.fail(err);
@@ -179,12 +196,13 @@ pub const Operation = struct {
         self.release(null);
     }
 
-    /// A canceled producer lets remaining readers retry. Other errors reach all readers.
+    /// Consumes the operation. Waiting readers retry a canceled fill and receive any
+    /// other error.
     pub fn fail(self: *Operation, err: anyerror) void {
         self.release(err);
     }
 
-    /// Abandon an unexecuted operation. Both run and complete consume it even on error.
+    /// Abandons an unstarted operation by reporting `error.Canceled`.
     pub fn deinit(self: *Operation) void {
         self.fail(error.Canceled);
     }
@@ -251,8 +269,9 @@ const Slot = struct {
     }
 };
 
-/// Waits for overlapping reads or capacity. Complete issued work before waiting on it.
-/// Returns null when all destinations are filled. Discard the request on failure.
+/// May wait for capacity or an overlapping read. Null means no more work to issue.
+/// Earlier operations can still be running. Discard the request on failure and join
+/// all issued work before releasing buffers.
 pub fn next(self: *Download, req: *Request) !?Operation {
     return self.schedule(req, false);
 }

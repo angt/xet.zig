@@ -1,5 +1,5 @@
-//! Rebuilds files from an encoded plan that names Xorb terms
-//! The caller supplies an `Opener` that turns a term into a byte stream
+//! Reconstructs files from ordered Xorb ranges. An `Opener` supplies the encoded bytes
+//! for each object request.
 
 const std = @import("std");
 const module = @This();
@@ -11,8 +11,7 @@ const stream = @import("stream.zig");
 const xorb = @import("xorb.zig");
 const shard = @import("shard.zig");
 
-/// A half-open range of chunk indexes inside one Xorb
-/// `start` is included and `end` is not
+/// A half-open range of chunk indices within one Xorb.
 pub const Range = struct {
     /// First chunk index of the range
     start: u32,
@@ -24,7 +23,7 @@ pub const Range = struct {
 pub const Term = struct {
     /// Hash of the Xorb that holds the chunks
     hash: hashing.Hash,
-    /// Decoded size in bytes of every chunk in the range
+    /// Total decoded byte count for all chunks in the range.
     unpacked_length: u32,
     /// Chunks this term selects
     range: Range,
@@ -58,8 +57,7 @@ pub const Plan = struct {
     /// Trusted file ID to check after decoding
     file_hash: ?hashing.Hash = null,
 
-    /// Copies the terms and locations, including each URL
-    /// The returned plan owns its storage
+    /// Copies all terms, locations and URLs. Release the result with `deinit`.
     pub fn init(
         /// Allocator for the cache
         allocator: std.mem.Allocator,
@@ -84,7 +82,8 @@ pub const Plan = struct {
         };
     }
 
-    /// Releases the plan storage
+    /// Frees an owned plan with its original allocator. Borrowed plans, including
+    /// `Fetch.plan()`, must stay with their owner.
     pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
         for (self.locations) |location| allocator.free(location.url);
         allocator.free(self.locations);
@@ -92,9 +91,8 @@ pub const Plan = struct {
         self.* = undefined;
     }
 
-    /// Decodes the plan into `sink` and returns the bytes written
-    /// Checks the file ID only when the plan carries one
-    /// `error.UnsupportedRange` is returned when a hash is combined with a partial range
+    /// Decodes in file order and returns the byte count. Checks the file ID when
+    /// present. A partial plan with a file ID returns `error.UnsupportedRange`.
     pub fn write(
         self: *const Plan,
         allocator: std.mem.Allocator,
@@ -136,7 +134,7 @@ pub const Plan = struct {
     }
 };
 
-/// One object read: the expected hash, a URL and an optional byte range
+/// A Xorb hash, URL and optional inclusive byte range.
 pub const Request = stream.Request;
 /// Opens readers for transport requests
 pub const Opener = stream.Opener;
@@ -171,8 +169,8 @@ pub fn reconstruct(allocator: std.mem.Allocator, plan: *const Plan, opener: Open
     return output.toOwnedSlice();
 }
 
-/// Decodes the plan into `sink` and returns the bytes written
-/// Streams each term, so nothing is buffered in full
+/// Streams terms in file order and checks the file ID when present.
+/// Returns the number of bytes written. The caller flushes the sink.
 pub fn consume(
     allocator: std.mem.Allocator,
     plan: *const Plan,
@@ -182,8 +180,8 @@ pub fn consume(
     return consumeWith(allocator, plan, opener, sink, null);
 }
 
-/// Decodes the plan and checks the file ID with caller chunk boundaries
-/// A file hash matches only when the boundaries match the upload
+/// Decodes the plan and checks the file ID with caller chunk boundaries.
+/// A file hash matches only when the boundaries match the upload.
 pub fn consumeWith(
     allocator: std.mem.Allocator,
     plan: *const Plan,
@@ -194,7 +192,8 @@ pub fn consumeWith(
     return consumeRecording(allocator, plan, opener, sink, strategy, null);
 }
 
-/// Appends the checked file's chunks using allocator as the output streams
+/// Appends chunks using `allocator` during whole-file verification. Discard appended
+/// entries on failure.
 pub fn consumeRecording(
     allocator: std.mem.Allocator,
     plan: *const Plan,
@@ -221,8 +220,8 @@ pub fn consumeRecording(
     return consumeUnverified(allocator, plan, opener, sink, null);
 }
 
-/// Decodes one opened term and checks every chunk against `expected`
-/// The plan must select exactly one term and carry no file hash
+/// Decodes one opened term and checks every chunk against `expected`.
+/// The plan must select exactly one term and carry no file hash.
 pub fn decodeOpenedTermVerified(
     allocator: std.mem.Allocator,
     plan: *const Plan,
@@ -491,20 +490,25 @@ pub const ShardPlan = struct {
     /// Chunks the file must decode to
     chunks: []const ExpectedChunk,
 
-    /// Plan verified copies and fetches while borrowing this manifest.
+    /// Creates a cursor for local copies and remote fetches. Keep the manifest alive
+    /// while the cursor and its operations borrow its chunks.
     pub fn cursor(self: *const ShardPlan, allocator: std.mem.Allocator, base: ?File.Base) !File {
         return File.init(allocator, &self.plan, self.chunks, base);
     }
 
-    /// Borrow the destination placements in file order. Reuse only at a store that has the Xorbs.
+    /// Iterates Xorb placements in file order. Reuse a run only at a destination that
+    /// already stores that Xorb.
     pub fn runs(self: *const ShardPlan) Runs {
         return .{ .terms = self.plan.terms, .chunks = self.chunks };
     }
 
+    /// An iterator that borrows the manifest's terms and chunk metadata.
     pub const Runs = struct {
         terms: []const Term,
         chunks: []const ExpectedChunk,
 
+        /// Returns the next stored run or null at EOF. The node slice borrows the
+        /// manifest.
         pub fn next(self: *Runs) ?@import("store.zig").ReferenceOperation {
             if (self.terms.len == 0) return null;
             const term = self.terms[0];
@@ -524,9 +528,8 @@ pub const ShardPlan = struct {
     }
 };
 
-/// Reads files from one MDB shard
-/// Keep the shard bytes alive and unchanged while using the index
-/// Independent callers can build plans concurrently
+/// Borrows one immutable MDB shard. Independent callers can build manifests
+/// concurrently.
 pub const Index = struct {
     /// Shard reader over the caller's bytes
     reader: shard.Reader,
@@ -536,9 +539,10 @@ pub const Index = struct {
         return .{ .reader = try shard.Reader.init(bytes) };
     }
 
-    /// Builds a plan for one file
-    /// The returned plan owns its storage and can outlive the index
-    /// Returns `error.NotFound` when the shard does not describe the file
+    /// Checks the file metadata and returns an owned manifest that can outlive the
+    /// index. The shard supplies Xorb hashes with empty URLs. Use a hash-aware opener
+    /// or a resolver for remote reads. Returns `error.NotFound` if the shard has no
+    /// such file.
     pub fn plan(self: Index, allocator: std.mem.Allocator, file_hash: hashing.Hash) !ShardPlan {
         const info = (try self.reader.findFile(file_hash)) orelse return error.NotFound;
         const terms = try allocator.alloc(Term, info.count);
@@ -616,8 +620,8 @@ fn scanFile(allocator: std.mem.Allocator, info: shard.FileInfo, output: ?*PlanBu
     return size;
 }
 
-/// Checks one file in a shard and returns its ID
-/// A null `file_hash` requires exactly one file in the shard
+/// Checks one file in a shard and returns its ID.
+/// A null `file_hash` requires exactly one file in the shard.
 pub fn validateShardFile(
     allocator: std.mem.Allocator,
     bytes: []const u8,
@@ -643,8 +647,8 @@ pub fn planFromShard(
     return index.plan(allocator, file_hash);
 }
 
-/// Decodes the plan and checks every chunk against `expected`
-/// Rejects a wrong file root before opening any source
+/// Decodes the plan and checks every chunk against `expected`.
+/// Rejects a wrong file root before opening any source.
 pub fn consumeVerified(
     allocator: std.mem.Allocator,
     plan: *const Plan,
@@ -731,9 +735,9 @@ pub fn hasLocation(locations: []const Location, term: Term) bool {
     return false;
 }
 
-/// Checks that one location covers the term and has a usable byte range
+/// Checks that one location covers the term and has a usable byte range.
 /// Returns `error.MissingLocation` when none covers it and
-/// `error.InvalidRange` when a covering location has an unusable range
+/// `error.InvalidRange` when a covering location has an unusable range.
 pub fn checkLocation(locations: []const Location, term: Term) !void {
     var covered = false;
     for (locations) |location| {

@@ -1,8 +1,7 @@
-//! White box imports for the package tests
-//! Every module is reached through this root, so the tests exercise the real code
+//! Test entry point. Exposes internal modules to tests alongside the public API in
+//! `root.zig`.
 
 pub const Client = @import("http.zig").Client;
-/// Bounded decoded Xorb runs shared by range readers and verified downloads
 pub const Cache = @import("cache.zig");
 pub const Download = @import("root.zig").Download;
 pub const Manifest = @import("root.zig").Manifest;

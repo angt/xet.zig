@@ -1,4 +1,4 @@
-//! Publisher tests that run against the public module
+//! Publisher integration tests.
 
 const std = @import("std");
 const xet = @import("xet");

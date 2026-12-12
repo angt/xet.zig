@@ -1,23 +1,24 @@
-//! Xet transfers for standard readers, writers and caller scheduled storage
-//! Start with `Client`, which uploads files and downloads them into a writer
+//! Xet transfers over HTTP or caller-provided storage.
+//! Use `Client` for CAS requests, `Upload` for custom storage and `Download` to share
+//! active range reads.
 
-/// Connection to one Xet store
+/// HTTP client for a single content-addressed store.
 pub const Client = @import("http.zig").Client;
-/// Bounded decoded Xorb runs shared by range readers and verified downloads
+/// Bounded cache of decoded Xorb ranges. Borrowed bytes stay pinned until release.
 pub const Cache = @import("cache.zig");
-/// Packs files and schedules storage writes or hands them to the caller
+/// Packs files into Xorbs and publishes shards through a caller-provided store.
 pub const Upload = @import("upload.zig").Session;
-/// Schedules byte ranges and shares in-flight reads between callers
+/// Schedules byte ranges and shares overlapping reads while they are in flight.
 pub const Download = @import("download.zig");
-/// Owned file layout and checked chunks from a shard
+/// Owned file plan and expected chunk hashes from a shard.
 pub const Manifest = @import("recon.zig").ShardPlan;
-/// Destination for Xorbs and shards
+/// Destination for Xorbs and shards.
 pub const Store = @import("store.zig").Store;
-/// Immutable image of verified files, indexed by binary Xet ID
+/// Immutable local files indexed by Xet ID. The caller must trust the payloads.
 pub const Pack = @import("pack.zig");
-/// A 32-byte Xet hash
+/// Binary Xet ID. Use `hash.toHex` and `hash.fromHex` for text.
 pub const Hash = hash.Hash;
-/// Canonical streaming chunker and parallel buffer iterator
+/// Streaming and in-memory chunking with canonical or custom boundaries.
 pub const chunker = @import("chunker.zig");
-/// Hashing and Merkle helpers
+/// Xet hashes, Merkle trees and text encoding.
 pub const hash = @import("hash.zig");

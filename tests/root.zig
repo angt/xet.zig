@@ -1,4 +1,4 @@
-//! Integration tests for the public `xet` module
+//! Integration tests using the test entry point in `src/test.zig`.
 
 test {
     _ = @import("cache.zig");

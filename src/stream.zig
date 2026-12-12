@@ -1,5 +1,5 @@
-//! Transport requests and the reader lifecycle for Xet transfers
-//! A caller supplies an `Opener` that turns a `Request` into a standard `std.Io.Reader`
+//! Transport requests and reader lifetimes. An `Opener` supplies a `std.Io.Reader` for
+//! each object request.
 
 const std = @import("std");
 const hashing = @import("hash.zig");
@@ -15,16 +15,15 @@ pub const ByteRange = struct {
     end: u64,
 };
 
-/// Returns the number of bytes the range selects
-/// Returns `error.InvalidRange` when the range is inverted or overflows
+/// Returns the inclusive byte count or `error.InvalidRange` on inversion or overflow.
 pub fn rangeLength(range: ByteRange) error{InvalidRange}!u64 {
     if (range.start > range.end) return error.InvalidRange;
     return std.math.add(u64, range.end - range.start, 1) catch error.InvalidRange;
 }
 
-/// One object read: the expected hash, a URL and an optional byte range
+/// A Xorb hash, URL and optional inclusive byte range.
 pub const Request = struct {
-    /// Hash the bytes must produce when the opener verifies them
+    /// Hash of the complete Xorb, even for a request that selects only part of it.
     hash: hashing.Hash,
     /// URL the opener should read from
     url: []const u8,
@@ -40,22 +39,22 @@ pub const Opener = struct {
     context: *anyopaque,
     /// Opens a reader for a request
     open_fn: Open,
-    /// Optional transport mode for consumers that verify the emitted bytes
+    /// Optional path for consumers that verify the emitted bytes themselves.
     open_verified_fn: ?Open = null,
     /// Releases a reader returned by `open`
     close_fn: *const fn (context: *anyopaque, reader: *std.Io.Reader) void,
     /// Reports why a read failed, when the transport can be more specific
     read_error_fn: ?*const fn (context: *anyopaque, reader: *std.Io.Reader) ?anyerror = null,
 
-    /// Returns the opener that checks emitted bytes, falling back to `open_fn`
+    /// Selects `open_verified_fn` when available. The consumer must verify the output.
+    /// This adapter does no hashing.
     pub fn verified(self: Opener) Opener {
         var result = self;
         result.open_fn = self.open_verified_fn orelse self.open_fn;
         return result;
     }
 
-    /// Returns a reader for `request`
-    /// The caller must pass it to `close` before the opener is destroyed
+    /// Borrows a reader for `request`. Return it to this opener with `close`.
     pub fn open(self: Opener, request: Request) !*std.Io.Reader {
         return self.open_fn(self.context, request);
     }

@@ -1,5 +1,5 @@
-//! Helpers shared by the integration tests
-//! A memory store, a fault injecting allocator and test fixtures
+//! Integration fixtures, including an in-memory store, a fault-injecting allocator and
+//! a loopback CAS.
 
 const std = @import("std");
 const xet = @import("xet");
@@ -12,7 +12,7 @@ const AllocEvent = struct {
 
 /// Records ownership operations and optionally retains freed storage
 pub const TrackingAllocator = struct {
-    /// Allocator that really serves the memory
+    /// Allocator that owns the tracked memory.
     backing: std.mem.Allocator,
     /// Index of the allocation that fails, or null to serve every call
     fail_at: ?usize = null,
@@ -380,7 +380,7 @@ fn watchedClose(userdata: ?*anyopaque, sockets: []const std.Io.net.Socket) void 
 
 var paused_vtable: std.Io.VTable = undefined;
 
-/// Returns an io whose next accept parks until it is cancelled
+/// Parks the next accept on this runtime until cancellation.
 pub fn pauseAccepts(state: *PausedAccept) std.Io {
     paused = state;
     pause_pending = true;
@@ -406,12 +406,12 @@ pub const HttpExchange = struct {
     body: []u8,
 };
 
-/// Loopback HTTP server that answers with canned responses
-/// Each connection is independent, so a failed request does not disturb the next
+/// Loopback HTTP server that answers with canned responses.
+/// Each connection is independent, so a failed request does not disturb the next.
 pub const Loopback = struct {
     /// Allocator for the server state
     allocator: std.mem.Allocator,
-    /// Io used for the listener and the requests
+    /// Runtime for the listener and requests.
     io: std.Io,
     /// The listening socket
     server: std.Io.net.Server,
@@ -661,7 +661,7 @@ pub fn makeGlobalDedupShard(
     return bytes;
 }
 
-/// Returns 600 000 bytes of repeatable test data
+/// Returns 600,000 bytes of repeatable test data.
 pub fn deterministicData(allocator: std.mem.Allocator) ![]u8 {
     const data = try allocator.alloc(u8, 600_000);
     for (data, 0..) |*byte, index| byte.* = @truncate(index *% 73 +% index / 131);

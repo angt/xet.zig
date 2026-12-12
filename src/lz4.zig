@@ -1,5 +1,4 @@
-//! LZ4 frames used by Xorb chunk records
-//! Encoding writes independent 64 KiB blocks, so any block can be decoded alone
+//! LZ4 frames for Xorb chunks. The encoder emits independent blocks of up to 64 KiB.
 
 const std = @import("std");
 
@@ -75,13 +74,13 @@ fn readLen(src: []const u8, pos: *usize, initial: usize) !usize {
     }
 }
 
-/// Reusable match table for encoding, allocate one per encoder
+/// Reusable match table. Use one per encoder.
 pub const Scratch = struct {
     /// Position of the last match for each hash slot
     table: [1 << 13]u16 = undefined,
 };
 
-/// `dst` is `input.len` bytes and the result is null unless compression shrinks
+/// Expects `dst.len == input.len`. Returns null unless the block shrinks.
 fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
     std.debug.assert(input.len <= block_size);
     std.debug.assert(dst.len == input.len);
@@ -302,8 +301,8 @@ pub fn compressInto(
     _ = try appendFrame(allocator, input, output, scratch, false);
 }
 
-/// Encodes `input` and keeps the frame only when it is smaller
-/// Leaves `output` unchanged otherwise
+/// Appends a frame only if it is smaller than the input. Otherwise leaves `output`
+/// unchanged.
 pub fn compressIfSmaller(
     allocator: std.mem.Allocator,
     input: []const u8,

@@ -1,4 +1,4 @@
-//! Report writers for the snapshot benchmark
+//! Storage backends and counters for the snapshot benchmark.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -22,7 +22,7 @@ pub const Counts = struct {
     bytes: u64 = 0,
     /// Most object writes that were pending at once
     peak_ops: usize = 0,
-    /// Write jobs submitted to the backend
+    /// Xorb write jobs, or submission calls in raw io_uring mode.
     submits: usize = 0,
     /// Bytes written for shards
     shard_bytes: usize = 0,
@@ -33,13 +33,13 @@ const Job = struct {
     op: xet.Upload.Operation,
     /// Byte offset of the payload in the temporary file
     offset: u64,
-    /// Running write on the selected Io backend
+    /// Pending write on the selected `std.Io` runtime.
     future: ?Io.Future(Io.File.WritePositionalError!void) = null,
 };
 
-/// Io used for every write
+/// Runtime for file operations and scheduled writes.
 io: Io,
-/// Append-only temporary file
+/// Temporary file written at increasing offsets.
 file: Io.File,
 /// Backend that runs the writes
 mode: Mode,
@@ -58,7 +58,7 @@ counts: Counts = .{},
 /// When set, receives a checksum of every written object
 seed_checksum: ?*u64 = null,
 
-/// Creates a writer over one append-only temporary file
+/// Creates a writer over a caller-owned temporary file.
 pub fn init(io: Io, file: Io.File, mode: Mode) !Self {
     var self: Self = .{ .io = io, .file = file, .mode = mode };
     if (mode == .uring) {

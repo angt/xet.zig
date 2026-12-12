@@ -1,4 +1,5 @@
-//! Pack files into shared Xorbs and write them through a store or caller-scheduled operations.
+//! Packs files into shared Xorbs. Use `initConcurrent` for bounded storage writes or
+//! `init` to dispatch each operation yourself.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -14,15 +15,14 @@ const concurrent = @import("concurrent.zig");
 /// Caller identifier for one file in a session
 pub const FileId = usize;
 
-/// Session wide options
+/// Options for caller-managed uploads.
 pub const Options = struct {
-    /// Whether a dedup hit is queued as a reference operation
-    /// Set it to false to skip the notification and the node copy
-    /// The objects and shards stay the same either way
+    /// Report deduplication hits through `next`. Set to false to skip notifications
+    /// and node copies without changing the published objects.
     report_references: bool = true,
-    /// Extra source of existing chunks besides the session index
+    /// Caller-owned index consulted after the session index. Keep it alive during use.
     dedup_source: ?dedup.Source = null,
-    /// Io used for parallel hashing of large writes
+    /// Optional runtime for parallel chunking and hashing of large writes.
     compute: ?std.Io = null,
 };
 
@@ -43,11 +43,12 @@ const Work = union(enum) {
     }
 };
 
-/// One unit of work the caller performs, such as a storage write
-/// The caller calls `complete` on success or `deinit` to abandon the operation
-/// Abandoning prevents publication, and the session must outlive the operation
+/// An issued storage write or reference to existing chunks. Keep the session alive
+/// until the operation is consumed. Call `complete` on success or `deinit` to abandon
+/// it. Abandoning an operation prevents publication.
 pub const Operation = struct {
-    /// The work to perform
+    /// A `store` payload must be written before completion. A `reference` only reports
+    /// an existing run. Both borrow their data until the operation is consumed.
     work: Work,
     /// Session the operation belongs to
     session: *Session,
@@ -57,8 +58,7 @@ pub const Operation = struct {
         self.release(false);
     }
 
-    /// Abandons the operation and frees the payload
-    /// The session then refuses to publish
+    /// Frees the payload and prevents this session from publishing.
     pub fn deinit(self: *Operation) void {
         self.release(true);
     }
@@ -85,29 +85,30 @@ const test_hook = if (builtin.is_test) struct {
     var finish: ?Hook = null;
 } else struct {};
 
-/// Plans files and sends Xorbs to the caller or a bounded store
-/// One producer owns planning and `next`, while workers complete issued operations
+/// One producer plans files and calls `next`. Workers may complete issued operations
+/// concurrently. Keep the session at a stable address while in use.
 pub const Session = struct {
     /// One file of this session
     pub const File = module.File;
     /// One unit of work for the caller
     pub const Operation = module.Operation;
-    /// Session wide options
+    /// Options for caller-managed uploads.
     pub const Options = module.Options;
     /// Packing limits and compression for one file
     pub const FileOptions = storage.PackOptions;
-    /// What finishing one file reports
+    /// The file ID, size and segment count. File completion alone does not publish a
+    /// shard.
     pub const Result = storage.PublishResult;
     /// Finder of chunks an earlier upload already stored
     pub const Source = dedup.Source;
     /// One run of chunks that already exists
     pub const Match = dedup.Match;
-    /// A contiguous run in an immutable Xorb already stored at the destination
+    /// A contiguous run in a stored Xorb. Its nodes are borrowed during `File.reuse`.
     pub const Run = storage.ReferenceOperation;
 
     /// Allocator for queued payloads and metadata
     allocator: std.mem.Allocator,
-    /// Extra source of existing chunks
+    /// Caller-owned index consulted after the session index. Keep it alive during use.
     external_source: ?dedup.Source,
     /// Whether dedup hits are queued as reference operations
     report_references: bool,
@@ -115,7 +116,8 @@ pub const Session = struct {
     index: dedup.SessionIndex,
     /// Shared Xorb and metadata batch
     packing: storage.Packing,
-    /// Io used for parallel hashing
+    /// Optional runtime for parallel chunking and hashing. Storage writes keep their
+    /// own runtime.
     compute: ?std.Io,
     /// Reused by streaming uploads.
     read_buffer: []u8 = &.{},
@@ -143,8 +145,9 @@ pub const Session = struct {
     /// Checkpoint a failed file rolls back to
     point: ?dedup.SessionIndex.Checkpoint = null,
 
-    /// Creates an empty session
-    /// The session and its destination must stay at stable addresses while in use
+    /// Queues Xorb writes and optional references for the caller. Drain `next` during
+    /// ingestion to bound memory, call `close`, then drain again before `finish`. The
+    /// destination receives the shards.
     pub fn init(
         allocator: std.mem.Allocator,
         destination: storage.Store,
@@ -174,7 +177,8 @@ pub const Session = struct {
         return session;
     }
 
-    /// Discards queued work, so every issued operation must be completed first
+    /// Releases queued work and cancels internal writes. Release the active file and
+    /// consume every operation issued to the caller first.
     pub fn deinit(self: *Session) void {
         std.debug.assert(self.active == null);
         std.debug.assert(self.in_flight.load(.acquire) == 0);
@@ -189,7 +193,8 @@ pub const Session = struct {
         self.* = undefined;
     }
 
-    /// One file may be active at a time. The listener borrows the session.
+    /// Initializes `file` in place. Only one file can be active. Always call
+    /// `file.deinit()` before releasing the session.
     pub fn beginFile(
         self: *Session,
         file: *module.File,
@@ -261,7 +266,9 @@ pub const Session = struct {
         return file.finish();
     }
 
-    /// Hands the next queued operation to the caller, or null when the queue is empty
+    /// Issues one operation or returns null if the queue is empty. More work can
+    /// arrive until `close`. Sessions created with `initConcurrent` dispatch their own
+    /// writes.
     pub fn next(self: *Session) ?module.Operation {
         if (self.queue_head == self.queue.items.len) return null;
         const node = self.queue.items[self.queue_head];
@@ -271,7 +278,7 @@ pub const Session = struct {
         return .{ .work = node.work, .session = self };
     }
 
-    /// Closes the input and queues the last Xorb so operations can drain
+    /// Closes input and queues the final Xorb. Drain any remaining operations.
     pub fn close(self: *Session) !void {
         if (self.closed) return;
         if (self.active != null) return error.ActiveFile;
@@ -290,8 +297,9 @@ pub const Session = struct {
         self.closed = true;
     }
 
-    /// Publishes the session
-    /// Returns `error.PendingOperations` while issued operations are still outstanding
+    /// Publishes the shard metadata. Manual dispatch requires `close` and returns
+    /// `error.PendingOperations` for queued or unfinished work. Concurrent sessions
+    /// close input and drain internal writes automatically.
     pub fn finish(self: *Session) !void {
         if (self.active != null) return error.ActiveFile;
         if (self.operation_failed.load(
@@ -315,8 +323,9 @@ pub const Session = struct {
         return self.packing.publish();
     }
 
-    /// Closes the input, publishes this batch and starts the next one
-    /// On `error.PendingOperations`, drain `next` and complete the operations before retrying
+    /// Closes and publishes this batch, then reopens input with the same deduplication
+    /// index. On `error.PendingOperations`, drain `next`, complete the issued
+    /// operations and retry.
     pub fn flushBatch(self: *Session) !void {
         try self.close();
         try self.finish();
@@ -458,8 +467,8 @@ pub const Session = struct {
     }
 };
 
-/// One file being added to a session
-/// Writes go through `write`, `reuse` or the embedded writer
+/// An incremental file. Use `write`, `reuse` or the embedded writer. Call `deinit`
+/// even after a successful `finish`.
 pub const File = FileFor(Session, Session.rollback, Session.finishFile);
 
 /// The queue and HTTP backends differ only in how they roll back or commit a file.
@@ -479,7 +488,8 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
         /// Lifecycle state of the file
         state: enum { active, finished, failed } = .active,
 
-        /// Discards an unfinished file and rolls back its queued work
+        /// Releases the file and rolls back uncommitted work. Storage writes already
+        /// issued can still finish.
         pub fn deinit(self: *Self) void {
             if (self.session.active == self.id and self.state != .finished) {
                 self.publisher.abort();
@@ -500,18 +510,17 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
             rollback(self.session, self.id);
         }
 
-        /// Adds the next bytes of the file
-        /// A failed write makes the file terminal
+        /// Appends bytes. A failed write ends the file and rolls back its plan.
         pub fn write(self: *Self, input: []const u8) !void {
             try self.requireActive();
             errdefer self.fail();
             try self.publisher.write(input);
         }
 
-        /// Adds a run of chunks the destination already stores
-        /// The caller proves the destination can retrieve the Xorb and that `run` matches it
-        /// A splice must fall on chunk boundaries of the new file
-        /// Direct reuse keeps the file ID but omits the whole-file SHA-256
+        /// Appends a run already present at the destination. The caller guarantees
+        /// that the nodes match the stored Xorb and the splice respects the new file's
+        /// chunk boundaries. Reuse computes the Xet ID and skips the optional
+        /// whole-file SHA-256.
         pub fn reuse(self: *Self, run: Session.Run) !void {
             try self.requireActive();
             errdefer self.fail();
@@ -531,7 +540,8 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
             return std.Io.Writer.countSplat(data, splat);
         }
 
-        /// Queues the file for the next `flushBatch` or `finish`
+        /// Queues the file for `flushBatch` or session `finish`. The file still needs
+        /// `deinit`.
         pub fn finish(self: *Self) !storage.PublishResult {
             try self.requireActive();
             self.state = .finished;

@@ -1,5 +1,5 @@
-//! Content-defined chunking for Xet uploads and downloads
-//! The default boundaries match the canonical Xet chunker
+//! Content-defined chunking for Xet. Use `Chunker` for a stream and `chunkBuffer` for
+//! a complete in-memory file.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -13,15 +13,16 @@ pub const Chunk = struct {
     hash: hashing.Hash,
 };
 
-/// What one `next` call produced
+/// One step through the input. Advance by `consumed` even when `chunk` is null.
 pub const Result = struct {
-    /// The finished chunk, or null when more input is needed
+    /// Null when no chunk is ready, including at the end of an empty file.
     chunk: ?Chunk,
     /// Number of input bytes the call took
     consumed: usize,
 };
 
-/// Chooses chunk boundaries while stateful contexts stay single-threaded
+/// A borrowed boundary detector. Do not share a mutable context across active
+/// chunkers.
 pub const Strategy = struct {
     /// Caller state passed to `next_fn` and `reset_fn`
     context: *anyopaque,
@@ -29,15 +30,14 @@ pub const Strategy = struct {
     next_fn: *const fn (
         context: *anyopaque,
         previous: []const u8,
-        /// Bytes not yet returned
         input: []const u8,
     ) anyerror!?usize,
     /// Clears state before a new file
     reset_fn: ?*const fn (context: *anyopaque) void = null,
 
-    /// Returns a boundary relative to `input`, or null when more bytes are needed
-    /// `previous` holds bytes the strategy already saw for this chunk
-    /// Returns `error.InvalidChunkBoundary` for a zero or out-of-range boundary
+    /// Returns a nonzero offset in `input` or null to continue. `previous` contains
+    /// earlier bytes of the same chunk. Out-of-range offsets return
+    /// `error.InvalidChunkBoundary`.
     pub fn next(self: Strategy, previous: []const u8, input: []const u8) !?usize {
         const boundary = try self.next_fn(self.context, previous, input) orelse return null;
         if (boundary == 0 or boundary > input.len) return error.InvalidChunkBoundary;
@@ -50,20 +50,19 @@ pub const Strategy = struct {
     }
 };
 
-/// Uses chunk boundaries at a constant byte size
+/// Fixed-size chunks for applications that control both upload and verification. These
+/// boundaries can produce different IDs from canonical Xet chunking.
 pub const Fixed = struct {
     /// Chunk size in bytes
     size: u32,
 
-    /// Creates a fixed-size strategy
-    /// Returns `error.InvalidChunkSize` for zero or more than the maximum
+    /// Accepts sizes from 1 through 128 KiB. Otherwise returns `error.InvalidChunkSize`.
     pub fn init(size: u32) !Fixed {
         if (size == 0 or size > constants.max_chunk_size) return error.InvalidChunkSize;
         return .{ .size = size };
     }
 
-    /// Returns this value as a `Strategy`
-    /// The strategy borrows `self`
+    /// Returns a strategy that borrows this value at its current address.
     pub fn strategy(self: *Fixed) Strategy {
         return .{ .context = self, .next_fn = next };
     }
@@ -77,8 +76,8 @@ pub const Fixed = struct {
     }
 };
 
-/// Splits one file from any number of input fragments
-/// `next` takes the next fragment and returns a chunk when one is complete
+/// Splits one file across any number of input fragments. Initialize once per stream,
+/// then call `reset` between files and `deinit` when done.
 pub const Chunker = struct {
     /// Holds the head of a chunk that spanned several fragments
     pending: std.ArrayList(u8),
@@ -94,8 +93,7 @@ pub const Chunker = struct {
         return .{ .pending = .empty };
     }
 
-    /// Creates a chunker with caller boundaries
-    /// The strategy is borrowed and reset first
+    /// Borrows the supplied strategy and resets it before use.
     pub fn initWith(strategy: Strategy) Chunker {
         strategy.reset();
         return .{ .pending = .empty, .strategy = strategy };
@@ -114,7 +112,9 @@ pub const Chunker = struct {
         if (self.strategy) |strategy| strategy.reset();
     }
 
-    /// Set `final` only when no later input belongs to the same file
+    /// Returns at most one chunk. Advance by `consumed` and repeat with the remaining
+    /// bytes. Set `final` on the last fragment. Consume borrowed data before the next
+    /// call or reset.
     pub fn next(
         self: *Chunker,
         allocator: std.mem.Allocator,
@@ -150,7 +150,7 @@ pub const Chunker = struct {
         };
     }
 
-    /// Returns the last chunk of a file
+    /// Flushes any buffered tail. The result has a null chunk if no bytes remain.
     pub fn finish(self: *Chunker, allocator: std.mem.Allocator) !Result {
         return self.next(allocator, &.{}, true);
     }
@@ -256,14 +256,13 @@ fn gearHash(bytes: []const u8) u64 {
     return h;
 }
 
-/// Splits a complete buffer into chunks
-/// The returned slices borrow `input`
+/// Splits a complete file at canonical boundaries. Free the returned array with
+/// `allocator.free`. Each chunk's bytes borrow `input`.
 pub fn chunkBuffer(allocator: std.mem.Allocator, input: []const u8) ![]Chunk {
     return chunkWith(allocator, input, null);
 }
 
-/// Splits a complete buffer with caller boundaries
-/// A null strategy uses the canonical Xet boundaries
+/// Like `chunkBuffer`, with optional custom boundaries. Null uses canonical chunking.
 pub fn chunkWith(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -335,9 +334,9 @@ fn isPeriodic(input: []const u8, step: usize) bool {
 pub const Batch = struct {
     chunks: [block_size / constants.min_chunk_size]Chunk = undefined,
 
-    /// Returns complete canonical chunks, leaving the tail to the caller
-    /// An empty result asks the caller to continue with the scalar chunker.
-    /// Keep the input alive until the chunks are consumed. The next call reuses the list.
+    /// Returns complete canonical chunks and leaves the tail to the caller. An empty
+    /// result requests scalar processing. The data borrows `input` and the next call
+    /// overwrites the descriptors.
     pub fn collect(self: *Batch, io: std.Io, bytes: []const u8) []const Chunk {
         const input = bytes[0..@min(bytes.len, block_size)];
         const max = constants.max_chunk_size;
@@ -403,10 +402,11 @@ pub fn canBatch(size: usize) bool {
     return size >= min_batch;
 }
 
-/// Returns chunks from a large buffer, using several cores when possible
-/// Each chunk borrows the input or the chunker until the next call
+/// Iterates one input fragment with optional parallel hashing. Keep the iterator at a
+/// stable address while `ready` borrows its batch storage. Reuse the same `Chunker`
+/// across fragments.
 pub const Iterator = struct {
-    /// Io used for the parallel path, or null to stay scalar
+    /// Runtime for parallel hashing. Null keeps the iterator on the scalar path.
     io: ?std.Io,
     input: []const u8,
     /// Chunks of the current parallel batch
@@ -418,8 +418,8 @@ pub const Iterator = struct {
     /// True when no later input belongs to the same file
     final: bool = false,
 
-    /// Returns the next chunk, or null when the input is finished
-    /// The chunk borrows `input` or the chunker until the next call
+    /// Returns a borrowed chunk or null when this fragment is exhausted. Call
+    /// `Chunker.finish` after the last fragment to collect any pending tail.
     pub fn next(
         self: *Iterator,
         c: *Chunker,

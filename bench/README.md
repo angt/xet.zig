@@ -1,6 +1,9 @@
-# Benchmark
+# Benchmarks
 
-Run the benchmarks from the repository root with `ReleaseFast`.
+Run these commands from the repository root. Start with Zig 0.17.1 and
+`ReleaseFast`. Keep the compiler, filesystem and concurrency settings fixed
+when comparing runs. The read and snapshot benchmarks run offline. The
+checkpoint benchmarks use a loopback CAS or files on an existing mount.
 
 ## Read buffers and Linux I/O
 
@@ -8,38 +11,47 @@ Run the benchmarks from the repository root with `ReleaseFast`.
 zig version
 uname -r
 zig build bench-read -Doptimize=ReleaseFast -- threaded 8
+```
+
+The last argument is a window from 1 to 64. Try 1, 8 and 32. The cold case
+uses it for reconstruction. The whole-file cache hit has one reader. The
+remaining cases use the window as the number of readers.
+
+The threaded mode uses the process I/O runtime. On Linux, compare it with
+`std.Io.Evented` using a compiler that supports both modes. The benchmark
+checks for `net_accept` in `std.Io.Operation` and rejects evented mode on Zig
+0.17.1. Both modes compile with `0.18.0-dev.1708+99ab0934a`.
+
+```sh
 zig build bench-read -Doptimize=ReleaseFast -- evented 8
 ```
 
-Use the same compiler, filesystem and worker count for each pair. The last
-argument sets the concurrency window from 1 to 64. Try 1, 8 and 32. The
-threaded mode uses the process I/O runtime. On Linux, `evented` initializes
-`std.Io.Evented` and propagates setup failures. Zig 0.17.1's Linux evented
-implementation references a missing `net_accept` operation. Use a newer
-compiler for that mode. The evented benchmarks build with Zig
-`0.18.0-dev.1708+99ab0934a`. Its Linux backend still lacks hostname lookup,
-so keep HTTP clients on threaded I/O when they need DNS.
+The host must allow io_uring setup. Setup failures stop the run. This Zig
+0.18 development snapshot also lacks Linux evented hostname lookup. Use
+threaded I/O for HTTP clients that need DNS.
 
-The benchmark writes a local Xorb and makes positional reads and writes to
-one temporary file. Each case rotates the paths, discards a warm-up round,
-and reports 12 samples per path. Every output byte is checked outside the
-timer. The OS page cache stays warm. Timings exclude fsync, HTTP, directory
-lookups and filesystem daemon overhead.
+The benchmark writes a local Xorb and makes positional reads and writes to one
+temporary file. Each case rotates the paths, discards a warm-up round, and
+reports 12 samples per path. Every output byte is checked outside the timer.
+Timings exclude fsync, HTTP, directory lookups and filesystem daemon overhead.
 
-| Case | Work per sample |
-| --- | --- |
-| cold | Reconstruct and verify a 16 MiB file from eight ranges with no retained data |
-| whole | Write all eight cached ranges as one logical read |
-| sequential | Issue sixteen 1 MiB reads in order |
-| scatter | Read all 4,096 pages of the file in permuted order |
-| tiny | Read 1,024 distinct cached 4 KiB files in permuted order |
+| Case         | Work per sample                                                |
+| ------------ | -------------------------------------------------------------- |
+| `cold`       | Verify 16 MiB from eight ranges without retaining decoded runs |
+| `whole`      | Write the cached 16 MiB file in one logical read               |
+| `sequential` | Assign sixteen 1 MiB reads in ascending offset order           |
+| `scatter`    | Read all 4,096 pages of the file in permuted order             |
+| `tiny`       | Read 1,024 distinct cached 4 KiB files in permuted order       |
 
-`stream` and `direct` bypass the decoded cache in the cold case. `stream`
-uses a file writer. `direct` decodes into a preallocated buffer and writes
-the result to the file. `copy` stages cached output in the same kind of
-preallocated buffer before writing. `writer` gives the cache
-the file writer directly. `borrow` holds the returned vector through
-`writeVecAll` and then releases it. Compare median `ns` within each case.
+With multiple readers, sequential requests can finish out of order. Here
+`cold` refers to decoded data. The OS page cache is warm.
+
+`stream` and `direct` bypass the decoded cache in the cold case. `stream` uses
+a file writer. `direct` decodes into a preallocated buffer and writes the
+result to the file. `copy` stages cached output in the same kind of
+preallocated buffer before writing. `writer` gives the cache the file writer
+directly. `borrow` holds the returned vector through `writeVecAll` and then
+releases it. Compare median `ns` within each case.
 
 ## Snapshot ingestion
 
@@ -51,28 +63,35 @@ zig build bench -Doptimize=ReleaseFast -- uring 1
 zig build bench -Doptimize=ReleaseFast -- serial dir /path/to/tree
 ```
 
-The benchmark runs offline and writes every object into one temporary file. The
-`serial` mode uses positional calls. The `threaded` and `evented` modes
-run the same `std.Io.concurrent` tasks on the chosen runtime. The Linux
-`uring` mode submits raw io_uring requests only for object writes.
+The default mode is `serial` and the default scale is one. All modes write
+objects to one temporary file. The timer includes the final file sync. Shards
+use positional writes. Xorb writes use the selected backend.
 
-For the generated cases, the scale multiplies the file count. They cover empty
-files, tiny unique and duplicate files, one chunk per Xorb, random and zero-filled
-8 MiB files, warm snapshots, one dirty chunk, and a 1,024-file tree with every
-hundredth file replaced. `dir` walks a stable tree instead and streams each file
-through a reusable buffer.
+- `serial` writes one Xorb at a time.
+- `threaded` and `evented` schedule up to eight writes with `std.Io.concurrent`.
+- `uring` submits raw Linux io_uring writes for Xorbs. Other operations use
+  the process runtime. This measures a different path from `evented`.
 
-Each case prints one CSV row with wall time, throughput, files/s, and counters
-for Xorbs, shards, references, batches and allocations.
+The scale multiplies the generated file count. Cases include empty files,
+small unique and duplicate files, one chunk per Xorb, random and zero-filled
+8 MiB inputs, warm snapshots and edits to one chunk. The mixed tree replaces
+every hundredth file in a 1,024-file tree. `dir` walks a stable tree and
+streams each regular file through a reusable buffer.
+
+Each CSV row reports elapsed time, logical throughput and counters for one
+case. Compare `logical_B` with `input_B` and `encoded_B` when reuse skips
+work. `xet_peak_B` counts live bytes at the allocator's peak.
+`backend_submits` counts Xorb write jobs, or submission calls in `uring` mode.
 
 ## Checkpoint loading
 
-`bench-checkpoint` compares the same safetensors reads through xet.zig
-and xet-core. It requires Python 3.10+ and `hf_xet==1.8.0`. Install the wheel in
-a virtual environment and put that environment's Python on `PATH`, or pass
-`-Dpython=/path/to/python`.
+`bench-checkpoint` compares safetensors reads through xet.zig and xet-core.
+Use Python 3.10+ and the `hf_xet` wheel to seed the loopback CAS. Run the
+following in a virtual environment. To select a different interpreter, pass
+`-Dpython=/path/to/python` to the Zig build.
 
 ```sh
+python3 -m pip install hf_xet==1.8.0
 zig build bench-checkpoint -Doptimize=ReleaseFast
 zig build bench-checkpoint -Doptimize=ReleaseFast -- --delay-ms 2 --rounds 6
 zig build bench-checkpoint -Doptimize=ReleaseFast -- --readers 64 --delay-ms 5 --shards 1 --tensors 16
@@ -82,9 +101,10 @@ zig build bench-checkpoint -Doptimize=ReleaseFast -- --input-shards samples/*.sa
 The fixture uploads four deterministic shards to an in-memory loopback CAS.
 Each contains 64 tensors of 256 KiB. `--input-shards` uses real local shards
 and keeps their encoded Xorbs in server memory. Both clients read the same
-stored objects, with caching disabled by default. Each trial alternates
-client order and starts a fresh process per scenario. The loader checks CRC32
-against the original files and tensors. Timings include these checks.
+stored objects, with decoded and disk chunk caches disabled by default. Each
+trial alternates client order and starts a fresh process per scenario. The
+loader checks CRC32 against the original files and tensors. Timings include
+these checks.
 
 To compare sharing and retention, rerun with each policy separately.
 
@@ -100,13 +120,13 @@ rules. Each worker gets an empty directory. `--prime` reads and checks every
 shard once in that worker before the timer and request counters start. Inspect
 `gets` and `wire_bytes` to determine actual reuse. Peak RSS includes priming.
 `--inflight-only` shares Zig reservations until their last reader leaves and
-keeps the reference chunk cache disabled. Shard caching stays disabled.
-The mounted and native Rust modes do not support these options.
+keeps the reference chunk cache disabled. Shard caching stays disabled. These
+cache options apply only to the loopback comparison with the Python binding.
 
 The default Rust client uses the released Python binding. To benchmark native
-xet-core directly, build the small adapter pinned to v1.8.0. Both native clients
-then write into the same Python-owned buffers and use native whole-file downloads
-for cache fills.
+xet-core directly, build the adapter at the revision pinned in
+[Cargo.toml](checkpoint/reference/Cargo.toml). Both native clients then write
+into Python-owned buffers and use native whole-file downloads for cache fills.
 
 ```sh
 RUSTFLAGS="-C target-cpu=native" cargo build --release --manifest-path bench/checkpoint/reference/Cargo.toml
@@ -114,39 +134,50 @@ zig build bench-checkpoint -Doptimize=ReleaseFast -- \
     --core-lib bench/checkpoint/reference/target/release/libcheckpoint_reference.so
 ```
 
-| Scenario | Measured work |
-| --- | --- |
-| `read-full` | Keep all shard bytes alive and sample anonymous RSS before releasing them. Stop before the next shard would exceed `--retain-limit-mib` of retained payload. |
-| `seq-read` | Read each shard in order into one reusable buffer of up to 16 MiB. Remote clients request one range per buffer. |
-| `range-ordered`, `range-scatter` | Fetch the eight-byte length and JSON header for every shard, then read each tensor once in file order or seeded shuffled order. |
-| `batch-ordered`, `batch-scatter` | Read shard headers concurrently, group adjacent tensor ranges within each window, then check tensors in file or shuffled order. |
-| `cold-file-batch` | Run batched scatter while complete shards download in the background. |
-| `cold-file` | Keep the cold foreground handles on remote ranges and concurrently download each complete shard into an empty directory. `--jobs` bounds background fills. |
-| `mmap-scatter` | Reopen all populated files, map them, then copy tensors in the same shuffled order. The `local` row runs the same loop on the original files. |
-| `stage-first` | Download all shards into an empty directory, then reopen and run the mapped scatter. Timing includes both phases. |
+| Scenario          | Measured work                                             |
+| ----------------- | --------------------------------------------------------- |
+| `read-full`       | Keep whole shards in memory up to the retention limit     |
+| `seq-read`        | Read in order through one reusable buffer of up to 16 MiB |
+| `range-ordered`   | Read headers, then tensors in header order                |
+| `range-scatter`   | Read headers, then tensors in seeded random order         |
+| `batch-ordered`   | Batch adjacent ranges in windows of ordered tensors       |
+| `batch-scatter`   | Batch adjacent ranges after shuffling the tensors         |
+| `cold-file-batch` | Run batched scatter during background file downloads      |
+| `cold-file`       | Run individual scatter reads during background downloads  |
+| `mmap-scatter`    | Map original or populated files and copy shuffled tensors |
+| `stage-first`     | Time both the full download and the mapped scatter        |
+
+`read-full` stops before keeping another shard would exceed
+`--retain-limit-mib` (512 by default). Memory is sampled before releasing the
+buffers. The two `cold-file` scenarios keep foreground reads on the remote
+client. `--jobs` limits background downloads (two by default). The `local`
+rows use the original files. After `cold-file`, the loader also reopens the
+populated copies for a separate `mmap-scatter` pass.
 
 `--readers N` runs only `shared-page`. A barrier releases N independent reads
-of the first 4 KiB of the same shard. Each reader verifies its own buffer.
-The Zig adapter shares one download session for partial reads. Whole-file
+of the first 4 KiB of the same shard. Each reader verifies its own buffer. The
+Zig adapter shares one download session for partial reads. Whole-file
 downloads stay verified. The CSV counts actual transfers, including requests
 from any reader that starts after the previous transfer has finished.
 
-Batched reads use up to `--range-jobs` concurrent ranges (4 by default).
-Each window holds up to `--batch-tensors` tensors (64) and `--batch-mib` MiB
-of tensor payload (16). A larger tensor runs alone. The loader reads up to
-8 KiB of each header first and fetches any missing suffix. The Rust controls
-use the same windows and merge rules with a worker pool.
+Batched reads use up to `--range-jobs` concurrent ranges (4 by default). Each
+window holds up to `--batch-tensors` tensors (64) and `--batch-mib` MiB of
+tensor payload (16). A larger tensor runs alone. The loader reads up to 8 KiB
+of each header first and fetches any missing suffix. The Rust controls use the
+same windows and merge rules with a worker pool.
 
 CSV reports foreground seconds, seconds until both foreground and fills finish
-(`ready_s`), bytes consumed, end-of-load anonymous RSS growth, process peak RSS,
-reconstruction requests, object GETs and encoded object response bytes. Setup
-and interpreter startup are outside the timer. The host page cache stays active.
-The loopback fixture issues explicit tensor ranges. FUSE page faults,
-hf-mount's adaptive readahead and the production CDN require a runner measurement.
+(`ready_s`), bytes consumed, end-of-load anonymous RSS growth, process peak
+RSS, reconstruction requests, object GETs and encoded object response bytes.
+Setup and interpreter startup are outside the timer. The host page cache stays
+active. The loopback fixture issues explicit tensor ranges. FUSE page faults,
+hf-mount's adaptive readahead and the production CDN require a runner
+measurement.
 
 On a runner, replay the filesystem workload directly. Only Python is required.
 The first two passes close and reopen every mapping. Their cache state depends
-on the mount's existing contents and whether its background fills have finished.
+on the mount's existing contents and whether its background fills have
+finished.
 
 ```sh
 python3 bench/checkpoint/bench.py --hf-home /mnt/cache \
@@ -154,21 +185,24 @@ python3 bench/checkpoint/bench.py --hf-home /mnt/cache \
     --retain-limit-mib 10240 --scenarios mmap-scatter mmap-scatter read-full seq-read
 ```
 
-`--files PATH ...` accepts explicit shard paths. `--hf-home` resolves both Hub
-cache layouts and reports which mount actually contains each resolved checkpoint.
-On a real mount the CAS counters are unavailable.
+`--files PATH ...` accepts explicit shard paths. `--hf-home` resolves Hub
+snapshot and tree layouts. Use `--scenarios info` for the resolved paths,
+sizes and mount sources. On a real mount the CAS counters are unavailable and
+there is no reference CRC to compare against.
 
 ## Mapped checkpoint cache
 
-`bench-cache` compares one immutable pack per checkpoint with one file per
-unique shard. Both layouts stream identical, verified xet.zig downloads
-into temporary files and publish by rename. The pack contains a little-endian
-header, a linear-probing table of 32-bit slots, 48-byte records (full
-Xet ID, offset, length), and contiguous uncompressed shard payloads. Each slot
-packs a one-based record number and a short fingerprint into the same word. A hit
-compares the full ID. The index has a BLAKE3 checksum. The first payload starts
-on a 4 KiB boundary and each shard starts on a 64-byte boundary. The mapping owns
-all borrowed tensor views.
+`bench-cache` compares a single immutable pack with one loose file per
+distinct shard. Both use verified xet.zig downloads. Loose files are
+published individually. The pack is published as one generation. Readers
+with the old generation open keep their original bytes.
+
+The pack stores a little-endian header, a linear-probing table of 32-bit
+slots and 48-byte records containing the full Xet ID, offset and length.
+Each slot combines a one-based record number with a short fingerprint.
+Lookups compare the full ID. The BLAKE3 checksum covers the index. The
+first payload starts on a 4 KiB boundary. Each uncompressed shard starts
+on a 64-byte boundary. Keep the mapping alive for all borrowed views.
 
 ```sh
 zig build bench-cache -Doptimize=ReleaseFast -- --states warm evict --rounds 9
@@ -177,21 +211,33 @@ zig build bench-cache -Doptimize=ReleaseFast -- --shards 1024 --tensors 1 --tens
 ```
 
 Use the same Python environment as `bench-checkpoint`. Set `TMPDIR` to the
-filesystem under test. JSONL separates verified fill, map and ID lookup, header
-parsing, first traversal, repeated traversal on live mappings, and unmapping.
-Each traversal checks the source CRC32. The sparse case rotates the selected
-shard and tensor and compares default readahead with `MADV_RANDOM` plus
-page-aligned `MADV_WILLNEED` for exactly the required index, header and tensor
-ranges on POSIX. Windows uses a read-only file mapping with the system's default
-readahead. Warm trials prime the page cache on Linux, macOS, FreeBSD and Windows.
-Use `--states evict` where Python exposes `POSIX_FADV_DONTNEED`. This asks the OS
-to discard the clean pages after syncing the files. Unavailable counters are
-reported as null. Both fills are serial by default. Set `--pack-jobs N` to
-measure concurrent downloads into the pack and compare the reported job counts.
-The fixture serves batch reconstruction and combines adjacent chunk ranges in
-one Xorb. To exercise pack fills for many small files, use
-`--shards 192 --tensors 1 --tensor-kib 1 --pack-jobs 4`. Check the number of
-reconstruction calls, object GETs and wire bytes alongside elapsed time.
-Cache fills time buffered publication and exclude a durability sync. The pack
-is a regenerable snapshot. Publication exposes the complete generation and
-pinned readers keep their previous generation.
+filesystem under test. The benchmark discards the first fill of each layout
+and alternates fill order. Both fills are serial by default. `--pack-jobs`
+controls pack workers only. Compare the reported job counts. Fill timings
+include buffered publication and exclude a durability sync.
+
+The fixture supports batch reconstruction and combines adjacent chunk
+ranges within one Xorb. To exercise pack fills for many small files, run
+
+```sh
+zig build bench-cache -Doptimize=ReleaseFast -- \
+    --shards 192 --tensors 1 --tensor-kib 1 --pack-jobs 4
+```
+
+Read the JSON lines by `kind`.
+
+- `fill` records elapsed time, logical and allocated bytes, file count,
+  reconstruction requests, object GETs and encoded response bytes.
+- `read` separates mapping and ID lookup, header parsing, the first scan,
+  a second scan on live mappings and unmapping. Both scans check CRC32.
+  Any CAS request during the read phase fails the run.
+
+Read trials shuffle the cases. The sparse case rotates the selected shard
+and tensor. On POSIX it compares default readahead with `MADV_RANDOM` and
+page-aligned `MADV_WILLNEED` for the relevant index, header and tensor pages.
+Windows uses the default mapping policy.
+
+`warm` reads the files before timing. `evict` syncs them and asks the OS
+to discard clean pages. It requires `POSIX_FADV_DONTNEED` support in Python.
+An eviction request cannot guarantee a cold disk read. Missing counters
+are reported as null.

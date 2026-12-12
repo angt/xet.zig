@@ -1,4 +1,6 @@
-//! An immutable checkpoint image. All integers on disk are little-endian.
+//! Immutable packs of decoded files. All integers on disk are little-endian.
+//! Map the image with `open`, load only the directory with `File.init` or supply the
+//! directory bytes to `Index.open`.
 const std = @import("std");
 const hashing = @import("hash.zig");
 const Io = std.Io;
@@ -8,6 +10,7 @@ const Download = @import("download.zig");
 image: []const u8,
 index: Index,
 
+/// One distinct Xet file ID and its decoded length in bytes.
 pub const Entry = extern struct { id: hashing.Hash, size: u64 };
 
 const Header = extern struct {
@@ -103,7 +106,7 @@ pub const Extent = struct {
     size: u64,
 };
 
-/// Borrows only the directory. All offsets are relative to the original image.
+/// Borrows the directory bytes. Offsets are relative to the start of the pack.
 pub const Index = struct {
     slots: []align(1) const u32,
     records: []align(1) const Record,
@@ -112,12 +115,15 @@ pub const Index = struct {
 
     pub const header_size = @sizeOf(Header);
 
-    /// Number of bytes to read or map at offset zero, including the header.
+    /// Returns the required prefix length, including the header. Pass at least
+    /// `header_size` bytes and the actual pack length. Check an allocation limit
+    /// before reading the prefix.
     pub fn byteLen(header: []const u8, file_size: u64) !usize {
         return (try Layout.read(header, file_size)).end;
     }
 
-    /// Check the directory against the actual image size. Payload data is trusted.
+    /// Checks the header and directory checksum against the supplied file size. Keep
+    /// the prefix immutable. Extents are checked at lookup. The payload is trusted.
     pub fn open(prefix: []const u8, file_size: u64) !Index {
         const l = try Layout.read(prefix, file_size);
         if (prefix.len < l.end) return error.InvalidIndex;
@@ -131,13 +137,15 @@ pub const Index = struct {
         };
     }
 
-    /// Resolve a file ID without touching the payload.
+    /// Returns a checked byte interval or null for an absent ID, without reading
+    /// payload data.
     pub fn get(index: Index, id: hashing.Hash) !?Extent {
         const r = (try probe(index.slots, index.records, id, true)).record orelse return null;
         return try index.resolve(r);
     }
 
-    /// Resolve file offsets in request order for caller-scheduled I/O.
+    /// Fills one optional extent per ID in input order. The slices must have equal
+    /// lengths.
     pub fn getMany(index: Index, ids: []const hashing.Hash, out: []?Extent) !void {
         return lookupMany(index, ids, out);
     }
@@ -151,8 +159,8 @@ pub const Index = struct {
     }
 };
 
-/// One open pack generation. Only the index is resident. The caller owns the
-/// file and must keep it unchanged until all reads have completed.
+/// An open generation with an owned index and a borrowed file handle. Keep the file
+/// open and unchanged until the last read finishes.
 pub const File = struct {
     io: Io,
     file: Io.File,
@@ -161,6 +169,8 @@ pub const File = struct {
     /// Optional source in the same authorization scope. Only absent IDs fall through.
     fallback: ?Download.Source = null,
 
+    /// Reads only the directory with positional I/O. Returns `error.IndexTooLarge`
+    /// before allocating if the prefix exceeds `limit`.
     pub fn init(a: std.mem.Allocator, io: Io, file: Io.File, limit: Io.Limit) !File {
         const size = try file.length(io);
         var header: [Index.header_size]u8 = undefined;
@@ -175,12 +185,14 @@ pub const File = struct {
         return .{ .io = io, .file = file, .index = try Index.open(bytes, size), .metadata = bytes };
     }
 
+    /// Frees the index with the allocator passed to `init`. The file remains open.
     pub fn deinit(f: *File, a: std.mem.Allocator) void {
         a.free(f.metadata);
         f.* = undefined;
     }
 
-    /// Keep this value at a stable address while the source is in use.
+    /// Borrows this value at a stable address. Only missing IDs reach `fallback`.
+    /// Invalid ranges and short local reads fail.
     pub fn source(f: *File) Download.Source {
         return .{ .context = f, .read_fn = read };
     }
@@ -206,7 +218,8 @@ pub const File = struct {
     }
 };
 
-/// Validate a complete immutable mapping. All returned slices borrow the image.
+/// Checks the directory in an immutable mapping. Keep the mapping alive for all
+/// returned slices. The checksum does not cover payload bytes.
 pub fn open(image: []const u8) !Pack {
     return .{ .image = image, .index = try Index.open(image, image.len) };
 }
@@ -220,7 +233,8 @@ fn payload(p: Pack, extent: Extent) []const u8 {
     return p.image[@intCast(extent.offset)..][0..@intCast(extent.size)];
 }
 
-/// Resolves a batch of IDs in input order. Missing IDs produce null slices.
+/// Fills one borrowed slice per ID in input order. Missing IDs produce null. The
+/// slices `ids` and `out` must have equal lengths.
 pub fn getMany(p: Pack, ids: []const hashing.Hash, out: []?[]const u8) !void {
     return lookupMany(p, ids, out);
 }
@@ -279,9 +293,11 @@ fn makeIndex(a: std.mem.Allocator, entries: []const Entry) ![]u8 {
     return index;
 }
 
-/// Atomically publish one pack. The source must verify every file and implement
-/// downloadMany([]const Download.Output) !void. Calls may overlap when max_jobs > 1.
-/// Each output writer is borrowed until downloadMany returns. Duplicate IDs are rejected.
+/// Writes a temporary pack and replaces `name` only on success. Duplicate IDs are
+/// rejected. Use a positive job count.
+/// The source implements `downloadMany` for a slice of `Download.Output`. It must
+/// verify file IDs and finish all writes before returning. The pack checks byte
+/// counts. Workers may call the source concurrently when `max_jobs` exceeds one.
 pub fn create(
     a: std.mem.Allocator,
     io: Io,
