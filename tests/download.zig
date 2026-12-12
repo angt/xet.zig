@@ -817,6 +817,43 @@ test "downloadMany shares a covering range across files and verifies each root" 
     }
 }
 
+test "pack fills reversed files with one reconstruction and one shared GET" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const first = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("AAA"), .size = 3 }});
+    const second = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("BBB"), .size = 3 }});
+    const obj = xet.hash.toHex(xet.hash.data(raw_records));
+    var replies = [_]support.HttpResponse{ .{}, .{ .body = raw_records }, .{ .status = .bad_request } };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const body = try std.fmt.allocPrint(a,
+        \\{{"files":{{
+        \\"{s}":[{{"hash":"{s}","unpacked_length":3,"range":{{"start":0,"end":1}}}}],
+        \\"{s}":[{{"hash":"{s}","unpacked_length":3,"range":{{"start":1,"end":2}}}}]}},
+        \\"fetch_info":{{"{s}":[{{"url":"{s}","range":{{"start":0,"end":2}},"url_range":{{"start":0,"end":21}}}}]}}}}
+    , .{ xet.hash.toHex(first), obj, xet.hash.toHex(second), obj, obj, url });
+    defer a.free(body);
+    replies[0].body = body;
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    try xet.Pack.create(&client, dir.dir, "cache", &.{ .{ .id = second, .size = 3 }, .{ .id = first, .size = 3 } });
+    const data = try dir.dir.readFileAlloc(io, "cache", a, .limited(8192));
+    defer a.free(data);
+    const pack = try xet.Pack.open(data);
+    try std.testing.expectEqualStrings("BBB", (try pack.get(second)).?);
+    try std.testing.expectEqualStrings("AAA", (try pack.get(first)).?);
+    try std.testing.expectEqualSlices(u8, &@as([61]u8, @splat(0)), data[4099..4160]);
+    server.exchange_mutex.lockUncancelable(io);
+    defer server.exchange_mutex.unlock(io);
+    try std.testing.expectEqual(2, server.exchanges.items.len);
+    try std.testing.expectEqualStrings("/v1/reconstructions", server.exchanges.items[0].target);
+}
+
 test "independent batches propagate worker errors and join before returning" {
     const io = std.testing.io;
     const a = std.testing.allocator;
@@ -982,7 +1019,7 @@ test "equal concurrent outputs share one transfer across batch boundaries" {
     try std.testing.expectEqualSlices(xet.hash.Node, &.{node}, lists[1].items);
 }
 
-test "readRanges joins adjacent offsets into disjoint buffers and detects short reads" {
+test "readRanges joins adjacent, overlapping and nested reads and detects short reads" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const id = xet.hash.data("file");
@@ -1006,15 +1043,22 @@ test "readRanges joins adjacent offsets into disjoint buffers and detects short 
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
     var buf: [12]u8 = @splat('!');
+    var overlap: [14]u8 = undefined;
     const ranges = [_]xet.Client.ReadRange{
         .{ .id = id, .start = 3, .dest = buf[0..4] },
         .{ .id = id, .start = 1, .dest = buf[8..10] },
         .{ .id = id, .start = std.math.maxInt(u64), .dest = buf[0..0] },
         .{ .id = id, .start = 7, .dest = buf[5..6] },
+        .{ .id = id, .start = 2, .dest = overlap[0..4] },
+        .{ .id = id, .start = 2, .dest = overlap[4..8] },
+        .{ .id = id, .start = 4, .dest = overlap[8..9] },
+        .{ .id = id, .start = 7, .dest = overlap[9..10] },
+        .{ .id = id, .start = 3, .dest = overlap[10..14] },
     };
     try std.testing.expectError(error.InvalidConcurrency, client.readRanges(&ranges, 0));
     try client.readRanges(&ranges, 4);
     try std.testing.expectEqualStrings("3456!7!!12!!", &buf);
+    try std.testing.expectEqualStrings("23452345473456", &overlap);
     try std.testing.expectError(error.InvalidRange, client.readRanges(&.{.{ .id = id, .start = std.math.maxInt(u64), .dest = buf[0..2] }}, 1));
     try std.testing.expectError(error.SizeMismatch, client.readRanges(&.{.{ .id = id, .start = 1, .dest = &buf }}, 1));
     try server.finish();

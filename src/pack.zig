@@ -3,6 +3,7 @@ const std = @import("std");
 const hashing = @import("hash.zig");
 const Client = @import("http.zig").Client;
 const Pack = @This();
+const DownloadBatch = @import("http.zig").DownloadBatch;
 
 image: []const u8,
 slots: []align(1) const u32,
@@ -19,7 +20,19 @@ const Header = extern struct {
     checksum: [32]u8 = @splat(0),
 };
 
-const Record = extern struct { id: hashing.Hash, start_le: u64, size_le: u64 };
+const Record = extern struct {
+    id: hashing.Hash,
+    start_le: u64,
+    size_le: u64,
+
+    fn offset(r: Record) u64 {
+        return std.mem.littleToNative(u64, r.start_le);
+    }
+
+    fn len(r: Record) u64 {
+        return std.mem.littleToNative(u64, r.size_le);
+    }
+};
 
 comptime {
     std.debug.assert(@sizeOf(Header) == 64 and @offsetOf(Header, "checksum") == 32);
@@ -111,8 +124,8 @@ pub fn get(p: Pack, id: hashing.Hash) !?[]const u8 {
 }
 
 fn payload(p: Pack, r: *align(1) const Record) ![]const u8 {
-    const start = std.mem.littleToNative(u64, r.start_le);
-    const size = std.mem.littleToNative(u64, r.size_le);
+    const start = r.offset();
+    const size = r.len();
     const end, const overflow = @addWithOverflow(start, size);
     if (overflow != 0 or start < p.data_start or start % 64 != 0 or end > p.image.len) return error.InvalidIndex;
     return p.image[@intCast(start)..@intCast(end)];
@@ -172,10 +185,10 @@ pub fn create(client: *Client, dir: std.Io.Dir, name: []const u8, entries: []con
     try createConcurrent(client, dir, name, entries, 1);
 }
 
-/// Builds one pack using up to max_jobs independent whole-file downloads.
+/// Builds one pack using up to max_jobs workers. Small files share a reconstruction request.
 /// Concurrent downloads require a thread-safe client allocator.
 pub fn createConcurrent(client: *Client, dir: std.Io.Dir, name: []const u8, entries: []const Entry, max_jobs: usize) !void {
-    try publish(client.allocator, client.http_client.io, dir, name, entries, client, max_jobs);
+    try publish(client.allocator, client.http_client.io, dir, name, entries, DownloadBatch{ .client = client }, max_jobs);
 }
 
 fn publish(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, entries: []const Entry, source: anytype, max_jobs: usize) !void {
@@ -190,27 +203,58 @@ fn publish(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, 
         const l = try Layout.init(entries.len);
         const records = std.mem.bytesAsSlice(Record, index[l.records..l.end]);
         var next = std.atomic.Value(usize).init(0);
-        try @import("concurrent.zig").runWorkers(a, io, @min(max_jobs, entries.len), fill, .{ source, tmp.file, io, records, &next });
+        const jobs = @min(max_jobs, entries.len);
+        const limit = @min(DownloadBatch.limit, 1 + (entries.len - 1) / jobs);
+        try @import("concurrent.zig").runWorkers(a, io, jobs, fill, .{ source, tmp.file, io, records, &next, limit });
     }
     try tmp.replace(io);
 }
 
-fn fill(source: anytype, file: std.Io.File, io: std.Io, records: []align(1) const Record, next: *std.atomic.Value(usize)) anyerror!void {
+fn fill(source: anytype, file: std.Io.File, io: std.Io, records: []align(1) const Record, next: *std.atomic.Value(usize), limit: usize) anyerror!void {
     var buf: [64 * 1024]u8 = undefined;
     var writer = file.writer(io, &buf);
-    while (true) {
-        const i = next.fetchAdd(1, .monotonic);
-        if (i >= records.len) break;
-        const r = records[i];
-        const start = std.mem.littleToNative(u64, r.start_le);
+    var i = next.load(.monotonic);
+    while (i < records.len) {
+        const start = records[i].offset();
+        var end = i + 1;
+        while (end < records.len and end - i < limit) : (end += 1) {
+            const r = records[end];
+            if (r.offset() + r.len() - start > buf.len) break;
+        }
+        if (next.cmpxchgStrong(i, end, .monotonic, .monotonic)) |other| {
+            i = other;
+            continue;
+        }
         if (writer.logicalPos() != start) try writer.seekTo(start);
-        _ = try source.download(r.id, &writer.interface, .{});
-        const end = writer.logicalPos();
-        if (end - start != std.mem.littleToNative(u64, r.size_le)) return error.SizeMismatch;
-        if (i + 1 < records.len) try writer.interface.splatByteAll(0, @intCast((0 -% end) & 63));
+        const last = records[end - 1];
+        const stop = last.offset() + last.len();
+        if (end == i + 1) {
+            try source.download(&.{.{ .id = last.id, .writer = &writer.interface }});
+            if (writer.logicalPos() != stop) return error.SizeMismatch;
+        } else {
+            const bytes = try writer.interface.writableSlice(@intCast(stop - start));
+            try fillBatch(source, records[i..end], bytes);
+        }
+        if (end < records.len) try writer.interface.splatByteAll(0, @intCast((0 -% stop) & 63));
+        i = next.load(.monotonic);
     }
     try writer.interface.flush();
     if (writer.mode != .positional) return error.Unseekable;
+}
+
+fn fillBatch(source: anytype, batch: []align(1) const Record, bytes: []u8) !void {
+    var writers: [DownloadBatch.limit]std.Io.Writer = undefined;
+    var outputs: [DownloadBatch.limit]Client.Output = undefined;
+    var end: usize = 0;
+    for (batch, 0..) |r, i| {
+        const start: usize = @intCast(r.offset() - batch[0].offset());
+        @memset(bytes[end..start], 0);
+        end = start + @as(usize, @intCast(r.len()));
+        writers[i] = .fixed(bytes[start..end]);
+        outputs[i] = .{ .id = r.id, .writer = &writers[i] };
+    }
+    try source.download(outputs[0..batch.len]);
+    for (writers[0..batch.len]) |w| if (w.end != w.buffer.len) return error.SizeMismatch;
 }
 
 test "full IDs distinguish collisions, including the empty file" {
@@ -244,9 +288,8 @@ test "failed fill preserves the old generation and pinned readers survive replac
     defer tmp.cleanup();
     const Source = struct {
         data: []const u8,
-        fn download(self: @This(), _: hashing.Hash, w: *std.Io.Writer, _: Client.DownloadOptions) !u64 {
-            try w.writeAll(self.data);
-            return self.data.len;
+        fn download(self: @This(), outputs: []const Client.Output) !void {
+            for (outputs) |out| try out.writer.writeAll(self.data);
         }
     };
     const first = Entry{ .id = hashing.data("first"), .size = 5 };
@@ -326,10 +369,11 @@ test "late verification error discards a partially written replacement" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const Source = struct {
-        fn download(_: @This(), id: hashing.Hash, w: *std.Io.Writer, _: Client.DownloadOptions) !u64 {
-            try w.writeByte(id[0]);
-            if (id[0] == 2) return error.HashMismatch;
-            return 1;
+        fn download(_: @This(), outputs: []const Client.Output) !void {
+            for (outputs) |out| {
+                try out.writer.writeByte(out.id[0]);
+                if (out.id[0] == 2) return error.HashMismatch;
+            }
         }
     };
     var files: [2]Entry = @splat(.{ .id = hashing.zero, .size = 1 });
@@ -385,11 +429,12 @@ test "parallel fills preserve padding, a trailing empty shard and the old image 
     defer dir.cleanup();
     const Source = struct {
         bad: bool = false,
-        fn download(self: @This(), id: hashing.Hash, w: *std.Io.Writer, _: Client.DownloadOptions) !u64 {
-            const n = std.mem.readInt(u32, id[0..4], .little);
-            try w.splatByteAll(id[0], n);
-            if (self.bad and n == 65537) return error.HashMismatch;
-            return n;
+        fn download(self: @This(), outputs: []const Client.Output) !void {
+            for (outputs) |out| {
+                const n = std.mem.readInt(u32, out.id[0..4], .little);
+                try out.writer.splatByteAll(out.id[0], n);
+                if (self.bad and n == 65537) return error.HashMismatch;
+            }
         }
     };
     var entries: [5]Entry = undefined;

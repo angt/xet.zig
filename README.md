@@ -71,9 +71,11 @@ const shard = try pack.get(file_id) orelse return error.CacheMiss;
 ```
 
 Use `pack.getMany(ids, results)` for a batch. Each result borrows from the same
-mapping and a missing ID returns null. To overlap whole-file downloads, use
-`xet.Pack.createConcurrent(&client, dir, "checkpoint.pack", entries, jobs)` with
-a thread-safe client allocator. `create` downloads one file at a time.
+mapping and a missing ID returns null. Both constructors batch small files
+that fit together in a worker's 64 KiB buffer and stream larger files.
+`create` uses one worker. For parallel fills, use
+`xet.Pack.createConcurrent(&client, dir, "checkpoint.pack", entries, jobs)`
+with a thread-safe client allocator.
 
 ## Upload a set of files
 
@@ -98,16 +100,21 @@ Call `flushBatch()` between files to publish each batch and release its file
 plans. A flushed batch is visible immediately and survives a later failure. The
 session keeps its chunk index and ordered results across flushes.
 
+Set `session.dedup_source` to an `xet.Upload.Source` to reuse a caller-owned
+index of chunks known to exist at the destination. The session checks its own
+index and shard hints first, then the caller index, then the remote probe policy.
+Keep the source alive throughout the session. Return null for a miss.
+
 `downloadMany(outputs)` reads whole files in input order, batching as many as
 fit. With independent writers and a thread-safe client allocator,
 `downloadManyConcurrent(outputs, 4)` keeps up to four batches in flight, and
 repeated IDs within a window share one verified stream.
 
-For independent byte ranges with known offsets, pass the destination slices in
-any order. The client joins adjacent ranges of the same file and fetches up to
-the requested number of runs concurrently. Each range uses the same integrity
-semantics as a partial `download`. The caller controls the payload memory by
-choosing how many slices to submit together.
+For independent byte ranges with known offsets, pass disjoint destination slices
+in any order. Within a call the client joins overlapping and adjacent ranges of
+the same file and fetches up to the requested number of runs concurrently.
+Each range has the same integrity guarantees as a partial `download`. The caller
+controls payload memory by choosing how many slices to submit together.
 
 ```zig
 try client.readRanges(&.{
@@ -120,7 +127,9 @@ try client.readRanges(&.{
 
 Pass a caller-owned list to record one entry per chunk, including reused
 chunks. Whole-file downloads accept the same list through `.chunks`, both in
-`xet.Client.download` and in each `xet.Client.Output`.
+`xet.Client.download` and in each `xet.Client.Output`. The same slice of
+`xet.hash.Node` works with `xet.Download.init` and `xet.Upload.Run`. Keep the
+Xorb placements separately when you need to reuse runs on upload.
 
 ```zig
 var chunks: std.ArrayList(xet.hash.Node) = .empty;

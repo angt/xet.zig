@@ -633,7 +633,7 @@ pub fn consumeVerified(
 
 fn expectedFileHash(expected: []const ExpectedChunk) !hashing.Hash {
     var nodes: hashing.Aggregator = .{};
-    for (expected) |chunk| try nodes.add(.{ .hash = chunk.hash, .size = chunk.size });
+    for (expected) |chunk| try nodes.add(chunk);
     return nodes.fileHash();
 }
 
@@ -676,7 +676,7 @@ const ChunkVerifier = struct {
             const expected = self.expected[self.index];
             if (expected.size == 0 or expected.size > constants.max_chunk_size) return error.InvalidChunkSize;
             if (self.pending.items.len > expected.size) return error.SizeMismatch;
-            const needed = expected.size - self.pending.items.len;
+            const needed = @as(usize, @intCast(expected.size)) - self.pending.items.len;
             const count = @min(needed, remaining.len);
             const part = remaining[0..count];
             remaining = remaining[count..];

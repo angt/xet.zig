@@ -23,12 +23,7 @@ pub const Compression = enum(u8) {
 pub const Chunk = chunker.Chunk;
 
 /// Target chunk metadata a decoded stream must reproduce exactly
-pub const ExpectedChunk = struct {
-    /// Expected hash of the chunk
-    hash: hashing.Hash,
-    /// Expected size of the chunk
-    size: u32,
-};
+pub const ExpectedChunk = hashing.Node;
 
 /// A finished Xorb object and the metadata that describes it
 pub const Serialized = struct {
@@ -543,7 +538,7 @@ pub fn decodeFrames(
             continue;
         }
         if (expected) |chunks| {
-            if (raw_size != @as(usize, chunks[index - start].size)) return error.SizeMismatch;
+            if (raw_size != chunks[index - start].size) return error.SizeMismatch;
         }
 
         const compression = std.enums.fromInt(Compression, header[4]) orelse

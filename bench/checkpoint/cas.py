@@ -83,6 +83,26 @@ class CAS(ThreadingHTTPServer):
             "xorbs" if version == "v2" else "fetch_info": locations,
         }
 
+    def batch(self, keys):
+        files, ranges, fetches = {}, {}, {}
+        for key in keys:
+            files[key] = self.plan(key, 0, 1 << 64, "v1")["terms"]
+            for obj, _, a, b in self.files[key]:
+                ranges.setdefault(obj, []).append((a, b))
+        for obj, spans in ranges.items():
+            wire = self.objects[obj][2]
+            grants = fetches[obj] = []
+            for a, b in sorted(spans):
+                if grants and a <= grants[-1]["range"]["end"]:
+                    previous = grants.pop()["range"]
+                    a, b = previous["start"], max(previous["end"], b)
+                grants.append(dict(
+                    url=f"{self.url}/object/{obj}/{wire[a]}/{wire[b]}",
+                    range=dict(start=a, end=b),
+                    url_range=dict(start=wire[a], end=wire[b] - 1),
+                ))
+        return dict(files=files, fetch_info=fetches)
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -103,6 +123,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         data = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/v1/reconstructions":
+            keys = [item["hash"] for item in json.loads(data)]
+            if any(key not in self.server.files for key in keys):
+                return self.reply(404)
+            with self.server.lock:
+                self.server.counts["plans"] += 1
+            if self.server.delay:
+                time.sleep(self.server.delay)
+            return self.reply(200, self.server.batch(keys))
         if self.path.startswith("/v1/xorbs/"):
             self.server.add_object(self.path.rsplit("/", 1)[1], data)
             return self.reply(200, {"was_inserted": True})

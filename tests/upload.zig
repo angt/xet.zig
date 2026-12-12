@@ -182,6 +182,35 @@ fn captureUpload(
     return .{ .result = published, .shard = try allocator.dupe(u8, shard_bytes) };
 }
 
+test "HTTP uploads consult a caller index before probing and fall back on misses" {
+    const a = std.testing.allocator;
+    var package = try xet.store.pack(a, "old", .{});
+    defer package.deinit(a);
+    var index = xet.dedup.SessionIndex.init(a);
+    defer index.deinit();
+    try std.testing.expect(try index.addGlobalOwned(try a.dupe(u8, package.shard_bytes), 0));
+
+    var server = try support.Loopback.init(a, std.testing.io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try xet.Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    session.dedup_source = index.source();
+    try support.addBytes(&session, "old");
+    try support.addBytes(&session, "AAA");
+    try session.finish();
+    try server.finish();
+    const requests = server.exchanges.items;
+    try checkCapturedHttpObjects(requests, true);
+    try std.testing.expect(std.mem.endsWith(u8, requests[0].target, &xet.hash.toHex(xet.hash.data("AAA"))));
+    try std.testing.expectEqual(package.file_hash, session.results()[0].file_hash);
+    const reader = try xet.shard.Reader.init(try capturedHttpShard(requests));
+    const file = (try reader.findFile(package.file_hash)).?;
+    try std.testing.expectEqual(package.objects[0].hash, (try file.segment(0)).xorb_hash);
+}
+
 test "HTTP flushBatch publishes committed files and preserves all result IDs" {
     const a = std.testing.allocator;
     const io = std.testing.io;

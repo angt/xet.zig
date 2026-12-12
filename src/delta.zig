@@ -319,7 +319,7 @@ pub const Cursor = struct {
 
     fn chunkAt(self: *const Cursor, index: usize, offset: u64) module.TargetChunk {
         const expected = self.expected_chunks[index];
-        return .{ .index = index, .offset = offset, .hash = expected.hash, .size = expected.size };
+        return .{ .index = index, .offset = offset, .hash = expected.hash, .size = @intCast(expected.size) };
     }
 
     fn matchAt(self: *const Cursor, index: usize, offset: u64) !?module.BaseMatch {
@@ -380,7 +380,7 @@ pub fn validateTarget(
                 return error.InvalidChunkSize;
             term_size = std.math.add(u64, term_size, chunk.size) catch return error.InvalidSize;
             total = std.math.add(u64, total, chunk.size) catch return error.InvalidSize;
-            if (target.file_hash != null) try nodes.add(.{ .hash = chunk.hash, .size = chunk.size });
+            if (target.file_hash != null) try nodes.add(chunk);
         }
         if (term_size != term.unpacked_length) return error.SizeMismatch;
         next += count;

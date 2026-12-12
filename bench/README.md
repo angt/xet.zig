@@ -123,6 +123,10 @@ Use `--states evict` where Python exposes `POSIX_FADV_DONTNEED`. This asks the O
 to discard the clean pages after syncing the files. Unavailable counters are
 reported as null. Both fills are serial by default. Set `--pack-jobs N` to
 measure concurrent downloads into the pack and compare the reported job counts.
+The fixture serves batch reconstruction and combines adjacent chunk ranges in
+one Xorb. To exercise pack fills for many small files, use
+`--shards 192 --tensors 1 --tensor-kib 1 --pack-jobs 4`. Check the number of
+reconstruction calls, object GETs and wire bytes alongside elapsed time.
 Cache fills time buffered publication and exclude a durability sync. The pack
 is a regenerable snapshot. Publication exposes the complete generation and
 pinned readers keep their previous generation.

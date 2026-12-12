@@ -77,19 +77,18 @@ fn seed(out: *Output, tmp: *const std.Io.File.Atomic, bytes: []const u8) !Index 
     const split = stored.len - out.counts.shard_bytes;
     if (std.hash.Wyhash.hash(0, stored[0..split]) != checksum) return error.InvalidSeed;
     var target = try xet.Download.fromShard(Temp, stored[split..], file.file_hash);
-    defer target.deinit(Temp);
+    defer target.plan.deinit(Temp);
+    errdefer Temp.free(target.chunks);
     if (target.plan.terms.len != 1 or target.plan.terms[0].range.start != 0 or target.chunks.len < 3) return error.InvalidFixture;
     var index: Index = .{
-        .nodes = try Temp.alloc(xet.hash.Node, target.chunks.len),
+        .nodes = target.chunks,
         .object = target.plan.terms[0].hash,
         .file_id = file.file_hash,
         .by_hash = .empty,
     };
-    errdefer index.deinit();
-    for (target.chunks, index.nodes, 0..) |chunk, *node, i| {
-        node.* = .{ .hash = chunk.hash, .size = chunk.size };
-        try index.by_hash.putNoClobber(Temp, chunk.hash, @intCast(i));
-    }
+    errdefer index.by_hash.deinit(Temp);
+    for (index.nodes, 0..) |node, i|
+        try index.by_hash.putNoClobber(Temp, node.hash, @intCast(i));
     return index;
 }
 

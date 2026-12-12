@@ -206,7 +206,7 @@ pub const Client = struct {
         }
     };
 
-    /// Fills independent buffers in any input order. Adjacent ranges share a download.
+    /// Fills independent buffers in any input order. Overlapping and adjacent ranges share a download.
     /// Partial reads have the same integrity contract as download with a range.
     /// Use disjoint destinations and a thread-safe allocator when concurrency exceeds one.
     /// On failure some buffers may be partially filled.
@@ -235,45 +235,50 @@ pub const Client = struct {
             if (!ordered) std.mem.sort(ReadRange, items, {}, ReadRange.less);
         }
         const sorted: []const ReadRange = owned orelse ranges;
-        var workers: usize = 0;
-        var i: usize = 0;
+        const first = rangeRun(sorted);
+        if (first.len == count) return self.readRun(sorted, first.last);
+        var workers: usize = 1;
+        var i = first.len;
         while (workers < concurrency and i < count) : (workers += 1)
-            i = rangeRunEnd(sorted, i);
-        if (workers == 1 and i == count) return self.readRun(sorted);
+            i += rangeRun(sorted[i..]).len;
         var next: std.atomic.Value(usize) = .init(0);
         try concurrent.runWorkers(self.allocator, self.http_client.io, workers, readRuns, .{ self, sorted, &next });
     }
 
-    fn rangeRunEnd(ranges: []const ReadRange, start: usize) usize {
-        var end = start + 1;
-        while (end < ranges.len and hashing.eql(ranges[start].id, ranges[end].id) and
-            ranges[end].start != 0 and ranges[end].start - 1 == ranges[end - 1].last()) end += 1;
-        return end;
+    fn rangeRun(ranges: []const ReadRange) struct { len: usize, last: u64 } {
+        var last = ranges[0].last();
+        for (ranges[1..], 1..) |r, i| {
+            if (r.start > last +| 1 or !hashing.eql(ranges[0].id, r.id)) return .{ .len = i, .last = last };
+            last = @max(last, r.last());
+        }
+        return .{ .len = ranges.len, .last = last };
     }
 
     fn readRuns(self: *Client, ranges: []const ReadRange, next: *std.atomic.Value(usize)) !void {
         var start = next.load(.monotonic);
         while (start < ranges.len) {
-            const end = rangeRunEnd(ranges, start);
+            const run = rangeRun(ranges[start..]);
+            const end = start + run.len;
             if (next.cmpxchgStrong(start, end, .monotonic, .monotonic)) |other| {
                 start = other;
                 continue;
             }
-            try self.readRun(ranges[start..end]);
+            try self.readRun(ranges[start..end], run.last);
             start = next.load(.monotonic);
         }
     }
 
-    fn readRun(self: *Client, ranges: []const ReadRange) !void {
+    fn readRun(self: *Client, ranges: []const ReadRange, last: u64) !void {
         var out = RangeOutput{
             .writer = .{ .buffer = ranges[0].dest, .vtable = &.{ .drain = RangeOutput.drain } },
+            .start = ranges[0].start,
             .remaining = ranges[1..],
         };
         _ = try self.download(ranges[0].id, &out.writer, .{
-            .range = .{ .start = ranges[0].start, .end = ranges[ranges.len - 1].last() },
+            .range = .{ .start = ranges[0].start, .end = last },
             .window = 1,
         });
-        if (out.remaining.len != 0 or out.writer.end != out.writer.buffer.len) return error.SizeMismatch;
+        if (out.writer.end != out.writer.buffer.len or out.advance()) return error.SizeMismatch;
     }
 
     /// One file and the writer that receives it
@@ -668,16 +673,30 @@ const Fan = struct {
 
 const RangeOutput = struct {
     writer: std.Io.Writer,
+    start: u64,
     remaining: []const Client.ReadRange,
+
+    /// Copy the covered prefix from the last full destination and expose only the missing suffix.
+    fn advance(self: *RangeOutput) bool {
+        const w = &self.writer;
+        while (self.remaining.len != 0) {
+            const r = self.remaining[0];
+            self.remaining = self.remaining[1..];
+            const covered = w.buffer[@intCast(r.start - self.start)..];
+            const n = @min(r.dest.len, covered.len);
+            @memcpy(r.dest[0..n], covered[0..n]);
+            if (n == r.dest.len) continue;
+            self.start = r.start;
+            w.buffer = r.dest;
+            w.end = n;
+            return true;
+        }
+        return false;
+    }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *RangeOutput = @alignCast(@fieldParentPtr("writer", w));
-        if (w.end == w.buffer.len) {
-            if (self.remaining.len == 0) return error.WriteFailed;
-            w.buffer = self.remaining[0].dest;
-            w.end = 0;
-            self.remaining = self.remaining[1..];
-        }
+        if (w.end == w.buffer.len and !self.advance()) return error.WriteFailed;
         for (data, 0..) |part, i| {
             if (part.len == 0 or (i == data.len - 1 and splat == 0)) continue;
             const n = @min(w.buffer.len - w.end, part.len);
@@ -691,9 +710,17 @@ const RangeOutput = struct {
 
 /// Batches up to 48 file IDs and checks every file against its trusted root
 /// A shared GET keeps one signed URL and one Xorb for eligible files
-const DownloadBatch = struct {
-    const limit = 48;
+pub const DownloadBatch = struct {
+    pub const limit = 48;
     const max_bytes = 8 * 1024 * 1024;
+
+    client: *Client,
+
+    /// One worker may reorder independent outputs to share a covering Xorb range.
+    pub fn download(self: DownloadBatch, outputs: []const Client.Output) !void {
+        std.debug.assert(outputs.len > 0 and outputs.len <= limit);
+        return run(self.client, outputs, 1);
+    }
 
     fn nextBatchSize(outputs: []const Client.Output) usize {
         const batch = outputs[0..@min(outputs.len, limit)];
@@ -1139,6 +1166,8 @@ pub const UploadSession = struct {
     allocator: std.mem.Allocator,
     /// Packing limits and compression
     opts: storage.PackOptions,
+    /// Optional caller index of chunks present at this destination, consulted before network probes.
+    dedup_source: ?storage.DedupSource = null,
     /// Whether the first chunk probe runs per file or once per session
     first_chunk_probe: enum { per_file, per_session } = .per_file,
     /// Most Xorbs sent at once, set before the first file
@@ -1221,7 +1250,7 @@ pub const UploadSession = struct {
         };
         var opts = storage.PublisherOptions.fromPack(self.opts);
         opts.io = self.client.http_client.io;
-        opts.dedup_source = self.global.source();
+        opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query };
         var file: UploadFile = .{ .session = self, .publisher = undefined, .id = id };
         try self.packing.beginInto(&file.publisher, opts, null);
         return file;
@@ -1331,10 +1360,6 @@ const GlobalDedup = struct {
         self.index.rollback(&self.point);
     }
 
-    fn source(self: *GlobalDedup) storage.DedupSource {
-        return .{ .context = self, .query_fn = query };
-    }
-
     fn addXorb(raw: *anyopaque, item: shard.Xorb) !void {
         const self: *GlobalDedup = @ptrCast(@alignCast(raw));
         try self.index.addXorb(item);
@@ -1345,11 +1370,15 @@ const GlobalDedup = struct {
         allocator: std.mem.Allocator,
         hashes: []const hashing.Hash,
     ) !?dedup.Match {
-        const self: *GlobalDedup = @ptrCast(@alignCast(raw));
+        const session: *UploadSession = @ptrCast(@alignCast(raw));
+        const self = &session.global;
         const allow_remote = self.first_query or dedup.eligible(hashes[0]);
         self.first_query = false;
         const local = self.index.source();
         if (try local.query(allocator, hashes)) |match| return match;
+        if (session.dedup_source) |source| {
+            if (try source.query(allocator, hashes)) |match| return match;
+        }
         if (!allow_remote) return null;
         const bytes = self.fetch(allocator, hashes[0]) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
