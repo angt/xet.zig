@@ -9,7 +9,7 @@ const window = 8;
 const Ring = if (builtin.os.tag == .linux) std.os.linux.IoUring else void;
 
 /// How the benchmark submits object writes
-pub const Mode = enum { serial, threaded, uring };
+pub const Mode = enum { serial, threaded, evented, uring };
 /// What one measured case reported
 pub const Counts = struct {
     /// Xorbs written
@@ -33,7 +33,7 @@ const Job = struct {
     op: xet.Upload.Operation,
     /// Byte offset of the payload in the temporary file
     offset: u64,
-    /// Running write, when the backend is threaded
+    /// Running write on the selected Io backend
     future: ?Io.Future(Io.File.WritePositionalError!void) = null,
 };
 
@@ -109,7 +109,7 @@ pub fn pump(self: *Self, upload: *xet.Upload) !void {
         self.counts.bytes += bytes.len;
         self.counts.peak_ops = @max(self.counts.peak_ops, self.len);
         if (self.mode != .uring) self.counts.submits += 1;
-        if (self.mode == .threaded) {
+        if (self.mode == .threaded or self.mode == .evented) {
             job.future = try self.io.concurrent(Io.File.writePositionalAll, .{ self.file, self.io, bytes, job.offset });
         }
         if (self.mode == .serial or self.len == window) try self.flush();
@@ -135,7 +135,7 @@ pub fn flush(self: *Self) !void {
     switch (self.mode) {
         .serial => for (self.jobs[0..self.len]) |job|
             try self.file.writePositionalAll(self.io, job.op.work.store.data, job.offset),
-        .threaded => for (self.jobs[0..self.len]) |*job| {
+        .threaded, .evented => for (self.jobs[0..self.len]) |*job| {
             const result = job.future.?.await(self.io);
             job.future = null;
             try result;

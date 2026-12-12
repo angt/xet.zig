@@ -10,7 +10,6 @@ const Source = struct {
     opens: std.atomic.Value(usize) = .init(0),
     gate: Io.Event = .unset,
     blocked: bool = false,
-    reader: Io.Reader = undefined,
 
     const parts = [_][]const u8{ "aaa", "BBBB", "cc" };
 
@@ -29,11 +28,14 @@ const Source = struct {
         _ = s.opens.fetchAdd(1, .monotonic);
         if (s.blocked) try s.gate.wait(io);
         const range = req.byte_range.?;
-        s.reader = .fixed(s.object.bytes[range.start .. range.end + 1]);
-        return &s.reader;
+        const reader = try a.create(Io.Reader);
+        reader.* = .fixed(s.object.bytes[range.start .. range.end + 1]);
+        return reader;
     }
 
-    fn close(_: *anyopaque, _: *Io.Reader) void {}
+    fn close(_: *anyopaque, reader: *Io.Reader) void {
+        a.destroy(reader);
+    }
 
     fn plan(s: *Source, first: u32, end: u32, url: []const u8) !xet.recon.Plan {
         var size: u32 = 0;
@@ -332,4 +334,92 @@ test "Xorb cache verifies repeated subranges across frame groups and partial chu
         try std.testing.expectEqual(1, c.stats().entries);
     }
     try std.testing.expectEqual(2, s.opens.load(.monotonic));
+}
+
+test "Xorb cache borrows a clipped vector, pins every run and releases after writer failure" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var first = try s.plan(0, 1, "first");
+    defer first.deinit(a);
+    var last = try s.plan(1, 3, "last");
+    defer last.deinit(a);
+    var plan = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
+    defer plan.deinit(a);
+    const id = try fileId("aaaBBBBcc");
+    plan.file_hash = id;
+    var c = try Cache.init(a, io, .{ .max_entries = 2, .retain = false });
+    defer c.deinit();
+    var sub = sub: {
+        var full = (try c.borrowPlan(a, &plan, s.opener(), .{ .window = 2 })).?;
+        defer full.release();
+        try std.testing.expect(full.verified);
+        try std.testing.expectEqual(9, full.len);
+        try std.testing.expectEqual(2, full.buffers().len);
+        var view = (try c.borrow(id, .{ .start = 2, .end = 7 })).?;
+        try std.testing.expectEqual(full.buffers()[0].ptr + 2, view.buffers()[0].ptr);
+        try std.testing.expectEqual(full.buffers()[1].ptr, view.buffers()[1].ptr);
+        break :sub view;
+    };
+    {
+        defer sub.release();
+        var other = try s.plan(0, 3, "other");
+        defer other.deinit(a);
+        try std.testing.expect(try c.borrowPlan(a, &other, s.opener(), .{}) == null);
+        try std.testing.expectEqual(2, c.stats().entries);
+        var tiny: Io.Writer = .fixed(&.{});
+        try std.testing.expectError(error.WriteFailed, c.write(id, null, &tiny));
+        const Short = struct {
+            writer: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+            bytes: [6]u8 = undefined,
+            used: usize = 0,
+
+            fn drain(w: *Io.Writer, data: []const []const u8, _: usize) Io.Writer.Error!usize {
+                const self: *@This() = @fieldParentPtr("writer", w);
+                const n = @min(2, data[0].len);
+                @memcpy(self.bytes[self.used..][0..n], data[0][0..n]);
+                self.used += n;
+                return n;
+            }
+        };
+        var short: Short = .{};
+        try short.writer.writeVecAll(sub.buffers());
+        try std.testing.expectEqualStrings("aBBBBc", &short.bytes);
+        try std.testing.expectEqual(6, sub.len);
+        try std.testing.expectEqualStrings("a", sub.buffers()[0]);
+        try std.testing.expectEqualStrings("BBBBc", sub.buffers()[1]);
+    }
+    try std.testing.expectEqual(0, c.stats().entries);
+    plan.file_hash = null;
+    plan.offset_into_first_range = 4;
+    plan.output_length = 3;
+    var tail = (try c.borrowPlan(a, &plan, s.opener(), .{})).?;
+    defer tail.release();
+    try std.testing.expect(!tail.verified);
+    try std.testing.expectEqualStrings("BBB", tail.buffers()[0]);
+    try std.testing.expectEqual(3, s.opens.load(.monotonic));
+    try std.testing.expect(try c.borrow(id, null) == null);
+}
+
+test "Xorb cache unwinds every pin if growing a borrowed vector fails" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var first = try s.plan(0, 1, "first");
+    defer first.deinit(a);
+    var last = try s.plan(1, 3, "last");
+    defer last.deinit(a);
+    var plan = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
+    defer plan.deinit(a);
+    plan.file_hash = try fileId("aaaBBBBcc");
+    const Check = struct {
+        fn run(alloc: std.mem.Allocator, source: *Source, p: *const xet.recon.Plan) !void {
+            var c = try Cache.init(alloc, io, .{ .max_entries = 2, .retain = false });
+            defer c.deinit();
+            var cold = (try c.borrowPlan(alloc, p, source.opener(), .{})).?;
+            defer cold.release();
+            var warm = (try c.borrow(p.file_hash.?, null)).?;
+            defer warm.release();
+            try std.testing.expectEqual(cold.len, warm.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &s, &plan });
 }

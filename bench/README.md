@@ -1,19 +1,58 @@
 # Benchmark
 
-The `bench` step measures offline snapshot ingestion, `bench-checkpoint` compares
-checkpoint reads against xet-core, and `bench-cache` compares mapped cache layouts.
-Run them from the repository root with `ReleaseFast`.
+Run the benchmarks from the repository root with `ReleaseFast`.
+
+## Read buffers and Linux I/O
+
+```sh
+zig version
+uname -r
+zig build bench-read -Doptimize=ReleaseFast -- threaded 8
+zig build bench-read -Doptimize=ReleaseFast -- evented 8
+```
+
+Use the same compiler, filesystem and worker count for each pair. The last
+argument sets the concurrency window from 1 to 64. Try 1, 8 and 32. The
+threaded mode uses the process I/O runtime. On Linux, `evented` initializes
+`std.Io.Evented` and propagates setup failures. Zig 0.17.1's Linux evented
+implementation references a missing `net_accept` operation. Use a newer
+compiler for that mode. The evented benchmarks build with Zig
+`0.18.0-dev.1708+99ab0934a`. Its Linux backend still lacks hostname lookup,
+so keep HTTP clients on threaded I/O when they need DNS.
+
+The benchmark writes a local Xorb and makes positional reads and writes to
+one temporary file. Each case rotates the paths, discards a warm-up round,
+and reports 12 samples per path. Every output byte is checked outside the
+timer. The OS page cache stays warm. Timings exclude fsync, HTTP, directory
+lookups and filesystem daemon overhead.
+
+| Case | Work per sample |
+| --- | --- |
+| cold | Reconstruct and verify a 16 MiB file from eight ranges with no retained data |
+| whole | Write all eight cached ranges as one logical read |
+| sequential | Issue sixteen 1 MiB reads in order |
+| scatter | Read all 4,096 pages of the file in permuted order |
+| tiny | Read 1,024 distinct cached 4 KiB files in permuted order |
+
+`stream` bypasses the decoded cache in the cold case. `copy` stages the
+result in a preallocated buffer before writing. `writer` gives the cache
+the file writer directly. `borrow` holds the returned vector through
+`writeVecAll` and then releases it. Compare median `ns` within each case.
+
+## Snapshot ingestion
 
 ```sh
 zig build bench -Doptimize=ReleaseFast
 zig build bench -Doptimize=ReleaseFast -- threaded 1
+zig build bench -Doptimize=ReleaseFast -- evented 1
 zig build bench -Doptimize=ReleaseFast -- uring 1
 zig build bench -Doptimize=ReleaseFast -- serial dir /path/to/tree
 ```
 
 The benchmark runs offline and writes every object into one temporary file. The
-optional mode selects how those writes are submitted: positional calls, tasks
-from `std.Io.concurrent`, or `io_uring` on Linux.
+`serial` mode uses positional calls. The `threaded` and `evented` modes
+run the same `std.Io.concurrent` tasks on the chosen runtime. The Linux
+`uring` mode submits raw io_uring requests only for object writes.
 
 For the generated cases, the scale multiplies the file count. They cover empty
 files, tiny unique and duplicate files, one chunk per Xorb, random and zero-filled

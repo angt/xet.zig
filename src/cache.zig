@@ -154,28 +154,84 @@ pub fn get(c: *Cache, id: Hash, range: ?stream.ByteRange) !?View {
     return c.find(id, range, false);
 }
 
+/// A pinned, nonempty interval in file order. Release once after the last I/O completes.
+/// A single run needs no allocation for descriptors.
+pub const Read = struct {
+    cache: *Cache,
+    len: u64 = 0,
+    /// True when checked against the file ID, including hits on verified subranges.
+    verified: bool,
+    first: Segment = undefined,
+    many: std.MultiArrayList(Segment) = .empty,
+
+    const Segment = struct { bytes: []const u8, entry: *Entry };
+
+    /// Pass directly to Io.Writer.writeVecAll. Keep the Read in place while using the vector.
+    pub fn buffers(r: *Read) [][]const u8 {
+        if (r.many.len != 0) return r.many.items(.bytes);
+        return (&r.first.bytes)[0..1];
+    }
+
+    pub fn release(r: *Read) void {
+        const c = r.cache;
+        c.mutex.lockUncancelable(c.io);
+        if (r.many.len == 0) {
+            c.unpin(r.first.entry);
+        } else {
+            for (r.many.items(.entry)) |e| c.unpin(e);
+        }
+        c.mutex.unlock(c.io);
+        r.many.deinit(c.allocator);
+        r.* = undefined;
+    }
+
+    fn append(r: *Read, entry: *Entry, bytes: []const u8) !void {
+        const segment: Segment = .{ .entry = entry, .bytes = bytes };
+        if (r.len == 0) {
+            r.first = segment;
+        } else {
+            const a = r.cache.allocator;
+            if (r.many.len == 0) {
+                try r.many.ensureTotalCapacity(a, 2);
+                r.many.appendAssumeCapacity(r.first);
+            }
+            try r.many.append(a, segment);
+        }
+        r.len += bytes.len;
+    }
+
+    fn write(r: *Read, sink: *Io.Writer) !u64 {
+        defer r.release();
+        if (r.many.len == 0) try sink.writeAll(r.first.bytes) else try sink.writeVecAll(r.buffers());
+        return r.len;
+    }
+};
+
+/// Borrows the entire verified interval, including across Xorb boundaries.
+/// A miss releases any pins already acquired and returns null.
+pub fn borrow(c: *Cache, id: Hash, range: ?stream.ByteRange) !?Read {
+    const first = try c.find(id, range, true) orelse return null;
+    var result: Read = .{ .cache = c, .verified = true };
+    try result.append(first.entry, first.bytes);
+    errdefer result.release();
+    const start = if (range) |r| r.start else 0;
+    const end = if (range) |r| @min(r.end +| 1, first.file_size) else first.file_size;
+    while (start + result.len < end) {
+        const rest: stream.ByteRange = .{ .start = start + result.len, .end = end - 1 };
+        var next = try c.find(id, rest, true) orelse {
+            result.release();
+            return null;
+        };
+        errdefer next.release();
+        try result.append(next.entry, next.bytes);
+    }
+    return result;
+}
+
 /// Pins the entire interval before the first write, so a miss leaves the sink untouched.
 pub fn write(c: *Cache, id: Hash, range: ?stream.ByteRange, sink: *Io.Writer) !?u64 {
-    var first = try c.find(id, range, true) orelse return null;
-    defer first.release();
-    const size = first.file_size;
-    const start = if (range) |r| r.start else 0;
-    const end = if (range) |r| @min(r.end +| 1, size) else size;
-    var rest: std.ArrayList(View) = .empty;
-    defer {
-        for (rest.items) |*view| view.release();
-        rest.deinit(c.allocator);
-    }
-    var offset = start + first.bytes.len;
-    while (offset < end) {
-        try rest.ensureUnusedCapacity(c.allocator, 1);
-        const view = try c.find(id, .{ .start = offset, .end = end - 1 }, true) orelse return null;
-        rest.appendAssumeCapacity(view);
-        offset += view.bytes.len;
-    }
-    try sink.writeAll(first.bytes);
-    for (rest.items) |view| try sink.writeAll(view.bytes);
-    return end - start;
+    var result = try c.borrow(id, range) orelse return null;
+    return try result.write(sink);
 }
 
 fn find(c: *Cache, id: Hash, range: ?stream.ByteRange, prefix: bool) !?View {
@@ -348,7 +404,8 @@ const Batch = struct {
                 continue;
             }
             const pipeline = b.parallel and term.unpacked_length >= verify.parallel_threshold and loc.byte_range != null;
-            if (pipeline or part.repeated) {
+            const prehash = b.parallel and b.count > 1 and ends.len > 1;
+            if (pipeline or part.repeated or prehash) {
                 part.nodes = try a.alloc(hashing.Node, ends.len);
                 if (pipeline) {
                     try concurrent.streamFrames(a, b.cache.io, opener, term, loc, reader, &writer, part.nodes, ends);
@@ -362,7 +419,7 @@ const Batch = struct {
             };
             if (n != data.len or writer.end != data.len) return error.SizeMismatch;
             if (part.nodes.len != 0)
-                try verify.Verifier.prepareFrames(if (b.parallel) b.cache.io else null, data, ends, part.nodes);
+                try verify.Verifier.prepareFrames(if (b.parallel and part.repeated) b.cache.io else null, data, ends, part.nodes);
         }
     }
 
@@ -403,14 +460,17 @@ const Batch = struct {
         }
     }
 
-    fn release(b: *Batch, invalidate: bool) void {
+    const Outcome = enum { release, invalidate, transfer };
+
+    fn release(b: *Batch, outcome: Outcome) void {
         const c = b.cache;
         for (b.parts[0..b.count]) |part| c.allocator.free(part.nodes);
+        if (outcome == .transfer) return;
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (b.parts[0..b.count]) |part| {
             const e = part.entry;
-            if (invalidate and e.pending == null and e.aliases == null) e.failed = true;
+            if (outcome == .invalidate and e.pending == null and e.aliases == null) e.failed = true;
             if (part.producer != null and e.pending != null) {
                 e.failed = true;
                 e.pending = null;
@@ -437,7 +497,7 @@ pub fn tryConsumeOpened(
     if (!c.fits(term)) return false;
     var parts = [_]Part{.{ .entry = undefined }};
     var b: Batch = .{ .cache = c, .parts = &parts };
-    defer b.release(false);
+    defer b.release(.release);
     if (!try b.reserve(&.{term}, id, term.unpacked_length) or parts[0].producer == null) return false;
     const e = parts[0].entry;
     try e.allocate(c.allocator);
@@ -476,6 +536,19 @@ pub fn tryConsume(
     sink: *Io.Writer,
     opts: ReadOptions,
 ) !?u64 {
+    var result = try c.borrowPlan(a, plan, opener, opts) orelse return null;
+    return try result.write(sink);
+}
+
+/// Borrows an authorized reconstruction, filling missing runs. Null requests streaming fallback.
+/// Partial plans never publish a verified file alias. The plan may be freed on return.
+pub fn borrowPlan(
+    c: *Cache,
+    a: Allocator,
+    plan: *const recon.Plan,
+    opener: stream.Opener,
+    opts: ReadOptions,
+) !?Read {
     if (opts.window == 0) return error.InvalidConcurrency;
     if (plan.terms.len == 0 or plan.terms.len > c.options.max_entries) return null;
     var locator = recon.Locator.init(a, plan.locations);
@@ -485,7 +558,12 @@ pub fn tryConsume(
     var terms = plan.terms;
     var budget = c.options.max_bytes;
     var held: ?recon.Term = null;
-    var wanted = plan.offset_into_first_range + length;
+    var skip = plan.offset_into_first_range;
+    while (skip >= terms[0].unpacked_length) {
+        skip -= terms[0].unpacked_length;
+        terms = terms[1..];
+    }
+    var wanted = skip + length;
     for (terms, 0..) |term, i| {
         if (!c.fits(term)) return null;
         if (held == null or !covers(held.?, term)) {
@@ -505,8 +583,8 @@ pub fn tryConsume(
     defer if (terms.len > local.len) a.free(parts);
     var batch: Batch = .{ .cache = c, .parts = parts, .parallel = plan.file_hash != null and opts.window > 1 };
     for (parts, terms) |*part, term| part.location = try locator.find(term) orelse return error.MissingLocation;
-    var invalidate = false;
-    defer batch.release(invalidate);
+    var outcome: Batch.Outcome = .release;
+    defer batch.release(outcome);
     if (!try batch.reserve(terms, plan.file_hash, length)) return null;
     var misses: usize = 0;
     for (parts) |part| misses += @intFromBool(part.location != null);
@@ -525,7 +603,7 @@ pub fn tryConsume(
 
     for (parts, terms) |part, term| {
         if (part.entry.slice(term).len != term.unpacked_length) {
-            invalidate = true;
+            outcome = .invalidate;
             return null;
         }
     }
@@ -547,24 +625,23 @@ pub fn tryConsume(
         };
         verifier.finish(root) catch |err| {
             if (err == error.HashMismatch and batch.joined) {
-                invalidate = true;
+                outcome = .invalidate;
                 if (opts.chunks) |list| list.shrinkRetainingCapacity(start);
                 return null;
             }
             return err;
         };
     }
-    batch.publish(terms, plan.file_hash, length);
-    var skip = plan.offset_into_first_range;
-    var left = length;
+    var result: Read = .{ .cache = c, .verified = plan.file_hash != null };
+    errdefer result.many.deinit(c.allocator);
+    if (parts.len > 1) try result.many.ensureTotalCapacity(c.allocator, parts.len);
     for (parts, terms) |part, term| {
-        const bytes = part.entry.slice(term);
-        const first = @min(bytes.len, skip);
-        skip -= first;
-        const n: usize = @intCast(@min(bytes.len - first, left));
-        if (n != 0) try sink.writeAll(bytes[first..][0..n]);
-        left -= n;
-        if (left == 0) break;
+        const bytes = part.entry.slice(term)[@intCast(skip)..];
+        const n: usize = @intCast(@min(bytes.len, length - result.len));
+        try result.append(part.entry, bytes[0..n]);
+        skip = 0;
     }
-    return length;
+    batch.publish(terms, plan.file_hash, length);
+    outcome = .transfer;
+    return result;
 }

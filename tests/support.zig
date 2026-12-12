@@ -344,11 +344,7 @@ var paused: ?*PausedAccept = null;
 /// Arms the next accept, since only that call may park
 var pause_pending: bool = false;
 
-fn pausedAccept(
-    userdata: ?*anyopaque,
-    server: std.Io.net.Socket.Handle,
-    options: std.Io.net.Server.AcceptOptions,
-) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+fn pauseNextAccept() std.Io.Cancelable!void {
     if (pause_pending) {
         pause_pending = false;
         const state = paused.?;
@@ -359,6 +355,19 @@ fn pausedAccept(
             return error.Canceled;
         return error.Canceled;
     }
+}
+
+fn pausedOperation(userdata: ?*anyopaque, op: std.Io.Operation) std.Io.Cancelable!std.Io.Operation.Result {
+    if (op == .net_accept) try pauseNextAccept();
+    return std.testing.io.vtable.operate(userdata, op);
+}
+
+fn pausedAccept(
+    userdata: ?*anyopaque,
+    server: std.Io.net.Socket.Handle,
+    options: std.Io.net.Server.AcceptOptions,
+) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+    try pauseNextAccept();
     return std.testing.io.vtable.netAccept(userdata, server, options);
 }
 
@@ -376,7 +385,11 @@ pub fn pauseAccepts(state: *PausedAccept) std.Io {
     paused = state;
     pause_pending = true;
     paused_vtable = std.testing.io.vtable.*;
-    paused_vtable.netAccept = pausedAccept;
+    if (@hasField(std.Io.VTable, "netAccept")) {
+        paused_vtable.netAccept = pausedAccept;
+    } else {
+        paused_vtable.operate = pausedOperation;
+    }
     paused_vtable.netClose = watchedClose;
     return .{ .userdata = std.testing.io.userdata, .vtable = &paused_vtable };
 }
@@ -601,14 +614,8 @@ pub fn readUncompressedXorb(allocator: std.mem.Allocator, bytes: []const u8) ![]
         const start = position;
         const header = bytes[position..][0..8];
         if (header[0] != 0) return error.TestInvalidXorb;
-        const compressed_size = @as(
-            usize,
-            header[1],
-        ) | @as(usize, header[2]) << 8 | @as(usize, header[3]) << 16;
-        const raw_size = @as(
-            usize,
-            header[5],
-        ) | @as(usize, header[6]) << 8 | @as(usize, header[7]) << 16;
+        const compressed_size = std.mem.readInt(u24, header[1..4], .little);
+        const raw_size = std.mem.readInt(u24, header[5..8], .little);
         position += 8;
         if (header[4] != 0 or compressed_size != raw_size or position + raw_size > footer_start)
             return error.TestInvalidXorb;

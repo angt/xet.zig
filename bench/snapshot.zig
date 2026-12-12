@@ -239,7 +239,7 @@ fn directory(
     var root = try std.Io.Dir.cwd().openDir(out.io, path, .{ .iterate = true });
     defer root.close(out.io);
     var walker = try root.walk(Temp);
-    defer walker.deinit();
+    defer if (@TypeOf(std.Io.Dir.Walker.deinit) == fn (*std.Io.Dir.Walker) void) walker.deinit() else walker.deinit(out.io);
     const buf = try Temp.alloc(u8, MiB);
     defer Temp.free(buf);
     var upload = xet.Upload.init(memory.allocator(), out.store(), .{ .report_references = false, .io = out.io });
@@ -293,9 +293,11 @@ fn report(w: *std.Io.Writer, name: []const u8, out: *const Output, memory: *cons
 
 /// Runs the benchmark and prints one CSV row per case
 pub fn main(init: std.process.Init) !void {
-    const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const mode: Output.Mode = if (args.len > 1) std.meta.stringToEnum(Output.Mode, args[1]) orelse return error.UnknownBackend else .serial;
+    var backend: @import("backend.zig") = .{};
+    const io = try backend.init(init, mode == .evented);
+    defer backend.deinit();
     const use_dir = args.len > 2 and std.mem.eql(u8, args[2], "dir");
     if ((use_dir and args.len != 4) or (!use_dir and args.len > 3)) return error.InvalidArguments;
     var tmp = try std.Io.Dir.cwd().createFileAtomic(io, "xet-snapshot-bench", .{});

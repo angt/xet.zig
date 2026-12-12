@@ -1335,3 +1335,48 @@ test "download session enforces limits across concurrent batches and isolates fi
         try second.await(io);
     }
 }
+
+test "client borrows a cold HTTP file and serves a verified subrange without a second plan" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const chunks = [_]xet.xorb.Chunk{.{ .data = "abc", .hash = xet.hash.data("abc") }};
+    var object = try xet.xorb.serialize(a, &chunks, .none);
+    defer object.deinit(a);
+    const id = try xet.hash.file(a, object.nodes);
+    var responses = [_]support.HttpResponse{ .{}, .{ .body = object.bytes } };
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const body = try makeReconJson(a, url, &object, 3, 0);
+    defer a.free(body);
+    responses[0].body = body;
+    try server.start();
+    var cache = try xet.Cache.init(a, io, .{ .retain = false });
+    defer cache.deinit();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    try std.testing.expect(try client.borrow(id, .{}) == null);
+    client.cache = &cache;
+    try std.testing.expectError(error.InvalidConcurrency, client.borrow(id, .{ .window = 0 }));
+    var nodes: std.ArrayList(xet.hash.Node) = .empty;
+    defer nodes.deinit(a);
+    const range = xet.Download.ByteRange{ .start = 1, .end = 10 };
+    try std.testing.expectError(error.InvalidOptions, client.borrow(id, .{ .range = range, .chunks = &nodes }));
+    {
+        var file = (try client.borrow(id, .{ .chunks = &nodes })).?;
+        defer file.release();
+        try std.testing.expect(file.verified);
+        try std.testing.expectEqual(1, nodes.items.len);
+        try std.testing.expectEqualStrings("abc", file.buffers()[0]);
+        try server.finish();
+        try std.testing.expectEqual(2, server.exchanges.items.len);
+        var sub = (try client.borrow(id, .{ .range = range })).?;
+        defer sub.release();
+        try std.testing.expect(sub.verified);
+        try std.testing.expectEqualStrings("bc", sub.buffers()[0]);
+        try std.testing.expectEqual(file.buffers()[0].ptr + 1, sub.buffers()[0].ptr);
+    }
+    try std.testing.expectEqual(0, cache.stats().entries);
+}

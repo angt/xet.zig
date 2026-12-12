@@ -66,7 +66,7 @@ pub const Error = error{
 };
 
 fn getU24(input: []const u8) usize {
-    return input[0] | @as(usize, input[1]) << 8 | @as(usize, input[2]) << 16;
+    return std.mem.readInt(u24, input[0..3], .little);
 }
 
 fn putU32(output: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {

@@ -54,6 +54,11 @@ pub const Client = struct {
         chunks: ?*std.ArrayList(hashing.Node) = null,
         /// At most this many terms are fetched at once, and one decodes serially
         window: usize = 8,
+
+        fn validate(opts: DownloadOptions) !void {
+            if (opts.window == 0) return error.InvalidConcurrency;
+            if (opts.chunks != null and opts.range != null) return error.InvalidOptions;
+        }
     };
 
     /// Allocator for the connection and every request
@@ -188,8 +193,7 @@ pub const Client = struct {
         sink: *std.Io.Writer,
         opts: DownloadOptions,
     ) !u64 {
-        if (opts.window == 0) return error.InvalidConcurrency;
-        if (opts.chunks != null and opts.range != null) return error.InvalidOptions;
+        try opts.validate();
         if (self.cache) |cache| {
             if (opts.strategy == null and opts.chunks == null) {
                 if (try cache.write(id, opts.range, sink)) |n| return n;
@@ -198,6 +202,24 @@ pub const Client = struct {
         var plan = try self.getPlan(id, opts.range);
         defer plan.deinit(self.allocator);
         return self.downloadPlan(&plan, sink, opts);
+    }
+
+    /// Borrows decoded buffers until release, fetching missing data through this client.
+    /// Returns null when caching is disabled or the plan needs streaming via download.
+    /// A range fetched without a whole-file check has verified set to false.
+    pub fn borrow(self: *Client, id: hashing.Hash, opts: DownloadOptions) !?Cache.Read {
+        try opts.validate();
+        const cache = self.cache orelse return null;
+        if (opts.strategy != null) return null;
+        if (opts.chunks == null) {
+            if (try cache.borrow(id, opts.range)) |hit| return hit;
+        }
+        var plan = try self.getPlan(id, opts.range);
+        defer plan.deinit(self.allocator);
+        return cache.borrowPlan(self.allocator, &plan, self.opener(), .{
+            .window = opts.window,
+            .chunks = opts.chunks,
+        });
     }
 
     pub const ReadRange = Download.Range;

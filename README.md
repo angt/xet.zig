@@ -29,7 +29,9 @@ caller-supplied `xet.Store`, so the library carries no Hub or filesystem policy.
 
 ## Requirements
 
-Zig 0.17.
+Zig 0.17.1. The application supplies the allocator and `std.Io`. Use the
+same I/O runtime for the client and cache. Keep that runtime alive until all
+readers, writers and borrowed buffers have finished.
 
 ## Installation
 
@@ -200,23 +202,39 @@ defer cache.deinit();
 client.cache = &cache;
 defer client.cache = null;
 
-if (try cache.get(id, .{ .start = offset, .end = offset + len - 1 })) |hit| {
-    var view = hit;
-    defer view.release();
-    try writer.writeAll(view.bytes);
+const opts: xet.Client.DownloadOptions = .{
+    .range = .{ .start = offset, .end = offset + len - 1 },
+};
+if (try client.borrow(id, opts)) |hit| {
+    var read = hit;
+    defer read.release();
+    try writer.writeVecAll(read.buffers());
 } else {
-    _ = try client.download(id, writer, .{
-        .range = .{ .start = offset, .end = offset + len - 1 },
-    });
+    _ = try client.download(id, writer, opts);
 }
 ```
 
-For normal copies just call `client.download`. Use `get` to borrow one contiguous
-slice without copying, for example until a filesystem reply completes. Pass
-`null` for the whole file or a nonempty inclusive interval. `cache.write`
-can span multiple runs. A miss leaves the writer untouched. Both methods can
-wait for a matching fill. Keep the cache at a stable address, use a thread-safe
-allocator and finish all calls and views before deinitializing it.
+For a file or socket writer, call `client.download` directly. It already sends
+cached runs as a vector. Use `client.borrow` when a filesystem reply or other
+consumer needs to keep the bytes alive. Pass a nonempty inclusive range or
+omit it for the entire file. A single run needs no descriptor allocation.
+Multiple runs share one vector of immutable slices, without a contiguous copy.
+
+Keep the `Cache.Read` in place once you take its vector. The slice descriptors
+are mutable for `writeVecAll`, which restores them after partial writes.
+Release exactly once **after** the last operation completes, including on
+cancellation. No cache lock is held during the write. Keep the cache at a
+stable address and use a thread-safe allocator.
+
+`client.borrow` can fetch a plan and fill missing data. A newly fetched range
+has `read.verified == false`. A whole file or a hit on a verified file has
+`read.verified == true`. A disabled cache, empty output, custom chunking or
+insufficient capacity can return `null`. Retrying via `download` can fetch a
+second plan. Prefer `download` upfront for large streaming transfers.
+
+For verified cache hits only, `cache.get` lends one contiguous slice and
+`cache.borrow` spans runs. Both can join a pending fill. `cache.write`
+leaves the writer untouched on a miss.
 
 A whole-file fill publishes file slices after verifying the file ID. A partial
 read can reuse decoded data only through a reconstruction plan. Matching uses the
@@ -240,8 +258,9 @@ the ordinary path. Set `.retain = false` for in-flight sharing only. Leave
 pins that joined a fill, hits, evictions and capacity bypasses.
 
 A custom backend can pass an `xet.Download.File.Plan` and
-`xet.Download.File.Opener` to `cache.tryConsume`. A null result requests
-the caller's normal streaming path and leaves the writer untouched.
+`xet.Download.File.Opener` to `cache.borrowPlan` or `cache.tryConsume`.
+A null result requests the caller's normal streaming path and leaves the
+writer untouched. A successful borrow is independent of the plan's lifetime.
 
 ## Keep a chunk manifest
 

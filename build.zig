@@ -9,7 +9,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    if (!b.isRoot()) return;
+    const is_root = if (@hasDecl(std.Build, "isRoot")) b.isRoot() else b.package.pkg_hash.len == 0;
+    if (!is_root) return;
 
     const test_filters = b.option(
         []const []const u8,
@@ -63,6 +64,19 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(bench);
     run.addPassthruArgs();
     b.step("bench", "Measure offline directory snapshot ingestion").dependOn(&run.step);
+
+    const read_bench = b.addExecutable(.{
+        .name = "read-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/read.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "xet", .module = xet }},
+        }),
+    });
+    const read = b.addRunArtifact(read_bench);
+    read.addPassthruArgs();
+    b.step("bench-read", "Measure copy and vectored reads with the selected Io backend").dependOn(&read.step);
 
     const cache_supported = switch (target.result.os.tag) {
         .linux, .macos, .windows, .freebsd => true,
