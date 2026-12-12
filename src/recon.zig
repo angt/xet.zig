@@ -898,6 +898,58 @@ fn covers(location: Location, term: Term) bool {
     return true;
 }
 
+/// Small, per-plan index of ranges already selected for reading. A miss can
+/// always take the normal streaming path.
+pub fn RangeSet(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        pub const capacity = 64;
+        const none = capacity;
+
+        heads: [capacity]u8 = @splat(none),
+        next: [capacity]u8 = undefined,
+        items: [capacity]*const T = undefined,
+        len: usize = 0,
+
+        fn bucket(item: *const T) usize {
+            return item.hash[0] % capacity;
+        }
+
+        pub fn contains(outer: *const T, inner: *const T) bool {
+            if (outer.range.start > inner.range.start or outer.range.end < inner.range.end or
+                !hashing.eql(outer.hash, inner.hash)) return false;
+            if (T == Location) {
+                const a = outer.byte_range orelse return false;
+                const b = inner.byte_range orelse return false;
+                return a.start <= b.start and b.end <= a.end;
+            }
+            return true;
+        }
+
+        pub fn find(self: *const Self, item: *const T) ?usize {
+            var i = self.heads[bucket(item)];
+            while (i != none) : (i = self.next[i]) {
+                if (contains(self.items[i], item)) return i;
+            }
+            return null;
+        }
+
+        pub fn put(self: *Self, i: usize, item: *const T) void {
+            if (i == self.len) {
+                self.len += 1;
+            } else {
+                var old = &self.heads[bucket(self.items[i])];
+                while (old.* != i) old = &self.next[old.*];
+                old.* = self.next[i];
+            }
+            const head = &self.heads[bucket(item)];
+            self.next[i] = head.*;
+            head.* = @intCast(i);
+            self.items[i] = item;
+        }
+    };
+}
+
 /// Caches the best location for each term during one pass
 pub const Locator = struct {
     allocator: std.mem.Allocator,
@@ -955,7 +1007,11 @@ pub const Locator = struct {
 
     /// Ranks only locations for this Xorb once the index sees several distinct queries.
     pub fn find(self: *Locator, term: Term) !?Location {
-        if (self.locations.len <= 1) return findLocation(self.locations, term);
+        return (try self.select(term) orelse return null).*;
+    }
+
+    pub fn select(self: *Locator, term: Term) !?*const Location {
+        if (self.locations.len <= 1) return &self.locations[findLocationIndex(self.locations, term) orelse return null];
         const key = Key{ .hash = term.hash, .range = term.range };
         const entry = try self.entries.getOrPut(self.allocator, key);
         if (!entry.found_existing) {
@@ -965,7 +1021,7 @@ pub const Locator = struct {
             entry.value_ptr.* = self.ranked(term);
             self.scans += 1;
         }
-        return self.locations[entry.value_ptr.* orelse return null];
+        return &self.locations[entry.value_ptr.* orelse return null];
     }
 };
 

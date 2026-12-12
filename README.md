@@ -150,6 +150,19 @@ On slower connections, `.window = 16` allows 16 reads of 8 MiB or two reads
 of 64 MiB. Cache storage, transport buffers and verification use separate
 memory.
 
+A download can reuse the same signed Xorb range at different positions in
+one file, even with no cache attached. This also applies to partial reads
+and a window of one. Each read starts with an empty set. When a plan
+already requires a larger range, it can also serve smaller requests covered
+by both its chunks and its byte range. The reader never combines grants to
+request a wider range.
+
+The streaming path can hold up to 64 repeated ranges and 16,384 frame
+indexes per reconstruction. Encoded data and retained decompressed frames
+share a 64 MiB limit, separate from the prefetch window, frame metadata
+and decoder scratch. Other terms stream normally. The reader checks the
+size of every occurrence and verifies the complete file in output order.
+
 To update a local file, pass its open handle and previous Xet ID. Write to
 a separate destination and replace the old file only after success.
 
@@ -285,8 +298,10 @@ once, including on cancellation. A single run needs no descriptor allocation.
   on the returned prefix.
 - `max_bytes` covers decoded data and frame offsets, including reservations.
   `max_entries` limits runs and the number of terms in an admitted plan.
-  Metadata and worker scratch cost extra. Oversized plans or a fully pinned
-  cache can fall back to streaming. `cache.stats()` reports usage and hits.
+  Repeated slices can share one reservation even when other terms appear
+  between them. Metadata and worker scratch cost extra. Oversized plans
+  or a fully pinned cache can fall back to streaming. `cache.stats()` reports
+  usage and hits.
 - `.retain = false` shares active fills and drops runs after the last release.
   Leave `client.cache` null to disable the decoded cache. A `Download` session
   can still share in-flight reads. Custom chunking bypasses the cache.

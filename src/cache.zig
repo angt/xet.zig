@@ -56,7 +56,7 @@ const Bucket = struct {
     fn find(b: *const Bucket, term: recon.Term) ?*Entry {
         var it = b.xorbs;
         while (it) |e| : (it = e.next_xorb) {
-            if (!e.failed and covers(e.term, term)) return e;
+            if (!e.failed and recon.RangeSet(recon.Term).contains(&e.term, &term)) return e;
         }
         return null;
     }
@@ -400,11 +400,6 @@ fn evict(c: *Cache) bool {
     return true;
 }
 
-fn covers(held: recon.Term, term: recon.Term) bool {
-    return held.range.start <= term.range.start and held.range.end >= term.range.end and
-        hashing.eql(held.hash, term.hash);
-}
-
 fn charge(term: recon.Term) usize {
     return term.unpacked_length + @as(usize, term.range.end - term.range.start) * @sizeOf(u64);
 }
@@ -656,7 +651,8 @@ pub fn borrowPlan(
     if (length == 0) return null;
     var terms = plan.terms;
     var budget = c.options.max_bytes;
-    var held: ?recon.Term = null;
+    var held: recon.RangeSet(recon.Term) = .{};
+    var cursor: usize = 0;
     var skip = plan.offset_into_first_range;
     while (skip >= terms[0].unpacked_length) {
         skip -= terms[0].unpacked_length;
@@ -665,10 +661,11 @@ pub fn borrowPlan(
     var wanted = skip + length;
     for (terms, 0..) |term, i| {
         if (!c.fits(term)) return null;
-        if (held == null or !covers(held.?, term)) {
+        if (held.find(&terms[i]) == null) {
             if (charge(term) > budget) return null;
             budget -= charge(term);
-            held = term;
+            held.put(cursor, &terms[i]);
+            cursor = (cursor + 1) % held.items.len;
         }
         if (wanted <= term.unpacked_length) {
             terms = terms[0 .. i + 1];

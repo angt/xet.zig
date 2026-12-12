@@ -611,3 +611,35 @@ test "concurrent single reads and batch releases share pins under eviction press
     try std.testing.expectEqualStrings("aaaBBBBcc", &buf);
     try std.testing.expect(c.stats().evictions != 0);
 }
+
+test "interleaved terms charge each decoded range once and publish verified aliases" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    var left = try s.plan(0, 1, "left");
+    defer left.deinit(a);
+    var right = try s.plan(1, 3, "right");
+    defer right.deinit(a);
+    var tail = try s.plan(2, 3, "tail");
+    defer tail.deinit(a);
+    const data = "aaaBBBBccaaaccaaaBBBBcc";
+    var plan = try xet.recon.Plan.init(a, &.{
+        left.terms[0], right.terms[0], left.terms[0], tail.terms[0], left.terms[0], right.terms[0],
+    }, &.{ left.locations[0], right.locations[0], tail.locations[0] });
+    defer plan.deinit(a);
+    plan.file_hash = try fileId(data);
+    var c = try Cache.init(a, io, .{ .max_entries = 6, .max_bytes = 33 });
+    defer c.deinit();
+    var buf: [data.len]u8 = undefined;
+    try read(&c, &s, &plan, &buf);
+    try std.testing.expectEqualStrings(data, &buf);
+    try std.testing.expectEqual(2, s.opens.load(.monotonic));
+    try std.testing.expectEqual(33, c.stats().bytes);
+    try std.testing.expectEqual(2, c.stats().entries);
+    var w: Io.Writer = .fixed(&buf);
+    try std.testing.expectEqual(data.len, (try c.write(plan.file_hash.?, null, &w)).?);
+    try std.testing.expectEqualStrings(data, w.buffered());
+    var small = try Cache.init(a, io, .{ .max_entries = 6, .max_bytes = 32 });
+    defer small.deinit();
+    try std.testing.expectError(error.Bypass, read(&small, &s, &plan, &buf));
+    try std.testing.expectEqual(2, s.opens.load(.monotonic));
+}

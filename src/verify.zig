@@ -176,18 +176,17 @@ pub const Verifier = struct {
     }
 
     /// Reuses a hash only for the same immutable frame at a canonical chunk boundary.
-    pub fn writeFrame(self: *Verifier, input: []const u8, cached: *?hashing.Hash) !void {
+    pub fn updateFrame(self: *Verifier, input: []const u8, cached: *?hashing.Hash) !void {
         if (self.chunker.strategy == null and
             (self.chunker.pending.items.len == 0 or self.chunker.returned_pending))
         {
             if (cached.* == null and chunker.isCompleteChunk(input)) cached.* = hashing.data(input);
             if (cached.*) |hash| {
                 try self.addNode(.{ .hash = hash, .size = input.len });
-                if (self.output) |sink| try sink.writeAll(input);
                 return;
             }
         }
-        try self.write(input);
+        try self.update(input);
     }
 
     /// Adds `count` copies of a term and forwards their bytes. When the term starts on
@@ -280,7 +279,7 @@ test "invalid frame offsets leave the verifier unchanged" {
     try v.finish(hashing.zero);
 }
 
-test "cached frames preserve canonical cuts, output and manifest across a partial chunk" {
+test "cached frames preserve canonical cuts and manifest across a partial chunk" {
     const a = std.testing.allocator;
     const size = @import("constants.zig").max_chunk_size;
     const frame = try a.alloc(u8, size);
@@ -294,19 +293,15 @@ test "cached frames preserve canonical cuts, output and manifest across a partia
     var nodes: std.ArrayList(hashing.Node) = .empty;
     defer nodes.deinit(a);
     for (chunks) |c| try nodes.append(a, .{ .hash = c.hash, .size = c.data.len });
-    const buf = try a.alloc(u8, input.len);
-    defer a.free(buf);
-    var out: std.Io.Writer = .fixed(buf);
-    var v = Verifier.initWith(a, &out, null);
+    var v = Verifier.initWith(a, null, null);
     defer v.deinit();
     var seen: std.ArrayList(hashing.Node) = .empty;
     defer seen.deinit(a);
     v.chunks = &seen;
     var hash: ?hashing.Hash = null;
     var short: ?hashing.Hash = null;
-    for (parts) |part| try v.writeFrame(part, if (part.len == size) &hash else &short);
+    for (parts) |part| try v.updateFrame(part, if (part.len == size) &hash else &short);
     try std.testing.expect(hash != null and short == null);
     try v.finish(try hashing.file(a, nodes.items));
-    try std.testing.expectEqualSlices(u8, input, out.buffered());
     try std.testing.expectEqualSlices(hashing.Node, nodes.items, seen.items);
 }

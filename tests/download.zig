@@ -1541,3 +1541,46 @@ test "partial overlap respects capacity and falls back when concurrency is unava
         try std.testing.expectEqualSlices(u8, &.{ 248, 249, 250, 251, 252, 253, 254, 255 }, &dest);
     }
 }
+
+test "uncached readRanges fetches each interleaved Xorb range once per read" {
+    const a = std.testing.allocator;
+    var fixture = try twoChunkFixture(a);
+    defer fixture.object.deinit(a);
+    var responses: [6]support.HttpResponse = @splat(.{});
+    var server = try support.Loopback.init(a, std.testing.io, &responses);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const hash = xet.hash.toHex(fixture.object.hash);
+    const left = ReconTerm{ .hash = &hash, .unpacked_length = 3, .range = .{ .start = 0, .end = 1 } };
+    const right = ReconTerm{ .hash = &hash, .unpacked_length = 3, .range = .{ .start = 1, .end = 2 } };
+    const terms = [_]ReconTerm{ left, right, left, right, left };
+    const locations = [_]FetchInfo{
+        .{ .range = left.range, .url = url, .url_range = .{ .start = 0, .end = 10 } },
+        .{ .range = right.range, .url = url, .url_range = .{ .start = 11, .end = 21 } },
+    };
+    const body = try writeReconJson(a, 1, terms, "fetch_info", &hash, locations);
+    defer a.free(body);
+    responses[0].body = body;
+    responses[1] = .{ .status = .partial_content, .body = fixture.object.bytes[0..11], .content_range = "bytes 0-10/22" };
+    responses[2] = .{ .status = .partial_content, .body = fixture.object.bytes[11..22], .content_range = "bytes 11-21/22" };
+    @memcpy(responses[3..], responses[0..3]);
+    try server.start();
+    var client = try xet.Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    const text = "AAABBBAAABBBAAA";
+    const id = try xet.hash.file(a, &.{.{ .hash = xet.hash.data(text), .size = text.len }});
+    for (0..2) |_| {
+        var dest: [13]u8 = undefined;
+        try client.readRanges(&.{.{ .id = id, .start = 1, .dest = &dest }}, 1);
+        try std.testing.expectEqualStrings(text[1..14], &dest);
+    }
+    try server.finish();
+    try std.testing.expectEqual(6, server.exchanges.items.len);
+    for ([_]usize{ 0, 3 }) |i| {
+        try std.testing.expectEqualStrings("bytes=1-13", server.exchanges.items[i].range.?);
+        try std.testing.expectEqualStrings("bytes=0-10", server.exchanges.items[i + 1].range.?);
+        try std.testing.expectEqualStrings("bytes=11-21", server.exchanges.items[i + 2].range.?);
+    }
+}

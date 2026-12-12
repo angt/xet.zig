@@ -410,38 +410,10 @@ pub const Client = struct {
             }
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
-        if (plan.file_hash != null and opts.strategy == null and opts.window > 1 and plan.terms.len != 0 and
-            (plan.terms.len > 1 or plan.terms[0].unpacked_length >= verify.parallel_threshold))
-        {
-            return concurrent.consumeFile(
-                self.allocator,
-                self.http_client.io,
-                plan,
-                opener_,
-                sink,
-                .{
-                    .compute = self.compute,
-                    .window = opts.fileWindow(plan.terms),
-                    .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
-                    .chunks = opts.chunks,
-                },
-            );
-        }
-        return self.consume(plan, opener_, sink, opts);
-    }
-
-    fn consume(
-        self: *Client,
-        plan: *const recon.Plan,
-        opener_: stream.Opener,
-        sink: *std.Io.Writer,
-        opts: DownloadOptions,
-    ) !u64 {
-        if (opts.window == 1 or plan.terms.len < 2)
-            return recon.consumeRecording(self.allocator, plan, opener_, sink, opts.strategy, opts.chunks);
-        return concurrent.consume(self.allocator, self.http_client.io, plan, opener_, sink, .{
+        return concurrent.consumeFile(self.allocator, self.http_client.io, plan, opener_, sink, .{
             .compute = self.compute,
-            .window = @min(opts.window, plan.terms.len),
+            .window = if (plan.terms.len == 1) opts.window else opts.fileWindow(plan.terms),
+            .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
             .strategy = opts.strategy,
             .chunks = opts.chunks,
         });
