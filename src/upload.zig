@@ -220,7 +220,7 @@ pub const Session = struct {
         pub_opts.operation_listener = .{ .context = self, .callback = enqueue };
         errdefer self.rollback(id);
         file.* = .{ .session = self, .id = id };
-        try self.packing.beginInto(&file.publisher, pub_opts, .{ .context = self, .callback = enqueueFinal });
+        try self.packing.beginInto(&file.publisher, pub_opts);
     }
 
     /// Streams a file from a reader and queues its plan for publication.
@@ -517,6 +517,59 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
             try self.publisher.write(input);
         }
 
+        /// Appends a previously scanned range. The caller supplies its chunk
+        /// boundaries and hashes in order, separate from the output chunk list.
+        /// Reads and verifies only missing chunks. As with reuse, a stored run
+        /// omits the optional whole-file SHA-256.
+        pub fn writeIndexed(self: *Self, io: std.Io, file: std.Io.File, offset: u64, nodes: []const hashing.Node) !void {
+            try self.requireActive();
+            errdefer self.fail();
+            const session = self.session;
+            const index = self.publisher.opts.dedup_source.?;
+            var at = offset;
+            var remaining = nodes;
+            while (remaining.len != 0) {
+                const window = remaining[0..@min(remaining.len, storage.dedup_window)];
+                if (index.mayContain(window[0].hash)) {
+                    var hashes: [storage.dedup_window]hashing.Hash = undefined;
+                    for (window, 0..) |node, i| hashes[i] = node.hash;
+                    if (try index.query(session.allocator, hashes[0..window.len])) |found| {
+                        var match = found;
+                        defer match.deinit(session.allocator);
+                        for (match.nodes, window[0..match.nodes.len]) |actual, expected| {
+                            if (actual.size != expected.size) return error.InvalidDedupMatch;
+                        }
+                        try self.publisher.reuse(match.xorb_hash, match.chunk_index_start, match.nodes);
+                        at = std.math.add(u64, at, try match.unpackedBytes()) catch return error.FileTooLarge;
+                        remaining = remaining[match.nodes.len..];
+                        continue;
+                    }
+                }
+                const buf = try readBuffer(session);
+                var batch: [storage.dedup_window]chunker.Chunk = undefined;
+                var len: usize = 0;
+                var count: usize = 0;
+                for (window) |node| {
+                    if (count != 0 and index.mayContain(node.hash)) break;
+                    if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidChunkSize;
+                    const end = len + @as(usize, @intCast(node.size));
+                    if (end > buf.len) return error.InvalidChunkSize;
+                    batch[count].data = buf[len..end];
+                    len = end;
+                    count += 1;
+                }
+                if (try file.readPositionalAll(io, buf[0..len], at) != len) return error.SizeMismatch;
+                const chunks = batch[0..count];
+                chunker.hashBatch(self.publisher.opts.io orelse io, chunks);
+                for (chunks, window[0..count]) |chunk, expected| {
+                    if (!hashing.eql(chunk.hash, expected.hash)) return error.HashMismatch;
+                }
+                try self.publisher.writePrepared(chunks);
+                at = std.math.add(u64, at, len) catch return error.FileTooLarge;
+                remaining = remaining[count..];
+            }
+        }
+
         /// Appends a run already present at the destination. The caller guarantees
         /// that the nodes match the stored Xorb and the splice respects the new file's
         /// chunk boundaries. Reuse computes the Xet ID and skips the optional
@@ -552,6 +605,12 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
     };
 }
 
+fn readBuffer(session: anytype) ![]u8 {
+    if (session.read_buffer.len == 0)
+        session.read_buffer = try session.allocator.alloc(u8, constants.target_xorb_size);
+    return session.read_buffer;
+}
+
 /// Uses the caller's buffered bytes directly and reuses one large read buffer per session.
 pub fn finishReader(file: anytype, source: *std.Io.Reader) !storage.PublishResult {
     const self = file.session;
@@ -569,9 +628,7 @@ pub fn finishReader(file: anytype, source: *std.Io.Reader) !storage.PublishResul
             break;
         }
         try file.write(buffer);
-        if (self.read_buffer.len == 0)
-            self.read_buffer = try self.allocator.alloc(u8, constants.target_xorb_size);
-        buffer = self.read_buffer;
+        buffer = try readBuffer(self);
     }
     return file.finish();
 }
@@ -618,4 +675,45 @@ test "invalid prepared chunks release the file and an empty manifest is valid" {
     const empty = try session.addChunks(1, &.{}, .{});
     const streamed = try session.addBytes(2, "", .{});
     try std.testing.expectEqual(streamed, empty);
+}
+
+test "indexed writes only read gaps and reject changed source bytes" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var destination = support.MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var session = try Session.initConcurrent(a, io, destination.store(), 1);
+    defer session.deinit();
+    _ = try session.addBytes(0, "abc", .{});
+    try session.flushBatch();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "__---def" });
+    const data = try tmp.dir.openFile(io, "data", .{});
+    defer data.close(io);
+    const stored: hashing.Node = .{ .hash = hashing.data("abc"), .size = 3 };
+    const gap: hashing.Node = .{ .hash = hashing.data("def"), .size = 3 };
+    const nodes = [_]hashing.Node{ stored, gap, stored };
+
+    var fixed = try chunker.Fixed.init(3);
+    const opts: storage.PackOptions = .{ .strategy = fixed.strategy() };
+    var invalid: File = undefined;
+    try session.beginFile(&invalid, 1, opts);
+    defer invalid.deinit();
+    try std.testing.expectError(error.HashMismatch, invalid.writeIndexed(io, data, 0, &nodes));
+    try std.testing.expectError(error.WriteFailed, invalid.finish());
+
+    var short: File = undefined;
+    try session.beginFile(&short, 2, opts);
+    defer short.deinit();
+    try std.testing.expectError(error.SizeMismatch, short.writeIndexed(io, data, 3, &nodes));
+
+    var file: File = undefined;
+    try session.beginFile(&file, 3, opts);
+    defer file.deinit();
+    try file.writeIndexed(io, data, 2, &nodes);
+    try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
+    try session.finish();
+    try std.testing.expectEqual(2, destination.count(.xorb));
 }

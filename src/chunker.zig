@@ -377,11 +377,7 @@ pub const Batch = struct {
         while (input.len - start >= constants.max_chunk_size)
             self.cut(input, &start, &count, start + constants.max_chunk_size);
         const chunks = self.chunks[0..count];
-        for (&jobs, 0..) |*job, i| {
-            job.* = io.async(hashChunks, .{chunks[i * count / lanes .. (i + 1) * count / lanes]});
-        }
-        hashChunks(chunks[(lanes - 1) * count / lanes ..]);
-        for (&jobs) |*job| job.await(io);
+        hashBatch(io, chunks);
         return chunks;
     }
 
@@ -391,6 +387,18 @@ pub const Batch = struct {
         start.* = end;
     }
 };
+
+/// Computes the hashes of chunks with known boundaries.
+pub fn hashBatch(io: std.Io, chunks: []Chunk) void {
+    const count = chunks.len;
+    if (count < lanes) return hashChunks(chunks);
+    var jobs: [lanes - 1]std.Io.Future(void) = undefined;
+    for (&jobs, 0..) |*job, i| {
+        job.* = io.async(hashChunks, .{chunks[i * count / lanes .. (i + 1) * count / lanes]});
+    }
+    hashChunks(chunks[(lanes - 1) * count / lanes ..]);
+    for (&jobs) |*job| job.await(io);
+}
 
 /// One independent hash per chunk
 fn hashChunks(chunks: []Chunk) void {

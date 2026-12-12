@@ -183,8 +183,14 @@ const UploadTask = struct {
     }
 };
 
+const Local = struct {
+    file: std.Io.File,
+    offsets: []const ?u64,
+};
+
 /// Limits for one concurrent download
 pub const ConsumeOptions = struct {
+    local: ?Local = null,
     /// Runtime for parallel verification. Fetches always use the transfer runtime.
     compute: ?std.Io = null,
     /// Terms fetched at once
@@ -221,6 +227,10 @@ pub fn consumeFile(
     opts: ConsumeOptions,
 ) !u64 {
     if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
+    if (opts.local) |local| {
+        if (local.offsets.len != plan.terms.len) return error.InvalidOptions;
+        return consumePass(allocator, io, plan, opener, sink, opts, true);
+    }
     if (plan.file_hash != null and opts.strategy == null and plan.terms.len >= 4) {
         var grants: [8]recon.Location = undefined;
         if (sharedLocations(plan, &grants)) |locs| {
@@ -571,7 +581,7 @@ fn consumePass(
     }
     var hash_terms = plan.file_hash != null and opts.strategy == null and
         plan.offset_into_first_range == 0 and plan.output_length == null and
-        wanted >= verify.parallel_threshold;
+        (opts.local != null or wanted >= verify.parallel_threshold);
     for (plan.terms[0..needed]) |term| {
         const location = try locator.find(term) orelse return error.MissingLocation;
         const byte_range = location.byte_range orelse
@@ -590,6 +600,8 @@ fn consumePass(
     if (verifier) |*value| value.chunks = opts.chunks;
     defer if (verifier) |*value| value.deinit();
     var context = Context{
+        .io = io,
+        .local = if (hash_terms) opts.local else null,
         .allocator = allocator,
         .opener = opener,
         .sink = if (verifier) |*value| &value.interface else sink,
@@ -626,7 +638,8 @@ fn consumePass(
             task.ready = false;
             task.ends.clearRetainingCapacity();
             next += 1;
-            if (repeatable) {
+            task.local_offset = if (context.local) |local| local.offsets[task.index] else null;
+            if (repeatable and task.local_offset == null) {
                 var subsets = false;
                 while (next < needed) : (next += 1) {
                     const other = plan.terms[next];
@@ -649,7 +662,7 @@ fn consumePass(
 
             const at_head = submitted == consumed;
             submitted += 1;
-            if (repeatable and hash_terms and at_head and task.term_count == 1 and
+            if (repeatable and hash_terms and at_head and task.local_offset == null and task.term_count == 1 and
                 term.unpacked_length >= verify.parallel_threshold)
             {
                 stream_head = true;
@@ -702,6 +715,8 @@ fn consumePass(
 
 /// State shared by the tasks of one pass
 const Context = struct {
+    io: std.Io,
+    local: ?Local,
     compute: std.Io,
     /// Allocator for the task buffers
     allocator: std.mem.Allocator,
@@ -722,6 +737,7 @@ const Context = struct {
 };
 
 const TermTask = struct {
+    local_offset: ?u64 = null,
     /// Shared state for this reconstruction pass.
     context: *Context,
     /// Index of the term in the plan
@@ -795,6 +811,14 @@ fn fetch(task: *TermTask) ?*TermTask {
 
 fn fetchInner(task: *TermTask) !void {
     const context = task.context;
+    if (task.local_offset) |pos| {
+        const base = context.local.?;
+        const term = context.plan.terms[task.index];
+        if (!task.direct) try task.resize(term.unpacked_length);
+        if (try base.file.readPositionalAll(context.io, task.data, pos) != task.data.len)
+            return error.SizeMismatch;
+        return hashDecoded(task);
+    }
     const location = task.location;
     const source = try context.opener.open(.{
         .hash = location.hash,
@@ -848,33 +872,38 @@ fn fetchInner(task: *TermTask) !void {
             error.ReadFailed,
         );
         if (limited.remaining != .nothing) return error.InvalidSize;
-        var c = chunker.Chunker.init();
-        defer c.deinit(context.allocator);
-        var it = chunker.Iterator{
-            .io = context.compute,
-            .input = task.data,
-        };
-        while (try it.next(&c, context.allocator)) |chunk|
-            try task.nodes.append(
-                context.allocator,
-                .{ .hash = chunk.hash, .size = chunk.data.len },
-            );
-        task.aligned = task.nodes.items.len < ends.len;
-        if (task.aligned) {
-            for (task.nodes.items, 0..) |node, i| {
-                if (node.size != ends[i + 1] - ends[i]) {
-                    task.aligned = false;
-                    break;
-                }
-            }
-        }
-        return;
+        return hashDecoded(task);
     }
     try task.resize(size);
     source.readSliceAll(task.data) catch |err| switch (err) {
         error.EndOfStream => return error.InvalidSize,
         error.ReadFailed => return context.opener.readError(source, error.ReadFailed),
     };
+}
+
+fn hashDecoded(task: *TermTask) !void {
+    const context = task.context;
+    const ends = task.ends.items;
+    var c = chunker.Chunker.init();
+    defer c.deinit(context.allocator);
+    var it = chunker.Iterator{
+        .io = context.compute,
+        .input = task.data,
+    };
+    while (try it.next(&c, context.allocator)) |chunk|
+        try task.nodes.append(
+            context.allocator,
+            .{ .hash = chunk.hash, .size = chunk.data.len },
+        );
+    task.aligned = task.nodes.items.len < ends.len;
+    if (task.aligned) {
+        for (task.nodes.items, 0..) |node, i| {
+            if (node.size != ends[i + 1] - ends[i]) {
+                task.aligned = false;
+                break;
+            }
+        }
+    }
 }
 
 fn decode(task: *TermTask, context: *Context) !u64 {

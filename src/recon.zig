@@ -29,6 +29,52 @@ pub const Term = struct {
     range: Range,
 };
 
+/// Finds whole terms, prefixes and suffixes backed by the same Xorb chunks.
+/// An interior slice needs frame lengths that a CAS plan does not provide.
+pub fn reuseOffsets(a: std.mem.Allocator, old: []const Term, target: []const Term) !?[]?u64 {
+    const Edge = struct { hash: hashing.Hash, chunk: u32, end: bool };
+    const Span = struct { offset: u64, size: u32, count: u32 };
+    var edges: std.AutoHashMapUnmanaged(Edge, Span) = .empty;
+    defer edges.deinit(a);
+    var pos: u64 = 0;
+    for (old) |term| {
+        try validateTermRange(term);
+        const count = term.range.end - term.range.start;
+        for ([_]bool{ false, true }) |end| {
+            const entry = try edges.getOrPut(a, .{
+                .hash = term.hash,
+                .chunk = if (end) term.range.end else term.range.start,
+                .end = end,
+            });
+            if (!entry.found_existing or count > entry.value_ptr.count)
+                entry.value_ptr.* = .{ .offset = pos, .count = count, .size = term.unpacked_length };
+        }
+        pos = std.math.add(u64, pos, term.unpacked_length) catch return error.InvalidSize;
+    }
+    var offsets: ?[]?u64 = null;
+    errdefer if (offsets) |items| a.free(items);
+    for (target, 0..) |term, i| {
+        try validateTermRange(term);
+        const count = term.range.end - term.range.start;
+        for ([_]bool{ false, true }) |end| {
+            const span = edges.get(.{
+                .hash = term.hash,
+                .chunk = if (end) term.range.end else term.range.start,
+                .end = end,
+            }) orelse continue;
+            if (count > span.count or term.unpacked_length > span.size) continue;
+            if ((count == span.count) != (term.unpacked_length == span.size)) continue;
+            if (offsets == null) {
+                offsets = try a.alloc(?u64, target.len);
+                @memset(offsets.?, null);
+            }
+            offsets.?[i] = span.offset + if (end) span.size - term.unpacked_length else 0;
+            break;
+        }
+    }
+    return offsets;
+}
+
 /// An inclusive byte range inside one object
 pub const ByteRange = stream.ByteRange;
 
@@ -2608,4 +2654,23 @@ test "range writer lends only the selected bytes and commits before a drain" {
     try std.testing.expectEqualStrings(">abcdef!!", &buf);
     try std.testing.expectEqual(6, written);
     try std.testing.expectEqualStrings(">abcdef", sink.buffered());
+}
+
+test "reuse follows moved ranges and requires a shared edge" {
+    const a = std.testing.allocator;
+    const first: Term = .{ .hash = hashing.data("a"), .range = .{ .start = 0, .end = 1 }, .unpacked_length = 7 };
+    const whole: Term = .{ .hash = hashing.data("b"), .range = .{ .start = 10, .end = 14 }, .unpacked_length = 40 };
+    const old = [_]Term{ first, whole };
+    const target = [_]Term{
+        .{ .hash = whole.hash, .range = .{ .start = 12, .end = 14 }, .unpacked_length = 18 },
+        .{ .hash = whole.hash, .range = .{ .start = 11, .end = 13 }, .unpacked_length = 21 },
+        whole,
+        first,
+        .{ .hash = whole.hash, .range = .{ .start = 10, .end = 11 }, .unpacked_length = 8 },
+        .{ .hash = whole.hash, .range = whole.range, .unpacked_length = 39 },
+    };
+    const items = (try reuseOffsets(a, &old, &target)).?;
+    defer a.free(items);
+    try std.testing.expectEqualSlices(?u64, &.{ 29, null, 7, 0, 7, null }, items);
+    try std.testing.expect(try reuseOffsets(a, &.{first}, &.{whole}) == null);
 }

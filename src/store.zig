@@ -973,8 +973,6 @@ pub const Packing = struct {
     /// First segment and verification buffers reused by the next file
     segments: std.ArrayList(shard.Segment) = .empty,
     checks: std.ArrayList(hashing.Hash) = .empty,
-    /// Files whose segments still await the open Xorb
-    files_in_tail: usize = 0,
 
     const Record = struct {
         segment: [1]shard.Segment,
@@ -1005,9 +1003,9 @@ pub const Packing = struct {
     }
 
     /// Creates a publisher that fills the shared writer
-    pub fn begin(self: *Packing, options: PublisherOptions, sealed: ?OperationListener) !Publisher {
+    pub fn begin(self: *Packing, options: PublisherOptions) !Publisher {
         var file: Publisher = undefined;
-        try self.beginInto(&file, options, sealed);
+        try self.beginInto(&file, options);
         return file;
     }
 
@@ -1016,13 +1014,8 @@ pub const Packing = struct {
         self: *Packing,
         file: *Publisher,
         options: PublisherOptions,
-        sealed: ?OperationListener,
     ) !void {
         if (self.writer.active_publisher != null) return error.ActivePublisher;
-        if (self.files_in_tail >= 64 and self.writer.rawSize() >= 64 * 1024) {
-            _ = self.writer.installOperationListener(sealed);
-            try self.seal();
-        }
         var opts = options;
         opts.xorb_writer = &self.writer;
         self.writer.flush_listener = .{ .context = self, .callback = resolve };
@@ -1053,7 +1046,6 @@ pub const Packing = struct {
             try self.batch.append(&plan);
         } else try self.batch.append(&plan);
         try file.acceptPlan();
-        if (file.first_unresolved != null) self.files_in_tail += 1;
         return result;
     }
 
@@ -1076,13 +1068,11 @@ pub const Packing = struct {
         self.batch = next;
         _ = self.records.reset(self.batch.allocator, .free_all);
         self.writer.clearXorbs();
-        self.files_in_tail = 0;
     }
 
     fn resolve(raw: *anyopaque, hash: hashing.Hash) !void {
         const self: *Packing = @ptrCast(@alignCast(raw));
         self.batch.resolveOpenXorb(&self.writer, hash);
-        self.files_in_tail = 0;
     }
 };
 
@@ -2772,9 +2762,9 @@ test "a batch cannot resolve two independent writers' outstanding file terms" {
     defer left.deinit();
     var right = Packing.init(gpa, noStore(), noStore(), .none);
     defer right.deinit();
-    var a = try left.begin(.{}, null);
+    var a = try left.begin(.{});
     defer a.deinit();
-    var b = try right.begin(.{}, null);
+    var b = try right.begin(.{});
     defer b.deinit();
     try a.write("alpha");
     try b.write("bravo");

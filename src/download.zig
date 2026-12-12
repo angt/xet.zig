@@ -15,6 +15,13 @@ pub const ByteRange = @import("stream.zig").ByteRange;
 /// Maximum number of independent whole files in one reconstruction request.
 pub const batch_limit = 48;
 
+/// A prior version of a file in the same store. Keep the handle open and its
+/// bytes stable through the call. Reads are positional and the result is verified.
+pub const Base = struct {
+    id: hashing.Hash,
+    file: Io.File,
+};
+
 /// Destination for one whole file. The caller owns and flushes the writer.
 pub const Output = struct {
     id: hashing.Hash,
@@ -25,6 +32,8 @@ pub const Output = struct {
     /// Optional scheduling hint for concurrent downloads. The caller still checks any
     /// required output size.
     size: ?u64 = null,
+    /// Optional local source for a whole-file update.
+    base: ?Base = null,
 };
 
 /// Limits shared by all readers in one session. Both values must be positive.

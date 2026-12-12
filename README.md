@@ -81,6 +81,11 @@ lookups by allowing an initial probe once per session. The default `.per_file`
 allows one per file. Both policies also sample eligible chunks. A local
 match can avoid a remote request.
 
+When readers usually request files in path order, feed them to the session
+in that order. Small files share the open Xorb until it reaches a packing
+limit or the session flushes. Keeping neighbors together lets a batch read
+them from one response.
+
 ```zig
 var session = try client.uploadSession(gpa, .{});
 defer session.deinit();
@@ -131,6 +136,24 @@ The last argument limits concurrent batches. A value of one uses the ordered
 path. With more than one, duplicate IDs within each window of 4,096 outputs
 share a verified stream. `size` is an optional scheduling hint. The caller
 owns and flushes the writers.
+
+To update a local file, pass its open handle and previous Xet ID. Write to
+a separate destination and replace the old file only after success.
+
+```zig
+_ = try client.download(id, writer, .{
+    .base = .{ .id = previous_id, .file = previous_file },
+});
+try writer.flush();
+```
+
+The client can ask the CAS for both IDs. It reads matching Xorb ranges
+from the local file at their original offsets and verifies the complete
+result. A matching prefix or suffix can move to a new offset. A missing
+or inaccessible prior version falls back to a normal download. Keep the
+handle open and stable until the call returns. A short read or a failed
+hash check is an error. Use `.base` only for complete files with canonical
+chunk boundaries. Batch outputs accept the same field.
 
 For an in-memory destination, pass a `std.Io.Writer.fixed` over the buffer.
 Workers can decode directly into disjoint slices. Keep the buffer exclusive
@@ -328,9 +351,26 @@ try saveManifest(file.file_hash, chunks.items);
 
 Set `.sha256 = false` when the destination needs only the Xet ID. Requesting
 chunk hashes on download requires reconstruction even on a verified file hit.
-Keep Xorb placements separately for upload reuse. A normal HTTP reconstruction
-does not include the expected chunk hashes. For offline scans, use
-`xet.chunker.Chunker` or `xet.chunker.Iterator`.
+For offline scans, use `xet.chunker.Chunker` or `xet.chunker.Iterator`.
+A normal HTTP reconstruction does not include expected chunk hashes.
+
+If the application already scanned a file, both HTTP and custom upload
+sessions can append an indexed range. Supply the original byte offset
+and the ordered nodes for that range.
+
+```zig
+var file: xet.Client.UploadSession.File = undefined;
+try session.beginFile(&file);
+defer file.deinit();
+try file.writeIndexed(io, source_file, offset, nodes);
+_ = try file.finish();
+```
+
+The index must describe the intended data at chunk boundaries. Xet looks
+up stored runs, then reads and verifies the gaps before packing them. A
+hit uses the supplied hashes without reading the corresponding local bytes.
+Keep the source stable and the input nodes separate from any output
+`.chunks` list. Reusing a stored run skips the optional whole-file SHA-256.
 
 ## Write to a custom store
 

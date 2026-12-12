@@ -1153,21 +1153,25 @@ test "packed file records survive batch growth and resolve in order" {
 
     for (0..2) |round| {
         var ids: [128]xet.Hash = undefined;
+        var data: [1024]u8 = @splat(@intCast(round));
         for (&ids, 0..) |*id, i| {
-            var file = try packing.begin(.{ .compression = .none }, null);
+            var file = try packing.begin(.{ .compression = .none });
             defer file.deinit();
-            try file.writeLast(&.{ @intCast(round), @intCast(i) });
+            data[0] = @intCast(i);
+            try file.writeLast(&data);
             id.* = (try packing.endFile(&file)).file_hash;
         }
         try packing.seal();
         try packing.publish();
+        try std.testing.expectEqual((round + 1) * 2, destination.objects.items.len);
         const reader = try xet.shard.Reader.init(destination.objects.items[round * 2 + 1].data);
         for (ids, 0..) |id, i| {
             const file = (try reader.findFile(id)).?;
             const segment = try file.segment(0);
             try std.testing.expectEqual(destination.objects.items[round * 2].hash, segment.xorb_hash);
             try std.testing.expectEqual(i, segment.chunk_index_start);
-            const hash = xet.hash.data(&.{ @intCast(round), @intCast(i) });
+            data[0] = @intCast(i);
+            const hash = xet.hash.data(&data);
             try std.testing.expectEqual(xet.hash.verification(&.{hash}), try file.verification(0));
         }
         packing.nextBatch();
