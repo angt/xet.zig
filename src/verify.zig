@@ -49,8 +49,17 @@ pub const Verifier = struct {
         self.chunker.deinit(self.allocator);
     }
 
+    /// For one complete file, let the decoder fill the output before hashing it.
+    pub fn wholeWriter(self: *Verifier, size: usize) *std.Io.Writer {
+        const out = self.output.?;
+        if (self.chunker.strategy == null and size != 0 and size <= out.unusedCapacityLen())
+            self.interface = .fixed(out.unusedCapacitySlice()[0..size]);
+        return &self.interface;
+    }
+
     /// Returns the first recorded error, or `err`
     pub fn failure(self: *const Verifier, err: anyerror) anyerror {
+        if (err == error.WriteFailed and self.interface.buffer.len != 0) return error.SizeMismatch;
         return self.error_value orelse err;
     }
 
@@ -77,13 +86,16 @@ pub const Verifier = struct {
 
     /// Adds `input` to the running identity without forwarding it
     pub fn update(self: *Verifier, input: []const u8) anyerror!void {
+        try self.feed(input, false);
+    }
+
+    fn feed(self: *Verifier, input: []const u8, final: bool) !void {
         var bytes = input;
-        while (bytes.len != 0) {
-            const result = try self.chunker.next(self.allocator, bytes, false);
-            if (result.chunk) |chunk| try self.addNode(.{
-                .hash = chunk.hash,
-                .size = chunk.data.len,
-            });
+        while (bytes.len != 0 or final) {
+            const result = try self.chunker.next(self.allocator, bytes, final);
+            const chunk = result.chunk orelse break;
+            try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+            if (result.consumed == bytes.len) break;
             bytes = bytes[result.consumed..];
         }
     }
@@ -189,7 +201,8 @@ pub const Verifier = struct {
         }
     }
 
-    fn updateTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
+    /// Checks a decoded term without forwarding it to the output.
+    pub fn updateTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
         if (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
             return self.update(input);
         var covered: usize = 0;
@@ -203,11 +216,14 @@ pub const Verifier = struct {
     /// Adds the last chunk and checks the identity against `expected`
     /// Returns `error.HashMismatch` when the bytes do not match
     pub fn finish(self: *Verifier, expected: hashing.Hash) !void {
-        const final = try self.chunker.finish(self.allocator);
-        if (final.chunk) |chunk| try self.addNode(.{
-            .hash = chunk.hash,
-            .size = chunk.data.len,
-        });
+        const bytes = self.interface.buffered();
+        if (bytes.len != 0) self.output.?.advance(bytes.len);
+        try self.finishWith(bytes, expected);
+    }
+
+    /// The final buffer stays valid through verification, including its last short chunk.
+    pub fn finishWith(self: *Verifier, bytes: []const u8, expected: hashing.Hash) !void {
+        try self.feed(bytes, true);
         if (!hashing.eql(expected, try self.nodes.fileHash())) return error.HashMismatch;
     }
 };

@@ -8,7 +8,7 @@ const MiB = 1024 * 1024;
 const page = 4096;
 const output = 32 * MiB;
 const Mode = enum { threaded, evented };
-const Path = enum { stream, copy, writer, borrow };
+const Path = enum { stream, direct, copy, writer, borrow };
 const Case = enum { cold, whole, sequential, scatter, tiny };
 
 const Source = struct {
@@ -73,9 +73,12 @@ const Trial = struct {
             };
             const opts: xet.Cache.ReadOptions = .{ .window = t.window };
             switch (t.path) {
-                .stream => {
-                    const n = try xet.concurrent.consumeFile(gpa, io, t.plan, t.source.opener(), &dest.interface, .{ .window = t.window });
+                .stream, .direct => {
+                    var stage: Io.Writer = .fixed(t.stage[offset..][0..block]);
+                    const w = if (t.path == .direct) &stage else &dest.interface;
+                    const n = try xet.concurrent.consumeFile(gpa, io, t.plan, t.source.opener(), w, .{ .window = t.window });
                     if (n != block) return error.ShortRead;
+                    if (t.path == .direct) try dest.interface.writeAll(stage.buffered());
                 },
                 .copy, .writer => {
                     var stage: Io.Writer = .fixed(t.stage[offset..][0..block]);

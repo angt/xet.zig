@@ -189,6 +189,12 @@ A range read has no whole-file hash check. For a verified cache fill, use
 hit from `Pack.get` can go straight to the caller without passing through the
 session.
 
+When the destination is already in memory, pass a `std.Io.Writer.fixed` over
+it. Whole-file downloads can decode directly into the unused buffer, with
+workers filling disjoint slices and the caller advancing the writer in file
+order. Keep the buffer exclusive until the call returns. Discard its contents
+on error, including any prefetched bytes past the writer's end.
+
 ## Share Xorb data between readers and fills
 
 Attach a cache before starting any workers. Keep one per authorization scope.

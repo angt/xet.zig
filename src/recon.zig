@@ -211,7 +211,7 @@ pub fn consumeRecording(
             allocator,
             plan,
             opener.verified(),
-            &verifier.interface,
+            if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else &verifier.interface,
             null,
         ) catch |err|
             return verifier.failure(err);
@@ -2255,6 +2255,33 @@ const OpenedTerm = struct {
         return &self.reader;
     }
 };
+
+test "a complete file can decode and verify in the writer without allocation" {
+    const a = std.testing.allocator;
+    var fixture = try OpenedTerm.init(a, &.{ "abc", "def" });
+    defer fixture.deinit(a);
+    var source = PackOpener{ .objects = (&fixture.object)[0..1] };
+    const plan = &fixture.plan;
+    const node: hashing.Node = .{ .hash = hashing.data("abcdef"), .size = 6 };
+    plan.file_hash = try hashing.file(a, &.{node});
+    var storage: [1]hashing.Node = undefined;
+    var chunks: std.ArrayList(hashing.Node) = .initBuffer(&storage);
+    var buf: [8]u8 = @splat('!');
+    var sink: std.Io.Writer = .fixed(&buf);
+    try sink.writeByte('>');
+    const n = try consumeRecording(std.testing.failing_allocator, plan, source.opener(), &sink, null, &chunks);
+    try std.testing.expectEqual(6, n);
+    try std.testing.expectEqualStrings(">abcdef", sink.buffered());
+    try std.testing.expectEqualSlices(hashing.Node, &.{node}, chunks.items);
+
+    sink.end = 1;
+    plan.file_hash = hashing.zero;
+    try std.testing.expectError(error.HashMismatch, plan.write(std.testing.failing_allocator, source.opener(), &sink));
+    sink.end = 1;
+    plan.terms[0].unpacked_length -= 1;
+    try std.testing.expectError(error.SizeMismatch, plan.write(a, source.opener(), &sink));
+    try std.testing.expectEqual('!', buf[7]);
+}
 
 test "opened term verification writes every selected chunk" {
     const allocator = std.testing.allocator;

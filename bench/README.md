@@ -34,8 +34,10 @@ lookups and filesystem daemon overhead.
 | scatter | Read all 4,096 pages of the file in permuted order |
 | tiny | Read 1,024 distinct cached 4 KiB files in permuted order |
 
-`stream` bypasses the decoded cache in the cold case. `copy` stages the
-result in a preallocated buffer before writing. `writer` gives the cache
+`stream` and `direct` bypass the decoded cache in the cold case. `stream`
+uses a file writer. `direct` decodes into a preallocated buffer and writes
+the result to the file. `copy` stages cached output in the same kind of
+preallocated buffer before writing. `writer` gives the cache
 the file writer directly. `borrow` holds the returned vector through
 `writeVecAll` and then releases it. Compare median `ns` within each case.
 

@@ -538,8 +538,7 @@ pub fn tryConsumeOpened(
     var verifier = verify.Verifier.initWith(a, null, null);
     defer verifier.deinit();
     verifier.chunks = chunks;
-    try verifier.update(data);
-    try verifier.finish(id);
+    try verifier.finishWith(data, id);
     b.publish(&.{term}, id, n);
     try sink.writeAll(data);
     return true;

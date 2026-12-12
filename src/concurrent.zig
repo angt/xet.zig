@@ -593,24 +593,26 @@ fn consumePass(
         .io = io,
         .skip = plan.offset_into_first_range,
     };
-    const completions = try allocator.alloc(TermCompletion, opts.window);
+    const window = @min(opts.window, needed);
+    const completions = try allocator.alloc(TermCompletion, window);
     defer allocator.free(completions);
     var select: std.Io.Select(TermCompletion) = .init(io, completions);
-    const tasks = try allocator.alloc(TermTask, opts.window);
+    const tasks = try allocator.alloc(TermTask, window);
     defer allocator.free(tasks);
     for (tasks) |*task| task.* = .{ .context = &context };
     defer for (tasks) |*task| task.deinit();
     defer select.cancelDiscard();
 
+    var dest: []u8 = if (hash_terms) sink.unusedCapacitySlice() else &.{};
     var stream_head = false;
     var next: usize = 0;
     var submitted: usize = 0;
     var consumed: usize = 0;
     while (next < needed or consumed < submitted) {
-        while (submitted - consumed < opts.window and next < needed) {
+        while (submitted - consumed < window and next < needed) {
             const term = plan.terms[next];
             const location = try locator.find(term) orelse return error.MissingLocation;
-            const task = &tasks[submitted % opts.window];
+            const task = &tasks[submitted % window];
             task.index = next;
             task.location = location;
             task.err = null;
@@ -633,6 +635,12 @@ fn consumePass(
                 }
             }
             task.term_count = next - task.index;
+            task.direct = task.term_count == 1 and term.unpacked_length != 0 and term.unpacked_length <= dest.len;
+            if (task.direct) {
+                task.data = dest[0..term.unpacked_length];
+                dest = dest[task.data.len..];
+            } else dest = &.{};
+
             const at_head = submitted == consumed;
             submitted += 1;
             if (repeatable and hash_terms and at_head and task.term_count == 1 and
@@ -645,7 +653,7 @@ fn consumePass(
                 error.ConcurrencyUnavailable => select.async(.result, fetch, .{task}),
             };
         }
-        const task = &tasks[consumed % opts.window];
+        const task = &tasks[consumed % window];
         if (stream_head) {
             stream_head = false;
             const term = plan.terms[task.index];
@@ -721,6 +729,8 @@ const TermTask = struct {
     location: recon.Location = undefined,
     /// Storage the fetched bytes land in
     buffer: []u8 = &.{},
+    /// Only a contiguous prefix may borrow the writer buffer. A drain can move it.
+    direct: bool = false,
     /// The fetched bytes
     data: []u8 = &.{},
     /// Hashes and sizes of the fetched chunks
@@ -734,7 +744,10 @@ const TermTask = struct {
         const base = self.context.plan.terms[self.index].range;
         if (std.meta.eql(base, term.range)) {
             if (self.data.len != term.unpacked_length) return error.SizeMismatch;
-            try verifier.writeTerm(self.data, self.nodes.items, count);
+            if (self.direct) {
+                try verifier.updateTerm(self.data, self.nodes.items);
+                verifier.output.?.advance(self.data.len);
+            } else try verifier.writeTerm(self.data, self.nodes.items, count);
             return self.data.len;
         }
         const first = term.range.start - base.start;
@@ -789,7 +802,7 @@ fn fetchInner(task: *TermTask) !void {
     const size = std.math.cast(usize, size_u64) orelse return error.InvalidSize;
     if (context.hash_terms) {
         const term = context.plan.terms[task.index];
-        try task.resize(term.unpacked_length);
+        if (!task.direct) try task.resize(term.unpacked_length);
         var output: std.Io.Writer = .fixed(task.data);
         if (task.ends.items.len == 0 and term.unpacked_length >= verify.parallel_threshold) {
             var verifier = verify.Verifier.initWith(context.allocator, null, null);
@@ -2268,6 +2281,30 @@ test "streamed and prefetched terms preserve canonical chunks across a frame spl
         try std.testing.expectEqual(chunk.hash, node.hash);
         try std.testing.expectEqual(chunk.data.len, node.size);
     }
+    const dest = try a.alloc(u8, input.len + 2);
+    defer a.free(dest);
+    var out: std.Io.Writer = .fixed(dest);
+    try out.writeByte('>');
+    dest[dest.len - 1] = '!';
+    const scratch = try a.alloc(u8, 1024 * 1024);
+    defer a.free(scratch);
+    var limited = std.heap.FixedBufferAllocator.init(scratch);
+    var captured: std.ArrayList(hashing.Node) = .empty;
+    const n = try consumeFile(limited.threadSafeAllocator(), std.testing.io, &plan, opener, &out, .{
+        .window = std.math.maxInt(usize),
+        .chunks = &captured,
+    });
+    try std.testing.expectEqual(input.len, n);
+    try std.testing.expectEqualSlices(u8, input, out.buffered()[1..]);
+    try std.testing.expectEqual('>', dest[0]);
+    try std.testing.expectEqual('!', dest[dest.len - 1]);
+    try std.testing.expectEqualSlices(hashing.Node, nodes.items, captured.items);
+
+    out.end = 1;
+    source.fail_index = 0;
+    try std.testing.expectError(error.InjectedFailure, consumeFile(a, std.testing.io, &plan, opener, &out, .{}));
+    try std.testing.expectEqualStrings(">", out.buffered());
+    source.fail_index = null;
     var failing = std.Io.Writer.failing;
     try std.testing.expectError(error.WriteFailed, consumeFile(a, std.testing.io, &plan, opener, &failing, .{}));
     terms[0].unpacked_length -= 1;

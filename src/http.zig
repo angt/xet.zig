@@ -1007,7 +1007,7 @@ pub const DownloadBatch = struct {
             term.range.start - base,
             term.range.end - base,
             null,
-            &verifier.interface,
+            verifier.wholeWriter(term.unpacked_length),
         ) catch |err| switch (err) {
             error.ReadFailed => return ResponseStream.readError(response) orelse err,
             else => return verifier.failure(err),
