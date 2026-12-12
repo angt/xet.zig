@@ -61,12 +61,11 @@ const Entry = struct {
     term: recon.Term,
     first: Alias = undefined,
     aliases: ?*Alias = null,
-    pending: ?*const Batch,
+    pending: ?*Part,
     ready: Io.Condition = .init,
     failed: bool = false,
     refs: usize = 1,
-    data: []u8 = &.{},
-    ends: []u64 = &.{},
+    storage: []align(@alignOf(u64)) u8 = &.{},
     next_xorb: ?*Entry,
     node: std.DoublyLinkedList.Node = .{},
 
@@ -90,17 +89,24 @@ const Entry = struct {
     }
 
     fn allocate(e: *Entry, a: Allocator) !void {
-        e.data = try a.alloc(u8, e.term.unpacked_length);
-        e.ends = try a.alloc(u64, e.term.range.end - e.term.range.start);
+        e.storage = try a.alignedAlloc(u8, .of(u64), charge(e.term));
+    }
+
+    fn ends(e: *const Entry) []u64 {
+        return std.mem.bytesAsSlice(u64, e.storage[0 .. e.storage.len - e.term.unpacked_length]);
+    }
+
+    fn data(e: *const Entry) []u8 {
+        return e.storage[e.storage.len - e.term.unpacked_length ..];
     }
 
     fn offset(e: *const Entry, index: u32) usize {
         const n = index - e.term.range.start;
-        return if (n == 0) 0 else @intCast(e.ends[n - 1]);
+        return if (n == 0) 0 else @intCast(e.ends()[n - 1]);
     }
 
     fn slice(e: *const Entry, term: recon.Term) []const u8 {
-        return e.data[e.offset(term.range.start)..e.offset(term.range.end)];
+        return e.data()[e.offset(term.range.start)..e.offset(term.range.end)];
     }
 };
 
@@ -194,7 +200,7 @@ fn find(c: *Cache, id: Hash, range: ?stream.ByteRange, prefix: bool) !?View {
         c.counters.file_hits += 1;
         const relative: usize = @intCast(start - f.offset);
         const n: usize = @intCast(@min(end, limit) - start);
-        return .{ .bytes = e.data[f.start + relative ..][0..n], .file_size = f.size, .cache = c, .entry = e };
+        return .{ .bytes = e.data()[f.start + relative ..][0..n], .file_size = f.size, .cache = c, .entry = e };
     }
     return null;
 }
@@ -232,8 +238,7 @@ fn destroy(c: *Cache, e: *Entry) void {
     }
     c.counters.entries -= 1;
     c.counters.bytes -= charge(e.term);
-    c.allocator.free(e.data);
-    c.allocator.free(e.ends);
+    c.allocator.free(e.storage);
     c.allocator.destroy(e);
 }
 
@@ -244,6 +249,11 @@ fn evict(c: *Cache) bool {
     return true;
 }
 
+fn covers(held: recon.Term, term: recon.Term) bool {
+    return held.range.start <= term.range.start and held.range.end >= term.range.end and
+        hashing.eql(held.hash, term.hash);
+}
+
 fn charge(term: recon.Term) usize {
     return term.unpacked_length + @as(usize, term.range.end - term.range.start) * @sizeOf(u64);
 }
@@ -251,7 +261,9 @@ fn charge(term: recon.Term) usize {
 const Part = struct {
     entry: *Entry,
     location: ?recon.Location = null,
-    owner: bool = false,
+    producer: ?*Batch = null,
+    repeated: bool = false,
+    nodes: []hashing.Node = &.{},
 };
 
 /// Reserve a plan in one critical section. Dependencies always point to older batches.
@@ -260,6 +272,8 @@ const Batch = struct {
     parts: []Part,
     count: usize = 0,
     verifier: ?*verify.Verifier = null,
+    parallel: bool = false,
+    joined: bool = false,
     next: std.atomic.Value(usize) = .init(0),
 
     fn reserve(b: *Batch, terms: []const recon.Term, root: ?Hash, length: u64) !bool {
@@ -271,10 +285,14 @@ const Batch = struct {
             const bucket_ = c.bucket(term.hash);
             var it = bucket_.xorbs;
             while (it) |e| : (it = e.next_xorb) {
-                if (e.failed or e.term.range.start > term.range.start or e.term.range.end < term.range.end or
-                    !hashing.eql(e.term.hash, term.hash)) continue;
+                if (e.failed or !covers(e.term, term)) continue;
                 c.pin(e);
                 c.counters.xorb_hits += 1;
+                if (e.pending != null and e.pending.?.producer == b) {
+                    if (root != null) e.pending.?.repeated = true;
+                } else {
+                    b.joined = true;
+                }
                 part.* = .{ .entry = e };
                 break;
             } else {
@@ -288,7 +306,7 @@ const Batch = struct {
                 const e = try c.allocator.create(Entry);
                 e.* = .{
                     .term = term,
-                    .pending = b,
+                    .pending = part,
                     .next_xorb = bucket_.xorbs,
                 };
                 bucket_.xorbs = e;
@@ -302,8 +320,7 @@ const Batch = struct {
                 });
                 c.counters.entries += 1;
                 c.counters.bytes += size;
-                part.entry = e;
-                part.owner = true;
+                part.* = .{ .entry = e, .location = part.location, .producer = b };
             }
             b.count += 1;
             offset += term.unpacked_length;
@@ -316,24 +333,36 @@ const Batch = struct {
         while (true) {
             const i = b.next.fetchAdd(1, .monotonic);
             if (i >= b.count) return;
-            const part = b.parts[i];
+            const part = &b.parts[i];
             const loc = part.location orelse continue;
             const e = part.entry;
             const term = e.term;
             try e.allocate(a);
+            const data = e.data();
+            const ends = e.ends();
             const reader = try opener.open(.{ .hash = term.hash, .url = loc.url, .byte_range = loc.byte_range });
             defer opener.close(reader);
-            var writer: Io.Writer = .fixed(e.data);
+            var writer: Io.Writer = .fixed(data);
             if (b.verifier) |verifier| {
-                try concurrent.streamFrames(a, b.cache.io, opener, term, loc, reader, &writer, verifier, e.ends);
+                try concurrent.streamFrames(a, b.cache.io, opener, term, loc, reader, &writer, verifier, ends);
                 continue;
             }
-            const n = recon.decodeLocatedFrames(a, term, loc, reader, &writer, e.ends) catch |err| switch (err) {
+            const pipeline = b.parallel and term.unpacked_length >= verify.parallel_threshold and loc.byte_range != null;
+            if (pipeline or part.repeated) {
+                part.nodes = try a.alloc(hashing.Node, ends.len);
+                if (pipeline) {
+                    try concurrent.streamFrames(a, b.cache.io, opener, term, loc, reader, &writer, part.nodes, ends);
+                    continue;
+                }
+            }
+            const n = recon.decodeLocatedFrames(a, term, loc, reader, &writer, ends) catch |err| switch (err) {
                 error.ReadFailed => return opener.readError(reader, err),
                 error.WriteFailed => return error.SizeMismatch,
                 else => return err,
             };
-            if (n != e.data.len or writer.end != e.data.len) return error.SizeMismatch;
+            if (n != data.len or writer.end != data.len) return error.SizeMismatch;
+            if (part.nodes.len != 0)
+                try verify.Verifier.prepareFrames(if (b.parallel) b.cache.io else null, data, ends, part.nodes);
         }
     }
 
@@ -343,7 +372,7 @@ const Batch = struct {
         defer c.mutex.unlock(c.io);
         for (b.parts) |part| {
             const e = part.entry;
-            while (e.pending != null and e.pending != b) try e.ready.wait(c.io, &c.mutex);
+            while (e.pending != null and e.pending.?.producer != b) try e.ready.wait(c.io, &c.mutex);
             if (e.failed) return false;
         }
         return true;
@@ -356,12 +385,12 @@ const Batch = struct {
         var offset: u64 = 0;
         for (b.parts, terms) |part, term| {
             const e = part.entry;
-            if (e.pending == b) {
+            if (part.producer != null) {
                 e.pending = null;
                 e.ready.broadcast(c.io);
             }
             if (root) |id| {
-                if (!part.owner) e.attach(c, .{
+                if (part.producer == null) e.attach(c, .{
                     .id = id,
                     .offset = offset,
                     .size = length,
@@ -376,12 +405,13 @@ const Batch = struct {
 
     fn release(b: *Batch, invalidate: bool) void {
         const c = b.cache;
+        for (b.parts[0..b.count]) |part| c.allocator.free(part.nodes);
         c.mutex.lockUncancelable(c.io);
         defer c.mutex.unlock(c.io);
         for (b.parts[0..b.count]) |part| {
             const e = part.entry;
             if (invalidate and e.pending == null and e.aliases == null) e.failed = true;
-            if (e.pending == b) {
+            if (part.producer != null and e.pending != null) {
                 e.failed = true;
                 e.pending = null;
                 e.ready.broadcast(c.io);
@@ -408,20 +438,21 @@ pub fn tryConsumeOpened(
     var parts = [_]Part{.{ .entry = undefined }};
     var b: Batch = .{ .cache = c, .parts = &parts };
     defer b.release(false);
-    if (!try b.reserve(&.{term}, id, term.unpacked_length) or !parts[0].owner) return false;
+    if (!try b.reserve(&.{term}, id, term.unpacked_length) or parts[0].producer == null) return false;
     const e = parts[0].entry;
     try e.allocate(c.allocator);
-    var out: Io.Writer = .fixed(e.data);
-    const n = @import("xorb.zig").decodeFrames(a, reader, term.range.start - base, term.range.end - base, null, &out, e.ends) catch |err|
+    const data = e.data();
+    var out: Io.Writer = .fixed(data);
+    const n = @import("xorb.zig").decodeFrames(a, reader, term.range.start - base, term.range.end - base, null, &out, e.ends()) catch |err|
         return if (err == error.WriteFailed) error.SizeMismatch else err;
-    if (n != e.data.len or out.end != e.data.len) return error.SizeMismatch;
+    if (n != data.len or out.end != data.len) return error.SizeMismatch;
     var verifier = verify.Verifier.initWith(a, null, null);
     defer verifier.deinit();
     verifier.chunks = chunks;
-    try verifier.update(e.data);
+    try verifier.update(data);
     try verifier.finish(id);
     b.publish(&.{term}, id, n);
-    try sink.writeAll(e.data);
+    try sink.writeAll(data);
     return true;
 }
 
@@ -450,13 +481,18 @@ pub fn tryConsume(
     var locator = recon.Locator.init(a, plan.locations);
     defer locator.deinit();
     const length = try plan.indexedLength(&locator);
-    if (length == 0 or length > c.options.max_bytes) return null;
+    if (length == 0) return null;
     var terms = plan.terms;
     var budget = c.options.max_bytes;
+    var held: ?recon.Term = null;
     var wanted = plan.offset_into_first_range + length;
     for (terms, 0..) |term, i| {
-        if (!c.fits(term) or charge(term) > budget) return null;
-        budget -= charge(term);
+        if (!c.fits(term)) return null;
+        if (held == null or !covers(held.?, term)) {
+            if (charge(term) > budget) return null;
+            budget -= charge(term);
+            held = term;
+        }
         if (wanted <= term.unpacked_length) {
             terms = terms[0 .. i + 1];
             break;
@@ -467,7 +503,7 @@ pub fn tryConsume(
     var local: [8]Part = undefined;
     const parts = if (terms.len <= local.len) local[0..terms.len] else try a.alloc(Part, terms.len);
     defer if (terms.len > local.len) a.free(parts);
-    var batch: Batch = .{ .cache = c, .parts = parts };
+    var batch: Batch = .{ .cache = c, .parts = parts, .parallel = plan.file_hash != null and opts.window > 1 };
     for (parts, terms) |*part, term| part.location = try locator.find(term) orelse return error.MissingLocation;
     var invalidate = false;
     defer batch.release(invalidate);
@@ -485,7 +521,7 @@ pub fn tryConsume(
         const source = if (plan.file_hash != null) opener.verified() else opener;
         try concurrent.runWorkers(a, c.io, @min(opts.window, misses), Batch.load, .{ &batch, source });
     }
-    if (misses != parts.len and !try batch.wait()) return null;
+    if (batch.joined and !try batch.wait()) return null;
 
     for (parts, terms) |part, term| {
         if (part.entry.slice(term).len != term.unpacked_length) {
@@ -498,14 +534,19 @@ pub fn tryConsume(
             const e = part.entry;
             const first = term.range.start - e.term.range.start;
             const last = term.range.end - e.term.range.start;
-            if (opts.window == 1 or first != 0) {
+            if (e.pending != null and e.pending.?.nodes.len != 0) {
+                const frames = e.pending.?.nodes[first..last];
+                var n: usize = 0;
+                while (n < frames.len and frames[n].size != 0) n += 1;
+                try verifier.writeTerm(e.slice(term), frames[0..n], 1);
+            } else if (opts.window == 1 or first != 0) {
                 try verifier.update(e.slice(term));
             } else {
-                try verifier.updateFrames(c.io, e.slice(term), e.ends[0..last]);
+                try verifier.updateFrames(c.io, e.slice(term), e.ends()[0..last]);
             }
         };
         verifier.finish(root) catch |err| {
-            if (err == error.HashMismatch and misses != parts.len) {
+            if (err == error.HashMismatch and batch.joined) {
                 invalidate = true;
                 if (opts.chunks) |list| list.shrinkRetainingCapacity(start);
                 return null;

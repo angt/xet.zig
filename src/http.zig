@@ -1402,7 +1402,6 @@ const ResponseStream = struct {
     limited: std.Io.Reader.Limited,
     transfer_buffer: [16 * 1024]u8,
     range_buffer: [16 * 1024]u8,
-    large_buffer: []u8,
 
     fn open(client: *Client, item: stream.Request, verify_file: bool) !*std.Io.Reader {
         const self = try client.allocator.create(ResponseStream);
@@ -1417,12 +1416,7 @@ const ResponseStream = struct {
         const prefix = try responsePrefix(&self.response, item.byte_range, verify_file);
         const body = self.response.reader(&self.transfer_buffer);
         body.discardAll64(prefix.skip) catch |err| return self.responseError(err);
-        self.large_buffer = if (prefix.remaining >= 4 * 1024 * 1024)
-            try self.allocator.alloc(u8, 256 * 1024)
-        else
-            &.{};
-        const buffer = if (self.large_buffer.len == 0) &self.range_buffer else self.large_buffer;
-        self.limited = .init(body, .limited64(prefix.remaining), buffer);
+        self.limited = .init(body, .limited64(prefix.remaining), &self.range_buffer);
         return &self.limited.interface;
     }
 
@@ -1446,7 +1440,6 @@ const ResponseStream = struct {
     fn close(reader: *std.Io.Reader) void {
         const limited: *std.Io.Reader.Limited = @fieldParentPtr("interface", reader);
         const self: *ResponseStream = @alignCast(@fieldParentPtr("limited", limited));
-        self.allocator.free(self.large_buffer);
         self.request.deinit();
         self.allocator.destroy(self);
     }

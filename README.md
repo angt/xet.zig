@@ -228,8 +228,12 @@ the cache. A batch of fully cached single-run files skips reconstruction when
 it needs no chunk lists. Mixed batches can still fetch shared responses.
 
 The cache reserves decoded data and frame offsets up front and evicts the
-least recently used idle runs. `max_entries` separately bounds the index.
-Metadata, worker scratch, transport buffers and caller buffers are extra.
+least recently used idle runs. Consecutive terms covered by the same run
+count once against the byte budget. `max_entries` separately bounds the
+index and the number of terms in an admitted plan. Metadata, worker scratch,
+transport buffers and caller buffers are extra. Whole-file fills can use
+temporary hashes for repeated runs and large parallel transfers. A hash
+can be reused only at a canonical chunk boundary.
 Plans that exceed either limit or cannot evict enough idle data stream through
 the ordinary path. Set `.retain = false` for in-flight sharing only. Leave
 `client.cache` null to disable both. `cache.stats()` returns a snapshot of usage,

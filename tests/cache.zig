@@ -37,7 +37,7 @@ const Source = struct {
 
     fn plan(s: *Source, first: u32, end: u32, url: []const u8) !xet.recon.Plan {
         var size: u32 = 0;
-        for (parts[first..end]) |bytes| size += @intCast(bytes.len);
+        for (s.object.nodes[first..end]) |node| size += @intCast(node.size);
         const range: xet.recon.Range = .{ .start = first, .end = end };
         const frames = try xet.xorb.Frames.init(s.object.bytes);
         return xet.recon.Plan.init(a, &.{.{
@@ -202,17 +202,22 @@ test "Xorb cache handles allocation failure at every reservation and decode" {
     plan.file_hash = try fileId("aaaBBBBcc");
     const Check = struct {
         fn run(alloc: std.mem.Allocator, source: *Source, p: *const xet.recon.Plan) !void {
-            var c = try Cache.init(alloc, io, .{ .max_entries = 2 });
+            var c = try Cache.init(alloc, io, .{ .max_entries = 2, .retain = false });
             defer c.deinit();
-            var buf: [9]u8 = undefined;
+            var buf: [18]u8 = undefined;
             var w: Io.Writer = .fixed(&buf);
             var chunks: std.ArrayList(xet.hash.Node) = .empty;
             defer chunks.deinit(alloc);
-            _ = try c.tryConsume(alloc, p, source.opener(), &w, .{ .chunks = &chunks });
+            const n = try c.tryConsume(alloc, p, source.opener(), &w, .{ .chunks = &chunks });
+            try std.testing.expectEqual(9 * p.terms.len, n.?);
             try std.testing.expectEqual(1, chunks.items.len);
         }
     };
     try std.testing.checkAllAllocationFailures(a, Check.run, .{ &s, &plan });
+    var repeated = try xet.recon.Plan.init(a, &.{ plan.terms[0], plan.terms[0] }, plan.locations);
+    defer repeated.deinit(a);
+    repeated.file_hash = try fileId("aaaBBBBccaaaBBBBcc");
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &s, &repeated });
 }
 
 test "Xorb cache writes verified spans across terms and only fetches the requested prefix" {
@@ -266,7 +271,7 @@ test "Xorb cache lends repeated spans and shared subranges after verifying each 
     defer repeated.deinit(a);
     const bytes = "aaaBBBBccBBBBaaaBBBBcc";
     repeated.file_hash = try fileId(bytes);
-    var c = try Cache.init(a, io, .{ .max_entries = 3 });
+    var c = try Cache.init(a, io, .{ .max_entries = 3, .max_bytes = 33 });
     defer c.deinit();
     var buf: [bytes.len]u8 = undefined;
     try read(&c, &s, &repeated, &buf);
@@ -280,5 +285,51 @@ test "Xorb cache lends repeated spans and shared subranges after verifying each 
     try std.testing.expectEqual(bytes.len, (try c.write(repeated.file_hash.?, null, &sink)).?);
     try std.testing.expectEqualStrings(bytes, sink.buffered());
     try std.testing.expectEqual(1, c.stats().entries);
+    try std.testing.expectEqual(33, c.stats().bytes);
     try std.testing.expectEqual(1, s.opens.load(.monotonic));
+}
+
+test "Xorb cache verifies repeated subranges across frame groups and partial chunks" {
+    const size = 128 * 1024;
+    const frame = try a.alloc(u8, size);
+    defer a.free(frame);
+    @memset(frame, 0x77);
+    const chunk: xet.xorb.Chunk = .{ .data = frame, .hash = xet.hash.data(frame) };
+    const tail: xet.xorb.Chunk = .{ .data = "abc", .hash = xet.hash.data("abc") };
+    var chunks: [34]xet.xorb.Chunk = @splat(chunk);
+    chunks[33] = tail;
+    var s = Source{ .object = try xet.xorb.serialize(a, &chunks, .lz4) };
+    defer s.object.deinit(a);
+    var full = try s.plan(0, chunks.len, "full");
+    defer full.deinit(a);
+    var sub = try s.plan(15, 18, "other");
+    defer sub.deinit(a);
+    var plan = try xet.recon.Plan.init(a, &.{ full.terms[0], sub.terms[0], sub.terms[0] }, full.locations);
+    defer plan.deinit(a);
+
+    const data = try a.alloc(u8, 39 * size + 3);
+    defer a.free(data);
+    @memset(data, 0x77);
+    @memcpy(data[33 * size ..][0..3], "abc");
+    const canonical = try xet.chunker.chunkBuffer(a, data);
+    defer a.free(canonical);
+    var expected: std.ArrayList(xet.hash.Node) = .empty;
+    defer expected.deinit(a);
+    for (canonical) |part| try expected.append(a, .{ .hash = part.hash, .size = part.data.len });
+    plan.file_hash = try xet.hash.file(a, expected.items);
+    const dest = try a.alloc(u8, data.len);
+    defer a.free(dest);
+    for ([_]usize{ 1, 4 }) |window| {
+        var c = try Cache.init(a, io, .{});
+        defer c.deinit();
+        var manifest: std.ArrayList(xet.hash.Node) = .empty;
+        defer manifest.deinit(a);
+        var sink: Io.Writer = .fixed(dest);
+        const n = try c.tryConsume(a, &plan, s.opener(), &sink, .{ .window = window, .chunks = &manifest });
+        try std.testing.expectEqual(data.len, n.?);
+        try std.testing.expectEqualSlices(u8, data, sink.buffered());
+        try std.testing.expectEqualSlices(xet.hash.Node, expected.items, manifest.items);
+        try std.testing.expectEqual(1, c.stats().entries);
+    }
+    try std.testing.expectEqual(2, s.opens.load(.monotonic));
 }

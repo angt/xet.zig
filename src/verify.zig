@@ -105,36 +105,50 @@ pub const Verifier = struct {
         var begin: usize = if (start == 0) 0 else @intCast(ends[start - 1]);
         for (nodes, ends[start..][0..nodes.len]) |*node, end| {
             const frame = input[begin..@intCast(end)];
-            if (!chunker.isCompleteChunk(frame)) {
-                node.size = 0;
-                return;
-            }
-            node.* = .{ .hash = hashing.data(frame), .size = frame.len };
+            node.* = if (chunker.isCompleteChunk(frame))
+                .{ .hash = hashing.data(frame), .size = frame.len }
+            else
+                .{ .hash = undefined, .size = 0 };
             begin = @intCast(end);
         }
     }
 
-    /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
-    pub fn updateFrames(self: *Verifier, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
+    /// One slot per decoded frame. A zero size requires normal streaming verification.
+    pub fn prepareFrames(io: ?std.Io, input: []const u8, ends: []const u64, frames: []hashing.Node) anyerror!void {
+        if (frames.len != ends.len) return error.SizeMismatch;
+        try validateFrames(input, ends);
+        if (io == null or frames.len < 4 or !chunker.canBatch(input.len))
+            return hashFrames(input, ends, 0, frames);
+        var jobs: [3]std.Io.Future(void) = undefined;
+        for (&jobs, 0..) |*job, i| {
+            const start = i * frames.len / 4;
+            job.* = io.?.async(hashFrames, .{ input, ends, start, frames[start .. (i + 1) * frames.len / 4] });
+        }
+        const start = 3 * frames.len / 4;
+        hashFrames(input, ends, start, frames[start..]);
+        for (&jobs) |*job| job.await(io.?);
+    }
+
+    fn validateFrames(input: []const u8, ends: []const u64) !void {
         var prev: u64 = 0;
         for (ends) |end| {
             if (end <= prev or end > input.len) return error.SizeMismatch;
             prev = end;
         }
         if (prev != input.len) return error.SizeMismatch;
+    }
+
+    /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
+    pub fn updateFrames(self: *Verifier, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
         if (ends.len > frame_group or self.chunker.strategy != null or !chunker.canBatch(input.len) or
             (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending))
+        {
+            try validateFrames(input, ends);
             return self.updateBatch(io, input);
+        }
         var nodes: [frame_group]hashing.Node = undefined;
         const frames = nodes[0..ends.len];
-        var jobs: [3]std.Io.Future(void) = undefined;
-        for (&jobs, 0..) |*job, i| {
-            const start = i * frames.len / 4;
-            job.* = io.async(hashFrames, .{ input, ends, start, frames[start .. (i + 1) * frames.len / 4] });
-        }
-        const start = 3 * frames.len / 4;
-        hashFrames(input, ends, start, frames[start..]);
-        for (&jobs) |*job| job.await(io);
+        try prepareFrames(io, input, ends, frames);
         var pos: usize = 0;
         for (frames) |node| {
             if (node.size == 0) break;

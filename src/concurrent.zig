@@ -462,7 +462,7 @@ pub fn streamFrames(
     loc: recon.Location,
     source: *std.Io.Reader,
     sink: *std.Io.Writer,
-    verifier: *verify.Verifier,
+    target: anytype,
     frame_ends: ?[]u64,
 ) !void {
     const range = loc.byte_range.?;
@@ -515,9 +515,14 @@ pub fn streamFrames(
             job = null;
             try result;
         }
-        job = io.async(verify.Verifier.updateFrames, .{
-            verifier, io, out.buffered(), ends[slot][0..count],
-        });
+        job = if (@TypeOf(target) == []hashing.Node)
+            io.async(verify.Verifier.prepareFrames, .{
+                io, out.buffered(), ends[slot][0..count], target[target.len - remaining ..][0..count],
+            })
+        else
+            io.async(verify.Verifier.updateFrames, .{
+                target, io, out.buffered(), ends[slot][0..count],
+            });
         if (direct) sink.end += out.end else try sink.writeAll(out.buffered());
         slot ^= 1;
         remaining -= count;
