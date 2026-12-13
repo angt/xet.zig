@@ -1523,18 +1523,15 @@ pub const Publisher = struct {
         if (self.finished) return error.AlreadyFinished;
         if (hashing.eql(object_hash, hashing.zero)) return error.InvalidDedupMatch;
         const byte_total = try validateReuse(nodes, chunk_index_start);
-        var accepted = self.size;
-        if (!self.chunker.returned_pending) {
-            accepted = std.math.add(u64, accepted, self.chunker.pending.items.len) catch
-                return error.FileTooLarge;
-        }
+        const tail = if (self.chunker.returned_pending) 0 else self.chunker.pending.items.len;
+        var accepted = std.math.add(u64, self.size, tail) catch return error.FileTooLarge;
         for (0..self.pending_len) |index| {
             const chunk = self.pending_chunks[(self.pending_head + index) % dedup_window];
             accepted = std.math.add(u64, accepted, chunk.data.len) catch return error.FileTooLarge;
         }
         accepted = std.math.add(u64, accepted, byte_total) catch return error.FileTooLarge;
         const continues = self.reuseContinues(object_hash, chunk_index_start);
-        const buffered_new = self.open_index != null or self.chunker.pending.items.len != 0;
+        const buffered_new = self.open_index != null or tail != 0;
         if (self.pending_len == 0) {
             if (continues and !buffered_new) {
                 const last = self.segments.items[self.segments.items.len - 1];
@@ -2334,6 +2331,48 @@ test "continued reuse rejects segment byte overflow without mutation" {
     );
     try std.testing.expectEqual(node_count, plan.file.segments[0].chunk_index_end);
     try std.testing.expectEqual(@as(u64, node_count) * chunk_size, plan.size);
+}
+
+test "reuse preflight preserves a fragmented dedup hit on segment overflow" {
+    const a = std.testing.allocator;
+    var destination = @import("test_support").MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    const id = hashing.data("stored");
+    const hash = hashing.data("ab");
+    var index = dedup.SessionIndex.init(a);
+    defer index.deinit();
+    try index.addXorb(.{
+        .hash = id,
+        .chunks = &.{
+            .{ .hash = hash, .byte_range_start = 0, .unpacked_segment_bytes = 2 },
+            .{ .hash = hashing.data("cd"), .byte_range_start = 2, .unpacked_segment_bytes = 2 },
+        },
+        .raw_size = 4,
+        .serialized_size = 0,
+    });
+    var fixed = try chunker.Fixed.init(2);
+    var p = try Publisher.init(a, destination.store(), .{
+        .strategy = fixed.strategy(),
+        .dedup_source = index.source(),
+    });
+    defer p.deinit();
+    try p.write("a");
+    try p.write("b");
+    try p.writePrepared(&.{}); // Resolve the dedup hit without advancing the chunker.
+    try std.testing.expect(p.chunker.returned_pending);
+    try std.testing.expectEqual(0, p.pending_len);
+
+    // The run fits in u32 on its own, but not after the two reused bytes.
+    const extra = try a.alloc(hashing.Node, 1 + std.math.maxInt(u32) / constants.max_chunk_size);
+    defer a.free(extra);
+    @memset(extra, .{ .hash = hash, .size = constants.max_chunk_size });
+    extra[0].size -= 1;
+    try std.testing.expectError(error.InvalidDedupMatch, p.reuse(id, 1, extra));
+    try std.testing.expect(!p.failed);
+    try std.testing.expect(p.chunker.returned_pending);
+    try p.reuse(id, 1, &.{.{ .hash = hashing.data("cd"), .size = 2 }});
+    try std.testing.expectEqual(4, p.size);
+    try std.testing.expectEqual(1, p.segments.items.len);
 }
 
 test "reuse rejects file size overflow without mutation" {

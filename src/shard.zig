@@ -434,10 +434,8 @@ pub const Reader = struct {
             footer.xorb_lookup_offset < footer.file_lookup_offset or
             footer.chunk_lookup_offset < footer.xorb_lookup_offset or
             footer.footer_offset < footer.chunk_lookup_offset) return error.InvalidOffset;
-        if (footer.xorb_info_offset - footer.file_info_offset < 48 or
-            (footer.xorb_info_offset - footer.file_info_offset) % 48 != 0 or
-            footer.file_lookup_offset - footer.xorb_info_offset < 48 or
-            (footer.file_lookup_offset - footer.xorb_info_offset) % 48 != 0 or
+        if (!validRecordSection(footer.xorb_info_offset - footer.file_info_offset) or
+            !validRecordSection(footer.file_lookup_offset - footer.xorb_info_offset) or
             (footer.xorb_lookup_offset - footer.file_lookup_offset) !=
                 (offsetAfter(0, footer.file_count, 12) catch return error.InvalidCounts) or
             (footer.chunk_lookup_offset - footer.xorb_lookup_offset) !=
@@ -601,6 +599,12 @@ pub const Reader = struct {
         };
     }
 };
+
+fn validRecordSection(bytes: usize) bool {
+    // The final bookend does not count towards the u32 record index.
+    const max_bytes = (std.math.maxInt(u32) + 1) * entry_size;
+    return bytes >= entry_size and bytes <= max_bytes and bytes % entry_size == 0;
+}
 
 fn initSequential(data: []const u8, initial_footer: Footer) !Reader {
     var footer = initial_footer;
@@ -934,6 +938,13 @@ test "shard rejects oversized lookup counts without overflowing" {
         std.mem.writeInt(u64, bytes[footer_start + offset ..][0..8], std.math.maxInt(u64), .little);
         try std.testing.expectError(error.InvalidCounts, Reader.init(bytes));
     }
+}
+
+test "record indices allow a bookend after the last addressable entry" {
+    if (@bitSizeOf(usize) <= 32) return error.SkipZigTest;
+    const limit = (std.math.maxInt(u32) + 1) * entry_size;
+    try std.testing.expect(validRecordSection(limit));
+    try std.testing.expect(!validRecordSection(limit + entry_size));
 }
 
 test "indexed records end before their bookends" {
