@@ -78,7 +78,7 @@ pub const Source = struct {
 /// Chunk lookup over several MDB shards.
 /// Each shard keeps its own HMAC key, and the index evicts the oldest shard first.
 pub const ShardIndex = struct {
-    /// Clock for time-limited shards. Without a clock only timeless matches can be used.
+    /// Optional clock for rechecking expiry on lookup. Without it, only `addOwned` checks expiry.
     io: ?std.Io = null,
     /// Shards from oldest to newest
     shards: std.ArrayList(Shard) = .empty,
@@ -169,8 +169,8 @@ pub const ShardIndex = struct {
             const candidate = findInShard(item, hashes, last_target) orelse continue;
             if (candidate.count <= count) continue;
             const expiry = item.reader.footer.expiry;
-            if (expiry != 0 and expiry != std.math.maxInt(u64)) {
-                if (now == null) now = std.Io.Clock.real.now(self.io orelse continue).toSeconds();
+            if (expiry != 0 and expiry != std.math.maxInt(u64) and self.io != null) {
+                if (now == null) now = std.Io.Clock.real.now(self.io.?).toSeconds();
                 if (expiry <= now.?) continue;
             }
             best = candidate;
@@ -872,7 +872,6 @@ test "long-lived lookups skip expired shards without penalizing misses" {
     const a = std.testing.allocator;
     var index = SessionIndex.init(a);
     defer index.deinit();
-    index.global.io = .{ .userdata = &clock, .vtable = &vtable };
     const h = hashing.data("a");
     const bytes = try shard.serialize(a, &.{}, &.{.{
         .hash = hashing.data("stored"),
@@ -881,7 +880,13 @@ test "long-lived lookups skip expired shards without penalizing misses" {
         .serialized_size = 9,
     }});
     std.mem.writeInt(u64, bytes[bytes.len - shard.footer_size + 112 ..][0..8], 10, .little);
+    try std.testing.expect(!try index.addGlobalOwned(try a.dupe(u8, bytes), 10));
     try std.testing.expect(try index.addGlobalOwned(bytes, 9));
+    var hit = (try index.source().query(a, &.{h})) orelse return error.MissingMatch;
+    defer hit.deinit(a);
+    try std.testing.expectEqual(hashing.data("stored"), hit.xorb_hash);
+
+    index.global.io = .{ .userdata = &clock, .vtable = &vtable };
     try std.testing.expect(try index.global.find(a, &.{hashing.data("missing")}) == null);
     try std.testing.expectEqual(0, clock.reads);
     var live = (try index.global.find(a, &.{h})).?;
