@@ -767,6 +767,15 @@ const TermTask = struct {
     /// Error this task reported
     err: ?anyerror = null,
 
+    fn isAligned(self: *const TermTask) bool {
+        const ends = self.ends.items;
+        if (self.nodes.items.len >= ends.len) return false;
+        for (self.nodes.items, 0..) |node, i| {
+            if (node.size != ends[i + 1] - ends[i]) return false;
+        }
+        return true;
+    }
+
     fn writeTerm(self: *TermTask, verifier: *verify.Verifier, term: recon.Term, count: usize) !usize {
         const base = self.context.plan.terms[self.index].range;
         if (std.meta.eql(base, term.range)) {
@@ -840,7 +849,8 @@ fn fetchInner(task: *TermTask) !void {
         const term = context.plan.terms[task.index];
         if (!task.direct) try task.resize(term.unpacked_length);
         var output: std.Io.Writer = .fixed(task.data);
-        if (task.ends.items.len == 0 and term.unpacked_length >= verify.parallel_threshold) {
+        const ends = if (task.ends.items.len == 0) null else task.ends.items[1..];
+        if (term.unpacked_length >= verify.parallel_threshold) {
             var verifier = verify.Verifier.initWith(context.allocator, null, null);
             verifier.chunks = &task.nodes;
             defer verifier.deinit();
@@ -853,21 +863,20 @@ fn fetchInner(task: *TermTask) !void {
                 source,
                 &output,
                 &verifier,
-                null,
+                ends,
             );
-            task.aligned = false;
+            task.aligned = task.isAligned();
             return;
         }
         var buffer: [256 * 1024]u8 = undefined;
         var limited = std.Io.Reader.Limited.init(source, .limited(size), &buffer);
-        const ends = task.ends.items;
         const n = recon.decodeLocatedFrames(
             context.allocator,
             term,
             location,
             &limited.interface,
             &output,
-            if (ends.len == 0) null else ends[1..],
+            ends,
         ) catch |err| switch (err) {
             error.ReadFailed => return context.opener.readError(source, err),
             error.WriteFailed => return error.SizeMismatch,
@@ -890,7 +899,6 @@ fn fetchInner(task: *TermTask) !void {
 
 fn hashDecoded(task: *TermTask) !void {
     const context = task.context;
-    const ends = task.ends.items;
     var c = chunker.Chunker.init();
     defer c.deinit(context.allocator);
     var it = chunker.Iterator{
@@ -902,15 +910,7 @@ fn hashDecoded(task: *TermTask) !void {
             context.allocator,
             .{ .hash = chunk.hash, .size = chunk.data.len },
         );
-    task.aligned = task.nodes.items.len < ends.len;
-    if (task.aligned) {
-        for (task.nodes.items, 0..) |node, i| {
-            if (node.size != ends[i + 1] - ends[i]) {
-                task.aligned = false;
-                break;
-            }
-        }
-    }
+    task.aligned = task.isAligned();
 }
 
 fn decode(task: *TermTask, context: *Context) !u64 {
@@ -2266,6 +2266,12 @@ test "contained terms share decoded bytes including noncanonical frame boundarie
             try std.testing.expectEqual(chunk.data.len, node.size);
         }
         try std.testing.expectEqual(@as(usize, 1), source.opens.load(.monotonic));
+        var corrupt = plan;
+        corrupt.file_hash = hashing.zero;
+        var discard: std.Io.Writer.Discarding = .init(&.{});
+        try std.testing.expectError(error.HashMismatch, consumeFile(a, std.testing.io, &corrupt, opener, &discard.writer, .{}));
+        var failing = std.Io.Writer.failing;
+        try std.testing.expectError(error.WriteFailed, consumeFile(a, std.testing.io, &plan, opener, &failing, .{}));
         repeated[1].unpacked_length -= 1;
         output.clearRetainingCapacity();
         try std.testing.expectError(error.SizeMismatch, consumeFile(a, std.testing.io, &plan, opener, &output.writer, .{}));
