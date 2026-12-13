@@ -653,7 +653,7 @@ fn publishShardLimited(
         record_index += info.count + 1;
         const addition = (@as(usize, info.count) + 1) * shard.entry_size;
         if (addition > limit - size) {
-            try flushXorbs(allocator, &xorbs, destination);
+            try flushXorbs(allocator, &xorbs, destination, limit);
             size = empty_shard_size;
         }
         if (addition > limit - empty_shard_size) return error.ShardTooLarge;
@@ -662,7 +662,7 @@ fn publishShardLimited(
         try xorbs.append(allocator, object.value);
         size += addition;
     }
-    try flushXorbs(allocator, &xorbs, destination);
+    try flushXorbs(allocator, &xorbs, destination, limit);
 
     var files: std.ArrayList(shard.File) = .empty;
     defer {
@@ -676,7 +676,7 @@ fn publishShardLimited(
         file_index = @intCast((info.end - shard.header_size) / shard.entry_size);
         const addition = info.end - info.offset;
         if (addition > limit - size) {
-            try flushFiles(allocator, &files, raw_size, destination, limit);
+            try flushFiles(allocator, &files, destination, limit);
             size = empty_shard_size;
         }
         if (addition > limit - empty_shard_size) return error.ShardTooLarge;
@@ -685,7 +685,7 @@ fn publishShardLimited(
         try files.append(allocator, file.value);
         size += addition;
     }
-    try flushFiles(allocator, &files, raw_size, destination, limit);
+    try flushFiles(allocator, &files, destination, limit);
 }
 
 /// Returns the size of the shard without its lookup tables
@@ -707,11 +707,12 @@ fn flushXorbs(
     allocator: std.mem.Allocator,
     xorbs: *std.ArrayList(shard.Xorb),
     destination: Store,
+    limit: usize,
 ) !void {
     if (xorbs.items.len == 0) return;
     const bytes = try shard.serialize(allocator, &.{}, xorbs.items);
     defer allocator.free(bytes);
-    if (try wireShardSize(bytes) > max_shard_size) return error.ShardTooLarge;
+    if (try wireShardSize(bytes) > limit) return error.ShardTooLarge;
     try putShard(destination, bytes, 0);
     for (xorbs.items) |object| allocator.free(object.chunks);
     xorbs.clearRetainingCapacity();
@@ -720,7 +721,6 @@ fn flushXorbs(
 fn flushFiles(
     allocator: std.mem.Allocator,
     files: *std.ArrayList(shard.File),
-    raw_size: u64,
     destination: Store,
     limit: usize,
 ) !void {
@@ -728,7 +728,7 @@ fn flushFiles(
     const bytes = try shard.serialize(allocator, files.items, &.{});
     defer allocator.free(bytes);
     if (try wireShardSize(bytes) > limit) return error.ShardTooLarge;
-    try putShard(destination, bytes, raw_size);
+    try putShard(destination, bytes, shard.materializedSize(bytes));
     for (files.items) |file| freeDecodedFile(allocator, file);
     files.clearRetainingCapacity();
 }
@@ -940,7 +940,7 @@ fn publishRecords(
             }
             const group = remaining[0..count];
             if (is_file) {
-                try putRecords(allocator, destination, group, &.{}, raw_size);
+                try putRecords(allocator, destination, group, &.{}, null);
             } else {
                 try putRecords(allocator, destination, &.{}, group, 0);
             }
@@ -954,11 +954,11 @@ fn putRecords(
     destination: Store,
     files: []const shard.File,
     xorbs: []const shard.Xorb,
-    raw_size: u64,
+    raw_size: ?u64,
 ) !void {
     const bytes = try shard.serializePrepared(allocator, files, xorbs);
     defer allocator.free(bytes);
-    try putShard(destination, bytes, raw_size);
+    try putShard(destination, bytes, raw_size orelse shard.materializedSize(bytes));
 }
 
 /// Shares one open Xorb across files. Keep this value at a stable address from `begin`
@@ -1222,19 +1222,24 @@ pub const Publisher = struct {
     /// Adds the next bytes of the file.
     /// An error makes the publisher terminal, so later calls fail.
     pub fn write(self: *Publisher, input: []const u8) !void {
-        return self.writeInput(input, false);
+        return self.writeInput(input, .stream);
     }
 
     /// Adds the last bytes of the file
     pub fn writeLast(self: *Publisher, input: []const u8) !void {
-        return self.writeInput(input, self.opts.strategy == null);
+        return self.writeInput(input, .last);
     }
 
     /// Accepts trusted, complete chunks of one file, borrowing their bytes only during this call.
     /// The caller guarantees matching hashes and boundaries for the chosen chunking strategy.
     /// A preceding byte-stream write must end on a chunk boundary.
     pub fn writePrepared(self: *Publisher, chunks: []const chunker.Chunk) !void {
-        return self.writeInput(chunks, true);
+        return self.writeInput(chunks, .prepared);
+    }
+
+    /// The indexed reader already queried these chunks against the current index.
+    pub fn writeMisses(self: *Publisher, chunks: []const chunker.Chunk) !void {
+        return self.writeInput(chunks, .misses);
     }
 
     const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -1243,10 +1248,11 @@ pub const Publisher = struct {
         for (chunks) |chunk| sha.update(chunk.data);
     }
 
-    fn writeInput(self: *Publisher, input: anytype, final: bool) !void {
+    fn writeInput(self: *Publisher, input: anytype, comptime mode: enum { stream, last, prepared, misses }) !void {
         if (self.failed) return error.WriteFailed;
         if (self.finished) return error.AlreadyFinished;
-        const prepared = @TypeOf(input) == []const chunker.Chunk;
+        const misses = mode == .misses;
+        const prepared = mode == .prepared or misses;
         if (prepared and self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
             return error.InvalidChunkBoundary;
         self.enter();
@@ -1277,12 +1283,13 @@ pub const Publisher = struct {
             self.file_sha256 = next_sha;
         };
 
-        if (!prepared) return self.writeChunks(input, io, final);
+        if (!prepared) return self.writeChunks(input, io, mode == .last and self.opts.strategy == null);
+        if (misses) std.debug.assert(self.pending_len == 0);
         for (input) |chunk| {
-            try self.queueChunk(chunk, true);
+            if (misses) try self.addNew(chunk) else try self.queueChunk(chunk, true);
             try self.requireLive();
         }
-        try self.processPending();
+        if (!misses) try self.processPending();
         try self.requireLive();
     }
 
@@ -1519,6 +1526,17 @@ pub const Publisher = struct {
         chunk_index_start: u32,
         nodes: []const hashing.Node,
     ) !void {
+        return self.reuseWithHashes(object_hash, chunk_index_start, nodes, null);
+    }
+
+    /// Indexed reads already have the validated hashes in contiguous storage.
+    pub fn reuseWithHashes(
+        self: *Publisher,
+        object_hash: hashing.Hash,
+        chunk_index_start: u32,
+        nodes: []const hashing.Node,
+        hashes: ?[]const hashing.Hash,
+    ) !void {
         if (self.failed) return error.WriteFailed;
         if (self.finished) return error.AlreadyFinished;
         if (hashing.eql(object_hash, hashing.zero)) return error.InvalidDedupMatch;
@@ -1544,7 +1562,7 @@ pub const Publisher = struct {
         }
         self.enter();
         defer self.leave();
-        self.reuseFallible(object_hash, chunk_index_start, nodes) catch |err| {
+        self.reuseFallible(object_hash, chunk_index_start, nodes, hashes) catch |err| {
             self.abort();
             return err;
         };
@@ -1555,6 +1573,7 @@ pub const Publisher = struct {
         object_hash: hashing.Hash,
         chunk_index_start: u32,
         nodes: []const hashing.Node,
+        hashes: ?[]const hashing.Hash,
     ) !void {
         const final = try self.chunker.finish(self.allocator);
         try self.requireLive();
@@ -1563,7 +1582,7 @@ pub const Publisher = struct {
         try self.processPending();
         try self.requireLive();
         self.has_complete_sha256 = false;
-        try self.appendReuse(object_hash, chunk_index_start, nodes);
+        try self.appendReuse(object_hash, chunk_index_start, nodes, hashes);
     }
 
     fn reuseContinues(
@@ -1595,6 +1614,7 @@ pub const Publisher = struct {
         object_hash: hashing.Hash,
         chunk_index_start: u32,
         nodes: []const hashing.Node,
+        hashes: ?[]const hashing.Hash,
     ) !void {
         const byte_total = try validateReuse(nodes, chunk_index_start);
         if (self.size > std.math.maxInt(u64) - @as(u64, byte_total)) return error.FileTooLarge;
@@ -1621,12 +1641,15 @@ pub const Publisher = struct {
         self.size += byte_total;
         self.held_index = null;
         self.open_index = null;
-        for (nodes) |node| {
-            self.segment_verification.update(&node.hash);
-            self.segments.items[last].unpacked_segment_bytes += @intCast(node.size);
-            self.segments.items[last].chunk_index_end += 1;
-            try self.addNode(node);
+        if (hashes) |run| {
+            std.debug.assert(run.len == nodes.len);
+            self.segment_verification.update(std.mem.sliceAsBytes(run));
+        } else {
+            for (nodes) |node| self.segment_verification.update(&node.hash);
         }
+        self.segments.items[last].unpacked_segment_bytes += byte_total;
+        self.segments.items[last].chunk_index_end += @intCast(nodes.len);
+        for (nodes) |node| try self.addNode(node);
         if (self.opts.operation_listener) |listener| {
             _ = try listener.callback(listener.context, .{ .reference = .{
                 .xorb_hash = object_hash,
@@ -1729,7 +1752,7 @@ pub const Publisher = struct {
             defer match.deinit(allocator);
             try self.requireLive();
             try self.validatePendingSizes(match.nodes);
-            try self.appendReuse(match.xorb_hash, match.chunk_index_start, match.nodes);
+            try self.appendReuse(match.xorb_hash, match.chunk_index_start, match.nodes, hashes[0..match.nodes.len]);
             self.dropPending(match.nodes.len);
             return;
         }
@@ -2781,7 +2804,8 @@ test "record-based splitting matches serialized shards and preflights the last r
     defer actual.deinit();
     try publishRecords(a, actual.store(), &files, &objects, 2, limit);
     try std.testing.expectEqual(@as(usize, 4), actual.objects.items.len);
-    for (expected.objects.items, actual.objects.items) |left, right| {
+    for (expected.objects.items, actual.objects.items, 0..) |left, right, i| {
+        try std.testing.expectEqual(@as(u64, @intFromBool(i >= 2)), left.raw_size);
         try std.testing.expectEqualSlices(u8, left.data, right.data);
         try std.testing.expectEqual(left.raw_size, right.raw_size);
     }

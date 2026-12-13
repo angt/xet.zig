@@ -143,8 +143,8 @@ const Entry = struct {
     }
 };
 
-/// Creates an empty cache. Use the same `std.Io` as the client and a thread-safe
-/// allocator when sharing it. Keep the cache at a stable address.
+/// Creates an empty cache. Use the client's `std.Io` and keep the cache at a stable
+/// address. Sharing a cache or using `window > 1` requires a thread-safe allocator.
 pub fn init(allocator: Allocator, io: Io, opts: Options) !Cache {
     if (opts.max_entries == 0 or opts.max_bytes == 0) return error.InvalidOptions;
     const buckets = try allocator.alloc(Bucket, opts.max_entries);
@@ -612,7 +612,8 @@ fn fits(c: *Cache, term: recon.Term) bool {
 pub const ReadOptions = struct {
     /// Runtime for parallel verification. Defaults to the cache runtime.
     compute: ?Io = null,
-    /// Maximum concurrent fills. One disables parallel verification.
+    /// Maximum concurrent fills. Above one, both the cache and transfer allocators
+    /// must be thread-safe. One disables parallel verification.
     window: usize = 1,
     /// For whole-file plans, append the verified chunk sequence with the transfer
     /// allocator.

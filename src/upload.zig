@@ -157,7 +157,7 @@ pub const Session = struct {
             .allocator = allocator,
             .external_source = opts.dedup_source,
             .report_references = opts.report_references,
-            .index = .init(allocator),
+            .index = .{ .allocator = allocator, .global = .{ .io = opts.compute } },
             .packing = .init(allocator, storage.noStore(), destination, .lz4),
             .compute = opts.compute,
         };
@@ -471,6 +471,20 @@ pub const Session = struct {
 /// even after a successful `finish`.
 pub const File = FileFor(Session, Session.rollback, Session.finishFile);
 
+const IndexedMode = enum { prefix, after_miss, all };
+
+/// The HTTP backend probes the leading runs before fetching a base plan.
+/// Its first remaining gap starts with a known miss.
+pub fn indexed(
+    file: anytype,
+    io: std.Io,
+    source: std.Io.File,
+    nodes: []const hashing.Node,
+    mode: IndexedMode,
+) !usize {
+    return file.writeRange(io, source, file.publisher.size, nodes, mode);
+}
+
 /// The queue and HTTP backends differ only in how they roll back or commit a file.
 pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finishFile: anytype) type {
     return struct {
@@ -522,52 +536,86 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
         /// Reads and verifies only missing chunks. As with reuse, a stored run
         /// omits the optional whole-file SHA-256.
         pub fn writeIndexed(self: *Self, io: std.Io, file: std.Io.File, offset: u64, nodes: []const hashing.Node) !void {
+            _ = try self.writeRange(io, file, offset, nodes, .all);
+        }
+
+        fn writeRange(self: *Self, io: std.Io, file: std.Io.File, offset: u64, nodes: []const hashing.Node, mode: IndexedMode) !usize {
             try self.requireActive();
             errdefer self.fail();
+            if (nodes.len == 0) return 0;
+            const c = &self.publisher.chunker;
+            if (self.publisher.pending_len != 0 and (c.pending.items.len == 0 or c.returned_pending))
+                try self.publisher.writePrepared(&.{});
             const session = self.session;
             const index = self.publisher.opts.dedup_source.?;
+            const writer = &session.packing.writer;
+            const opts = &self.publisher.opts;
             var at = offset;
             var remaining = nodes;
             while (remaining.len != 0) {
-                const window = remaining[0..@min(remaining.len, storage.dedup_window)];
-                if (index.mayContain(window[0].hash)) {
-                    var hashes: [storage.dedup_window]hashing.Hash = undefined;
-                    for (window, 0..) |node, i| hashes[i] = node.hash;
-                    if (try index.query(session.allocator, hashes[0..window.len])) |found| {
-                        var match = found;
-                        defer match.deinit(session.allocator);
-                        for (match.nodes, window[0..match.nodes.len]) |actual, expected| {
-                            if (actual.size != expected.size) return error.InvalidDedupMatch;
-                        }
-                        try self.publisher.reuse(match.xorb_hash, match.chunk_index_start, match.nodes);
-                        at = std.math.add(u64, at, try match.unpackedBytes()) catch return error.FileTooLarge;
-                        remaining = remaining[match.nodes.len..];
-                        continue;
-                    }
-                }
-                const buf = try readBuffer(session);
-                var batch: [storage.dedup_window]chunker.Chunk = undefined;
+                // A flush makes new matches visible. Stop looking ahead at that point.
+                const room = opts.max_xorb_size -| writer.rawSize();
+                const limit = @min(remaining.len, storage.dedup_window, @max(1, opts.max_xorb_chunks -| writer.count()));
                 var len: usize = 0;
                 var count: usize = 0;
-                for (window) |node| {
-                    if (count != 0 and index.mayContain(node.hash)) break;
+                var hashes: [2 * storage.dedup_window - 1]hashing.Hash = undefined;
+                var filled: usize = 0;
+                var hit: ?dedup.Match = null;
+                defer if (hit) |*match| match.deinit(session.allocator);
+                for (remaining[0..limit]) |node| {
+                    const known_miss = mode == .after_miss and count == 0 and remaining.len == nodes.len;
+                    if (!known_miss and index.mayContain(node.hash)) {
+                        // Each candidate gets a full window, including after a run of misses.
+                        const end = @min(remaining.len, count + storage.dedup_window);
+                        for (hashes[filled..end], remaining[filled..end]) |*h, n| h.* = n.hash;
+                        filled = end;
+                        hit = try index.query(session.allocator, hashes[count..end]);
+                        if (hit != null) break;
+                    }
+                    if (mode == .prefix) return nodes.len - remaining.len;
                     if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidChunkSize;
-                    const end = len + @as(usize, @intCast(node.size));
-                    if (end > buf.len) return error.InvalidChunkSize;
-                    batch[count].data = buf[len..end];
-                    len = end;
+                    len += @intCast(node.size);
                     count += 1;
+                    if (len >= room) break;
                 }
-                if (try file.readPositionalAll(io, buf[0..len], at) != len) return error.SizeMismatch;
-                const chunks = batch[0..count];
-                chunker.hashBatch(self.publisher.opts.io orelse io, chunks);
-                for (chunks, window[0..count]) |chunk, expected| {
-                    if (!hashing.eql(chunk.hash, expected.hash)) return error.HashMismatch;
+                if (count != 0) {
+                    const next = std.math.add(u64, at, len) catch return error.FileTooLarge;
+                    try self.readMisses(io, file, at, remaining[0..count], len);
+                    at = next;
+                    remaining = remaining[count..];
                 }
-                try self.publisher.writePrepared(chunks);
-                at = std.math.add(u64, at, len) catch return error.FileTooLarge;
-                remaining = remaining[count..];
+                if (hit) |match| {
+                    for (match.nodes, remaining[0..match.nodes.len]) |actual, expected| {
+                        if (actual.size != expected.size) return error.InvalidDedupMatch;
+                    }
+                    try self.publisher.reuseWithHashes(match.xorb_hash, match.chunk_index_start, match.nodes, hashes[count..][0..match.nodes.len]);
+                    at = std.math.add(u64, at, try match.unpackedBytes()) catch return error.FileTooLarge;
+                    remaining = remaining[match.nodes.len..];
+                }
             }
+            return nodes.len;
+        }
+
+        fn readMisses(self: *Self, io: std.Io, file: std.Io.File, at: u64, nodes: []const hashing.Node, len: usize) !void {
+            const buf = try readBuffer(self.session);
+            if (len > buf.len) return error.InvalidChunkSize;
+            if (try file.readPositionalAll(io, buf[0..len], at) != len) return error.SizeMismatch;
+            var batch: [storage.dedup_window]chunker.Chunk = undefined;
+            const chunks = batch[0..nodes.len];
+            var pos: usize = 0;
+            for (chunks, nodes) |*chunk, node| {
+                chunk.data = buf[pos..][0..@intCast(node.size)];
+                pos += chunk.data.len;
+            }
+            if (chunker.canBatch(len)) {
+                chunker.hashBatch(self.publisher.opts.io orelse io, chunks);
+            } else {
+                for (chunks) |*chunk| chunk.hash = hashing.data(chunk.data);
+            }
+            for (chunks, nodes) |chunk, expected| {
+                if (!hashing.eql(chunk.hash, expected.hash)) return error.HashMismatch;
+            }
+            try self.publisher.writeMisses(chunks);
         }
 
         /// Appends a run already present at the destination. The caller guarantees
@@ -714,6 +762,55 @@ test "indexed writes only read gaps and reject changed source bytes" {
     defer file.deinit();
     try file.writeIndexed(io, data, 2, &nodes);
     try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
+    const checks = session.packing.batch.plans.items[0].file.verification;
+    try std.testing.expectEqual(nodes.len, checks.len);
+    for (checks, nodes) |check, node| try std.testing.expectEqual(hashing.verificationNodes(&.{node}), check);
     try session.finish();
     try std.testing.expectEqual(2, destination.count(.xorb));
+}
+
+test "indexed gaps query each miss once and respect newly closed Xorbs" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Counter = struct {
+        queries: usize = 0,
+        reads: usize = 0,
+        fn read(raw: ?*anyopaque, file: std.Io.File, data: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            return file.readPositional(std.testing.io, data, offset);
+        }
+        fn miss(raw: *anyopaque, _: std.mem.Allocator, _: []const hashing.Hash) !?dedup.Match {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.queries += 1;
+            return null;
+        }
+    };
+    var counter = Counter{};
+    var dst = @import("test_support").MemoryStore{ .allocator = a };
+    defer dst.deinit();
+    var session = try Session.initConcurrent(a, io, dst.store(), 1);
+    defer session.deinit();
+    session.external_source = .{ .context = &counter, .query_fn = Counter.miss };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "abc" });
+    const data = try tmp.dir.openFile(io, "data", .{});
+    defer data.close(io);
+    var file: File = undefined;
+    try session.beginFile(&file, 0, .{ .max_xorb_chunks = 3 });
+    defer file.deinit();
+    var nodes: [6]hashing.Node = undefined;
+    for (&nodes, 0..) |*node, i| node.* = .{ .hash = hashing.data("abc"[i % 3 ..][0..1]), .size = 1 };
+    var vtable = io.vtable.*;
+    vtable.fileReadPositional = Counter.read;
+    try file.writeIndexed(.{ .userdata = &counter, .vtable = &vtable }, data, 0, &nodes);
+    try std.testing.expectEqual(1, counter.reads);
+    try std.testing.expectEqual(3, counter.queries);
+    try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
+    const checks = session.packing.batch.plans.items[0].file.verification;
+    try std.testing.expectEqual(2, checks.len);
+    for (checks) |check| try std.testing.expectEqual(hashing.verificationNodes(nodes[0..3]), check);
+    try session.finish();
+    try std.testing.expectEqual(1, dst.count(.xorb));
 }

@@ -202,7 +202,8 @@ pub const Verifier = struct {
 
     /// Checks a decoded term without forwarding it to the output.
     pub fn updateTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
-        if (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
+        if (self.chunker.strategy != null or
+            (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending))
             return self.update(input);
         var covered: usize = 0;
         for (nodes) |node| {
@@ -216,8 +217,8 @@ pub const Verifier = struct {
     /// Returns `error.HashMismatch` when the bytes do not match.
     pub fn finish(self: *Verifier, expected: hashing.Hash) !void {
         const bytes = self.interface.buffered();
-        if (bytes.len != 0) self.output.?.advance(bytes.len);
         try self.finishWith(bytes, expected);
+        if (bytes.len != 0) self.output.?.advance(bytes.len);
     }
 
     /// The final buffer stays valid through verification, including its last short chunk.
@@ -304,4 +305,27 @@ test "cached frames preserve canonical cuts and manifest across a partial chunk"
     try std.testing.expect(hash != null and short == null);
     try v.finish(try hashing.file(a, nodes.items));
     try std.testing.expectEqualSlices(hashing.Node, nodes.items, seen.items);
+}
+
+test "failed whole-file verification leaves the output cursor alone" {
+    var buf: [4]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    try out.writeAll("!");
+    var v = Verifier.initWith(std.testing.allocator, &out, null);
+    defer v.deinit();
+    try v.wholeWriter(3).writeAll("abc");
+    try std.testing.expectError(error.HashMismatch, v.finish(hashing.zero));
+    try std.testing.expectEqualStrings("!", out.buffered());
+}
+
+test "a custom strategy ignores canonical term hashes" {
+    const a = std.testing.allocator;
+    const input = &@as([@import("constants.zig").max_chunk_size]u8, @splat(1));
+    try std.testing.expect(chunker.isCompleteChunk(input));
+    var fixed = try chunker.Fixed.init(input.len / 2);
+    var v = Verifier.initWith(a, null, fixed.strategy());
+    defer v.deinit();
+    try v.updateTerm(input, &.{.{ .hash = hashing.data(input), .size = input.len }});
+    const half = hashing.Node{ .hash = hashing.data(input[0 .. input.len / 2]), .size = input.len / 2 };
+    try v.finish(try hashing.file(a, &.{ half, half }));
 }

@@ -95,8 +95,8 @@ pub const Client = struct {
     compute: ?std.Io = null,
     /// The HTTP connection pool
     http_client: std.http.Client,
-    /// Recon API version, lowered to 1 when the server answers 404 or 501
-    recon_version: std.atomic.Value(u8) = .init(2),
+    /// Confirmed reconstruction version. Zero probes v2 first.
+    recon_version: std.atomic.Value(u8) = .init(0),
     /// Remembers which batch reconstruction method this endpoint accepted.
     batch_post: std.atomic.Value(bool) = .init(true),
     /// Shard API version, lowered to 1 when the server answers 404 or 501
@@ -182,6 +182,7 @@ pub const Client = struct {
         try opts.validate();
         var index = dedup.SessionIndex.init(allocator);
         errdefer index.deinit();
+        index.global.io = self.http_client.io;
         if (self.shard_cache) |dir| try loadHints(dir, self.http_client.io, self.endpoint, &index);
         return .{
             .client = self,
@@ -260,7 +261,8 @@ pub const Client = struct {
 
     /// Borrows decoded data, fetching missing runs as needed. Release the result after
     /// the last consumer finishes. Null indicates that the caller should stream via
-    /// `download`. Check `Read.verified` before relying on whole-file verification.
+    /// `download`, including a cache miss with `base`. Check `Read.verified` before
+    /// relying on whole-file verification.
     pub fn borrow(self: *Client, id: hashing.Hash, opts: DownloadOptions) !?Cache.Read {
         try opts.validate();
         const cache = self.cache orelse return null;
@@ -268,6 +270,7 @@ pub const Client = struct {
         if (opts.chunks == null) {
             if (try cache.borrow(id, opts.range)) |hit| return hit;
         }
+        if (opts.base != null) return null;
         var plan = try self.getPlan(id, opts.range);
         defer plan.deinit(self.allocator);
         return cache.borrowPlan(self.allocator, &plan, self.opener(), opts.cacheOptions(self));
@@ -316,12 +319,7 @@ pub const Client = struct {
     /// Downloads whole files in order. Neighboring ranges can share one request.
     /// The caller flushes each writer. An error can leave partial output.
     pub fn downloadMany(self: *Client, outputs: []const Output) !void {
-        var remaining = outputs;
-        while (remaining.len != 0) {
-            const count = DownloadBatch.nextBatchSize(remaining, false);
-            try DownloadBatch.run(self, remaining[0..count], null);
-            remaining = remaining[count..];
-        }
+        return DownloadBatch.runBatches(self, outputs, null);
     }
 
     /// Runs up to `max_batches` batches at once. One delegates to `downloadMany`.
@@ -546,7 +544,8 @@ pub const Client = struct {
         range: ?recon.ByteRange,
     ) !recon.Plan {
         const hex = hashing.toHex(file_hash);
-        var version = self.recon_version.load(.monotonic);
+        const known = self.recon_version.load(.monotonic);
+        var version: u8 = if (known == 1) 1 else 2;
         while (true) {
             const target = try self.url("/v{d}/reconstructions/{s}", .{ version, hex });
             defer self.allocator.free(target);
@@ -554,7 +553,9 @@ pub const Client = struct {
             defer req.deinit();
             var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
             if (response.head.status != .ok) {
-                if (version == 2 and (response.head.status == .not_found or response.head.status == .not_implemented)) {
+                if (version == 2 and (response.head.status == .not_implemented or
+                    (response.head.status == .not_found and self.recon_version.load(.monotonic) != 2)))
+                {
                     version = 1;
                     continue;
                 }
@@ -565,7 +566,13 @@ pub const Client = struct {
             var plan = try parsePlan(self.allocator, body, range, version);
             errdefer plan.deinit(self.allocator);
             if (range == null) plan.file_hash = file_hash;
-            self.recon_version.store(version, .release);
+            if (version != known) {
+                if (version == 2) {
+                    self.recon_version.store(2, .monotonic);
+                } else {
+                    _ = self.recon_version.cmpxchgStrong(known, 1, .monotonic, .monotonic);
+                }
+            }
             return plan;
         }
     }
@@ -671,7 +678,16 @@ pub const DownloadBatch = struct {
     pub fn downloadMany(self: DownloadBatch, outputs: []const Client.Output) !void {
         std.debug.assert(outputs.len > 0 and outputs.len <= limit);
         var spare: Counter = .init(0);
-        return run(self.client, outputs, &spare);
+        return runBatches(self.client, outputs, &spare);
+    }
+
+    fn runBatches(client: *Client, outputs: []const Client.Output, spare: ?*Counter) !void {
+        var remaining = outputs;
+        while (remaining.len != 0) {
+            const count = nextBatchSize(remaining, false);
+            try run(client, remaining[0..count], spare);
+            remaining = remaining[count..];
+        }
     }
 
     const Counter = std.atomic.Value(usize);
@@ -1237,35 +1253,38 @@ pub const UploadSession = struct {
         try self.beginFile(&file);
         defer file.deinit();
         const io = self.client.http_client.io;
-        var start: usize = 0;
-        var offset: u64 = 0;
-        if (try self.basePlan(nodes, base)) |value| {
+        const id = base orelse hashing.zero;
+        if (hashing.eql(id, hashing.zero)) {
+            try file.writeIndexed(io, source, 0, nodes);
+            return file.finish();
+        }
+        const prefix = try uploading.indexed(&file, io, source, nodes, .prefix);
+        if (prefix == nodes.len) return file.finish();
+        var start = prefix;
+        if (try self.basePlan(id)) |value| {
             var plan = value;
             defer plan.deinit(self.client.allocator);
             var matches = try recon.XorbMatches.init(plan.terms, nodes);
             while (try matches.next(self.allocator)) |match| {
-                try file.writeIndexed(io, source, offset, nodes[start..match.start]);
+                if (match.end <= start) continue;
+                if (match.start > start) {
+                    _ = try uploading.indexed(&file, io, source, nodes[start..match.start], if (start == prefix) .after_miss else .all);
+                    start = match.start;
+                }
+                // A verified Xorb may straddle the end of the reused prefix.
                 try file.reuse(.{
                     .xorb_hash = match.term.hash,
-                    .chunk_index_start = 0,
-                    .nodes = nodes[match.start..match.end],
+                    .chunk_index_start = @intCast(start - match.start),
+                    .nodes = nodes[start..match.end],
                 });
                 start = match.end;
-                offset = match.offset + match.term.unpacked_length;
             }
         }
-        try file.writeIndexed(io, source, offset, nodes[start..]);
+        _ = try uploading.indexed(&file, io, source, nodes[start..], if (start == prefix) .after_miss else .all);
         return file.finish();
     }
 
-    fn basePlan(self: *UploadSession, nodes: []const hashing.Node, base: ?hashing.Hash) !?recon.Plan {
-        const id = base orelse return null;
-        if (nodes.len == 0 or hashing.eql(id, hashing.zero)) return null;
-        if (try GlobalDedup.query(self, self.allocator, &.{nodes[0].hash})) |value| {
-            var hit = value;
-            hit.deinit(self.allocator);
-            return null;
-        }
+    fn basePlan(self: *UploadSession, id: hashing.Hash) !?recon.Plan {
         return self.client.getPlan(id, null) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,
@@ -2205,7 +2224,7 @@ test "local reconstruction verifies the bytes before accepting an update" {
         \\{"terms":[{"hash":"1111111111111111111111111111111111111111111111111111111111111111","range":{"start":0,"end":1},"unpacked_length":3}],
         \\"fetch_info":{"1111111111111111111111111111111111111111111111111111111111111111":[{"url":"http://127.0.0.1:1/unused","range":{"start":0,"end":1},"url_range":{"start":0,"end":10}}]}}
     ;
-    const responses: [3]support.HttpResponse = @splat(.{ .body = body });
+    const responses: [5]support.HttpResponse = @splat(.{ .body = body });
     var server = try support.Loopback.init(a, io, &responses);
     defer server.deinit();
     try server.start();
@@ -2228,11 +2247,91 @@ test "local reconstruction verifies the bytes before accepting an update" {
             0 => {
                 try std.testing.expectEqual(3, try result);
                 try std.testing.expectEqualStrings("abc", out.buffered());
+                var extra: [3]u8 = undefined;
+                var other: std.Io.Writer = .fixed(&extra);
+                out.end = 0;
+                const batch = DownloadBatch{ .client = &client };
+                try batch.downloadMany(&.{
+                    .{ .id = id, .writer = &out, .base = base },
+                    .{ .id = id, .writer = &other, .base = base },
+                });
+                try std.testing.expectEqualStrings("abc", out.buffered());
+                try std.testing.expectEqualStrings("abc", other.buffered());
             },
             1 => try std.testing.expectError(error.HashMismatch, result),
             else => try std.testing.expectError(error.SizeMismatch, result),
         }
     }
     try server.finish();
-    try std.testing.expectEqual(3, server.exchanges.items.len);
+    try std.testing.expectEqual(5, server.exchanges.items.len);
+}
+
+test "confirmed v2 returns a missing file without probing v1" {
+    const a = std.testing.allocator;
+    const replies = [_]@import("test_support").HttpResponse{
+        .{ .body = "{\"terms\":[],\"xorbs\":{}}" }, .{ .status = .not_found }, .{ .status = .internal_server_error },
+    };
+    var server = try @import("test_support").Loopback.init(a, std.testing.io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    var plan = try client.getPlan(hashing.data("empty"), null);
+    defer plan.deinit(a);
+    try std.testing.expectError(error.NotFound, client.getPlan(hashing.data("missing"), null));
+    try std.testing.expectEqual(2, server.exchanges.items.len);
+}
+
+test "borrow leaves a cache miss with a base to download" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var cache = try Cache.init(a, io, .{});
+    defer cache.deinit();
+    var client = try Client.init(a, io, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    client.cache = &cache;
+    const base = Download.Base{ .id = hashing.data("old"), .file = undefined };
+    try std.testing.expect(try client.borrow(hashing.data("new"), .{ .base = base }) == null);
+}
+
+test "indexed upload fetches the base only after a genuine gap" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const nodes = [_]hashing.Node{
+        .{ .hash = hashing.data("a"), .size = 1 },
+        .{ .hash = hashing.data("b"), .size = 1 },
+    };
+    const hex = hashing.toHex(try hashing.xorb(a, &nodes));
+    const body = try std.fmt.allocPrint(a,
+        \\{{"terms":[{{"hash":"{s}","range":{{"start":0,"end":2}},"unpacked_length":2}}],
+        \\"fetch_info":{{"{s}":[{{"url":"unused","range":{{"start":0,"end":2}},"url_range":{{"start":0,"end":17}}}}]}}}}
+    , .{ hex, hex });
+    defer a.free(body);
+    const replies = [_]support.HttpResponse{.{ .body = body }};
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    try session.global.index.addXorb(.{
+        .hash = hashing.data("stored"),
+        .chunks = &.{.{ .hash = nodes[0].hash, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .raw_size = 1,
+        .serialized_size = 9,
+    });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const empty = try tmp.dir.createFile(io, "empty", .{ .read = true });
+    defer empty.close(io);
+    const base = hashing.data("base");
+    _ = try session.addIndexed(empty, nodes[0..1], base);
+    try std.testing.expectEqual(0, server.exchanges.items.len);
+    const result = try session.addIndexed(empty, &nodes, base);
+    try std.testing.expectEqual(try hashing.file(a, &nodes), result.file_hash);
+    try server.finish();
+    try std.testing.expectEqual(1, server.exchanges.items.len);
 }

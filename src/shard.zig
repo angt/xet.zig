@@ -348,6 +348,12 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
     return output.toOwnedSlice(allocator);
 }
 
+/// Total file bytes already computed by `serialize` or `serializePrepared`.
+pub fn materializedSize(serialized: []const u8) u64 {
+    const footer = serialized[serialized.len - footer_size ..];
+    return std.mem.readInt(u64, footer[176..184], .little);
+}
+
 /// The fixed layout at the end of a shard
 pub const Footer = struct {
     /// True when the shard has a sorted file lookup table

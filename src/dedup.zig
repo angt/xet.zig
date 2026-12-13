@@ -78,6 +78,8 @@ pub const Source = struct {
 /// Chunk lookup over several MDB shards.
 /// Each shard keeps its own HMAC key, and the index evicts the oldest shard first.
 pub const ShardIndex = struct {
+    /// Clock for time-limited shards. Without a clock only timeless matches can be used.
+    io: ?std.Io = null,
     /// Shards from oldest to newest
     shards: std.ArrayList(Shard) = .empty,
     /// Memory budget, or zero for no limit
@@ -154,6 +156,7 @@ pub const ShardIndex = struct {
         if (hashes.len <= minimum) return null;
         var best: ?Located = null;
         var count = minimum;
+        var now: ?i64 = null;
         var last_key: hashing.Hash = hashing.zero;
         var last_target: hashing.Hash = hashes[0];
         var it = std.mem.reverseIterator(self.shards.items);
@@ -165,6 +168,11 @@ pub const ShardIndex = struct {
             }
             const candidate = findInShard(item, hashes, last_target) orelse continue;
             if (candidate.count <= count) continue;
+            const expiry = item.reader.footer.expiry;
+            if (expiry != 0 and expiry != std.math.maxInt(u64)) {
+                if (now == null) now = std.Io.Clock.real.now(self.io orelse continue).toSeconds();
+                if (expiry <= now.?) continue;
+            }
             best = candidate;
             count = candidate.count;
             if (count == hashes.len) break;
@@ -845,4 +853,40 @@ test "dedup source rejects the open Xorb placeholder" {
         std.testing.allocator,
         &.{hashing.data("x")},
     ));
+}
+
+test "long-lived lookups skip expired shards without penalizing misses" {
+    const Clock = struct {
+        seconds: i64 = 9,
+        reads: usize = 0,
+        fn now(raw: ?*anyopaque, which: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(which == .real);
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            return .fromNanoseconds(@as(i96, self.seconds) * std.time.ns_per_s);
+        }
+    };
+    var clock = Clock{};
+    var vtable = std.testing.io.vtable.*;
+    vtable.now = Clock.now;
+    const a = std.testing.allocator;
+    var index = SessionIndex.init(a);
+    defer index.deinit();
+    index.global.io = .{ .userdata = &clock, .vtable = &vtable };
+    const h = hashing.data("a");
+    const bytes = try shard.serialize(a, &.{}, &.{.{
+        .hash = hashing.data("stored"),
+        .chunks = &.{.{ .hash = h, .unpacked_segment_bytes = 1, .byte_range_start = 0 }},
+        .raw_size = 1,
+        .serialized_size = 9,
+    }});
+    std.mem.writeInt(u64, bytes[bytes.len - shard.footer_size + 112 ..][0..8], 10, .little);
+    try std.testing.expect(try index.addGlobalOwned(bytes, 9));
+    try std.testing.expect(try index.global.find(a, &.{hashing.data("missing")}) == null);
+    try std.testing.expectEqual(0, clock.reads);
+    var live = (try index.global.find(a, &.{h})).?;
+    defer live.deinit(a);
+    clock.seconds = 10;
+    try std.testing.expect(try index.source().query(a, &.{h}) == null);
+    try std.testing.expectEqual(2, clock.reads);
 }
