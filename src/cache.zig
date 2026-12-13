@@ -570,8 +570,9 @@ const Batch = struct {
     }
 };
 
-/// One complete file in a shared response. Returning false leaves the stream untouched.
-/// The caller still consumes that interval so the next file sees the correct frame.
+/// Internal HTTP batch helper for one complete file in a shared response.
+/// On false the stream is untouched and the caller must consume the interval.
+/// Custom backends should use `borrowPlan` or `tryConsume`.
 pub fn tryConsumeOpened(
     c: *Cache,
     a: Allocator,
@@ -608,7 +609,8 @@ fn fits(c: *Cache, term: recon.Term) bool {
         term.range.end - term.range.start <= constants.max_xorb_chunks and charge(term) <= c.options.max_bytes;
 }
 
-/// Options for filling an authorized plan through the cache.
+/// Options for `borrowPlan` and `tryConsume` with a `Download.File.Plan` and
+/// `Download.File.Opener`.
 pub const ReadOptions = struct {
     /// Runtime for parallel verification. Defaults to the cache runtime.
     compute: ?Io = null,

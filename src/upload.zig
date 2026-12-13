@@ -96,6 +96,8 @@ pub const Session = struct {
     pub const Options = module.Options;
     /// Packing limits and compression for one file
     pub const FileOptions = storage.PackOptions;
+    /// Encoding selected by `FileOptions.compression`
+    pub const Compression = @import("xorb.zig").Compression;
     /// The file ID, size and segment count. File completion alone does not publish a
     /// shard.
     pub const Result = storage.PublishResult;

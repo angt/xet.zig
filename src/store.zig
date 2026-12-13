@@ -33,6 +33,8 @@ pub const Object = struct {
 pub const Store = struct {
     /// One object handed to a `Store`
     pub const Item = Object;
+    /// Object type reported by `Item.kind`
+    pub const Kind = ObjectKind;
 
     /// State shared by the storage callbacks.
     context: *anyopaque,

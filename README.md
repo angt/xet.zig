@@ -307,8 +307,9 @@ once, including on cancellation. A single run needs no descriptor allocation.
   can still share in-flight reads. Custom chunking bypasses the cache.
 
 A custom backend can use `cache.borrowPlan` or `cache.tryConsume` with a
-`Download.File.Plan` and `Download.File.Opener`. A null result requests the
-ordinary streaming path. A successful borrow can outlive the plan.
+`Download.File.Plan`, a `Download.File.Opener` and `Cache.ReadOptions`. A null
+result requests the ordinary streaming path. A successful borrow can outlive
+the plan.
 
 ## Read an immutable pack
 
@@ -417,7 +418,8 @@ Keep the source stable and the input nodes separate from any output
 
 Implement `xet.Store.put_fn` for Xorbs and shards. The object bytes are
 borrowed for the duration of the call. A bounded session can overlap
-storage writes with ingestion.
+storage writes with ingestion. Use `xet.Store.Kind` for `item.kind` and
+`xet.Upload.Compression` for the file's `compression` option.
 
 ```zig
 var upload = try xet.Upload.initConcurrent(gpa, io, destination, 2);
