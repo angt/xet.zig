@@ -141,10 +141,10 @@ fn readHash(input: []const u8, offset: usize) !hashing.Hash {
     return input[offset..][0..32].*;
 }
 
-fn appendFile(output: *std.ArrayList(u8), allocator: std.mem.Allocator, file: File) !void {
+fn appendFile(output: *std.ArrayList(u8), allocator: std.mem.Allocator, file: File, verified: bool) !void {
     const count: u32 = @intCast(file.segments.len);
     var flags: u32 = 0;
-    if (file.verification.len != 0) flags |= verification_flag;
+    if (verified) flags |= verification_flag;
     if (file.sha256 != null) flags |= metadata_extension_flag;
     try output.appendSlice(allocator, &file.hash);
     try putU32(output, allocator, flags);
@@ -269,7 +269,15 @@ pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
 /// Encodes whole records or the subslices returned by `prepareRecords`
 pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorbs: []const Xorb) ![]u8 {
     var file_entries: usize = 1;
-    for (files) |file| file_entries = try offsetAfter(file_entries, file.entryCount(), 1);
+    // Verification is shard-wide. Empty files have zero checks in either mode.
+    // An empty-only upload still needs the verification flag.
+    const verified = for (files) |file| {
+        if (file.segments.len != 0) break file.verification.len != 0;
+    } else true;
+    for (files) |file| {
+        if (file.verification.len != (if (verified) file.segments.len else 0)) return error.InvalidCounts;
+        file_entries = try offsetAfter(file_entries, file.entryCount(), 1);
+    }
     var chunk_count: usize = 0;
     for (xorbs) |object| chunk_count = try offsetAfter(chunk_count, object.chunks.len, 1);
     const xorb_entries = try offsetAfter(chunk_count, xorbs.len + 1, 1);
@@ -286,7 +294,7 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
     try output.appendSlice(allocator, &magic);
     try putU64(&output, allocator, 2);
     try putU64(&output, allocator, footer_size);
-    for (files) |file| try appendFile(&output, allocator, file);
+    for (files) |file| try appendFile(&output, allocator, file, verified);
     try output.appendSlice(allocator, &bookend);
     for (xorbs) |object| try appendXorb(&output, allocator, object);
     try output.appendSlice(allocator, &bookend);
@@ -969,4 +977,36 @@ test "indexed records end before their bookends" {
         .hash = @splat(0xff),
         .segments = &.{},
     }}, &.{}));
+}
+
+test "empty files inherit shard verification and need no placeholder entries" {
+    const a = std.testing.allocator;
+    const empty = File{ .hash = hashing.zero, .segments = &.{} };
+    const id = hashing.data("file");
+    const segment = Segment{
+        .xorb_hash = hashing.data("xorb"),
+        .unpacked_segment_bytes = 4,
+        .chunk_index_start = 0,
+        .chunk_index_end = 1,
+    };
+    for ([_]bool{ true, false }) |verified| {
+        const file = File{
+            .hash = id,
+            .segments = &.{segment},
+            .verification = if (verified) &.{hashing.verification(&.{id})} else &.{},
+        };
+        const bytes = try serialize(a, &.{ empty, file }, &.{});
+        defer a.free(bytes);
+        const reader = try Reader.init(bytes);
+        for ([_]hashing.Hash{ hashing.zero, id }) |hash| {
+            const info = (try reader.findFile(hash)).?;
+            try std.testing.expectEqual(verified, info.flags & verification_flag != 0);
+        }
+        try std.testing.expectEqual(0, (try reader.findFile(hashing.zero)).?.count);
+    }
+    const bytes = try serialize(a, &.{empty}, &.{});
+    defer a.free(bytes);
+    const reader = try Reader.init(bytes);
+    try std.testing.expectEqual(verification_flag, (try reader.findFile(hashing.zero)).?.flags);
+    try std.testing.expectEqual(header_size + 3 * entry_size, reader.footer.file_lookup_offset);
 }

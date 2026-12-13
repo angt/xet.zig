@@ -376,6 +376,29 @@ fn expectShardUploadError(response_body: []const u8, expected: anyerror) !void {
     try std.testing.expectEqual(@as(usize, 1), server.exchanges.items.len);
 }
 
+test "V2 shard upload retries an explicit transient error with identical bytes" {
+    const allocator = std.testing.allocator;
+    const responses = [_]support.HttpResponse{
+        .{ .body =
+        \\{"type":"validating","verified":1,"total":2}
+        \\{"type":"error","message":"try again","retryable":true}
+        },
+        .{ .body = support.result_json },
+    };
+    var server = try support.Loopback.init(allocator, std.testing.io, &responses);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(allocator, std.testing.io, server.origin, "");
+    defer client.deinit();
+    try client.putShard("shard");
+    try server.finish();
+    try std.testing.expectEqual(2, server.exchanges.items.len);
+    for (server.exchanges.items) |exchange| {
+        try std.testing.expectEqualStrings("/v2/shards", exchange.target);
+        try std.testing.expectEqualStrings("shard", exchange.body);
+    }
+}
+
 test "V2 shard upload reports a terminal server error" {
     try expectShardUploadError(support.upload_error_frame, error.ShardUploadFailed);
 }

@@ -594,7 +594,8 @@ pub const Client = struct {
         defer self.allocator.free(body);
     }
 
-    /// Uploads one shard without its lookup tables
+    /// Uploads one shard without its lookup tables. Retries only explicit
+    /// transient v2 failures, at most twice, reusing the serialized bytes.
     pub fn putShard(self: *Client, bytes: []const u8) !void {
         var owned_bytes: ?[]u8 = null;
         defer if (owned_bytes) |copy| self.allocator.free(copy);
@@ -608,8 +609,12 @@ pub const Client = struct {
             break :blk copy;
         } else |_| bytes;
 
+        const backoff_ms = [_]i64{ 250, 1000 };
+        var retries: usize = 0;
         var version = self.shard_version.load(.monotonic);
         while (true) {
+            if (version == 2 and retries != 0)
+                try std.Io.sleep(self.http_client.io, .fromMilliseconds(backoff_ms[retries - 1]), .awake);
             const target = try self.url("/v{d}/shards", .{version});
             defer self.allocator.free(target);
             var req = try self.request(.POST, target, .{ .binary = upload_bytes }, true, null, true);
@@ -623,7 +628,10 @@ pub const Client = struct {
                 return statusError(response.head.status);
             }
             if (version == 2) {
-                try validateShardUpload(self.allocator, &response);
+                if (try validateShardUpload(self.allocator, &response, retries < backoff_ms.len) == .retry) {
+                    retries += 1;
+                    continue;
+                }
             } else {
                 const body = try readResponse(self.allocator, &response, 64 * 1024);
                 defer self.allocator.free(body);
@@ -1437,7 +1445,11 @@ const GlobalDedup = struct {
     }
 };
 
-fn validateShardUpload(allocator: std.mem.Allocator, response: *std.http.Client.Response) !void {
+fn validateShardUpload(
+    allocator: std.mem.Allocator,
+    response: *std.http.Client.Response,
+    can_retry: bool,
+) !enum { done, retry } {
     const max_line_size = 1024 * 1024;
     var transfer_buffer: [transfer_buffer_size]u8 = undefined;
     const reader = response.reader(&transfer_buffer);
@@ -1469,8 +1481,17 @@ fn validateShardUpload(allocator: std.mem.Allocator, response: *std.http.Client.
             defer parsed.deinit();
             const root = try object(parsed.value);
             const kind = try string(root, "type");
-            if (std.mem.eql(u8, kind, "error")) return error.ShardUploadFailed;
-            if (std.mem.eql(u8, kind, "result")) return;
+            if (std.mem.eql(u8, kind, "result")) return .done;
+            if (std.mem.eql(u8, kind, "error")) {
+                const flag = root.get("retryable") orelse std.json.Value.null;
+                const retryable = flag == .bool and flag.bool;
+                if (retryable and can_retry) return .retry;
+                const msg = string(root, "message") catch "no server message";
+                std.log.scoped(.xet).warn("CAS shard upload failed (retryable={}): {f}", .{
+                    retryable, std.zig.fmtString(msg[0..@min(msg.len, 1024)]),
+                });
+                return error.ShardUploadFailed;
+            }
         }
         if (eof) return error.InvalidResponse;
     }
