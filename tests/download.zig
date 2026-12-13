@@ -1181,6 +1181,30 @@ const MemorySource = struct {
     }
 };
 
+test "range writer keeps partial and full destinations across flushes" {
+    const Source = struct {
+        fn read(_: *anyopaque, _: xet.Hash, _: xet.Download.ByteRange, w: *std.Io.Writer) !void {
+            try w.writeByte('a');
+            try w.flush();
+            try std.testing.expectError(error.WriteFailed, w.writableSlice(3));
+            try w.writeAll("bc");
+            try w.flush();
+            (try w.writableSlice(1))[0] = 'd';
+            try w.flush();
+            try w.writeAll("");
+            try std.testing.expectEqual(0, try w.writeSplat(&.{ "", "ignored" }, 0));
+            try std.testing.expectError(error.WriteFailed, w.writeByte('!'));
+        }
+    };
+    var buf: [5]u8 = undefined;
+    const source: xet.Download.Source = .{ .context = &buf, .read_fn = Source.read };
+    try source.readRanges(std.testing.allocator, std.testing.io, &.{
+        .{ .id = xet.hash.zero, .start = 0, .dest = buf[0..3] },
+        .{ .id = xet.hash.zero, .start = 2, .dest = buf[3..] },
+    }, 1);
+    try std.testing.expectEqualStrings("abccd", &buf);
+}
+
 test "download session splits scatter runs at the byte limit and never retains completed reads" {
     const a = std.testing.allocator;
     var memory: MemorySource = .{};

@@ -490,7 +490,10 @@ const RangeOutput = struct {
         var remaining = span;
         const first = remaining.pop().?;
         return .{
-            .writer = .{ .buffer = first.dest, .vtable = &.{ .drain = RangeOutput.drain } },
+            .writer = .{
+                .buffer = first.dest,
+                .vtable = &.{ .drain = drain, .flush = Io.Writer.noopFlush, .rebase = rebase },
+            },
             .start = first.start,
             .remaining = remaining,
         };
@@ -516,11 +519,18 @@ const RangeOutput = struct {
         return false;
     }
 
+    // Each destination is fixed. Only a full one can give way to the next.
+    fn rebase(w: *Io.Writer, preserve: usize, capacity: usize) Io.Writer.Error!void {
+        const self: *RangeOutput = @alignCast(@fieldParentPtr("writer", w));
+        if (preserve != 0 or w.end != w.buffer.len or !self.advance() or w.unusedCapacityLen() < capacity)
+            return error.WriteFailed;
+    }
+
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *RangeOutput = @alignCast(@fieldParentPtr("writer", w));
-        if (w.end == w.buffer.len and !self.advance()) return error.WriteFailed;
         for (data, 0..) |part, i| {
             if (part.len == 0 or (i == data.len - 1 and splat == 0)) continue;
+            if (w.end == w.buffer.len and !self.advance()) return error.WriteFailed;
             const n = @min(w.buffer.len - w.end, part.len);
             @memcpy(w.buffer[w.end..][0..n], part[0..n]);
             w.end += n;
