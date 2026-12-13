@@ -1285,6 +1285,7 @@ pub const UploadSession = struct {
     }
 
     fn basePlan(self: *UploadSession, id: hashing.Hash) !?recon.Plan {
+        if (self.global.index.global.coversFile(id)) return null;
         return self.client.getPlan(id, null) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,

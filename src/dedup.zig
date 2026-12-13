@@ -152,6 +152,32 @@ pub const ShardIndex = struct {
         return try found.toMatch(allocator, hashes);
     }
 
+    fn expired(self: *const ShardIndex, expiry: u64, now: *?i64) bool {
+        if (expiry == 0 or expiry == std.math.maxInt(u64)) return false;
+        const io = self.io orelse return false;
+        if (now.* == null) now.* = std.Io.Clock.real.now(io).toSeconds();
+        return expiry <= now.*.?;
+    }
+
+    /// Only skip a base request if the same indexed shard covers every segment.
+    /// A file record alone can refer to Xorbs in other shards.
+    pub fn coversFile(self: *const ShardIndex, hash: hashing.Hash) bool {
+        var now: ?i64 = null;
+        var it = std.mem.reverseIterator(self.shards.items);
+        while (it.next()) |item| {
+            const reader = item.reader;
+            if (!reader.footer.has_file_lookup or reader.footer.chunk_count == 0) continue;
+            const file = (reader.findFile(hash) catch continue) orelse continue;
+            if (file.count == 0 or self.expired(reader.footer.expiry, &now)) continue;
+            for (0..file.count) |i| {
+                const segment = file.segment(@intCast(i)) catch break;
+                const object = (reader.findXorb(segment.xorb_hash) catch break) orelse break;
+                if (segment.chunk_index_start >= segment.chunk_index_end or segment.chunk_index_end > object.count) break;
+            } else return true;
+        }
+        return false;
+    }
+
     fn longerThan(self: *const ShardIndex, hashes: []const hashing.Hash, minimum: usize) ?Located {
         if (hashes.len <= minimum) return null;
         var best: ?Located = null;
@@ -168,11 +194,7 @@ pub const ShardIndex = struct {
             }
             const candidate = findInShard(item, hashes, last_target) orelse continue;
             if (candidate.count <= count) continue;
-            const expiry = item.reader.footer.expiry;
-            if (expiry != 0 and expiry != std.math.maxInt(u64) and self.io != null) {
-                if (now == null) now = std.Io.Clock.real.now(self.io.?).toSeconds();
-                if (expiry <= now.?) continue;
-            }
+            if (self.expired(item.reader.footer.expiry, &now)) continue;
             best = candidate;
             count = candidate.count;
             if (count == hashes.len) break;
@@ -853,6 +875,38 @@ test "dedup source rejects the open Xorb placeholder" {
         std.testing.allocator,
         &.{hashing.data("x")},
     ));
+}
+
+test "only a live indexed shard covering the whole base can replace a plan request" {
+    const a = std.testing.allocator;
+    const stored: shard.Segment = .{
+        .xorb_hash = hashing.data("stored"),
+        .chunk_index_start = 0,
+        .chunk_index_end = 1,
+        .unpacked_segment_bytes = 1,
+    };
+    var missing = stored;
+    missing.xorb_hash = hashing.data("other");
+    const whole = hashing.data("whole");
+    const partial = hashing.data("partial");
+    const bytes = try shard.serialize(a, &.{
+        .{ .hash = whole, .segments = &.{stored} },
+        .{ .hash = partial, .segments = &.{ stored, missing } },
+    }, &.{.{
+        .hash = stored.xorb_hash,
+        .chunks = &.{.{ .hash = hashing.data("a"), .unpacked_segment_bytes = 1, .byte_range_start = 0 }},
+        .raw_size = 1,
+        .serialized_size = 9,
+    }});
+    std.mem.writeInt(u64, bytes[bytes.len - shard.footer_size + 112 ..][0..8], 1, .little);
+    var index: ShardIndex = .{};
+    defer index.deinit(a);
+    try std.testing.expect(try index.addOwned(a, bytes, 0));
+    try std.testing.expect(index.coversFile(whole));
+    try std.testing.expect(!index.coversFile(partial));
+    try std.testing.expect(!index.coversFile(hashing.data("absent")));
+    index.io = std.testing.io;
+    try std.testing.expect(!index.coversFile(whole));
 }
 
 test "long-lived lookups skip expired shards without penalizing misses" {
