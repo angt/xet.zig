@@ -1974,11 +1974,36 @@ fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Obj
     const reader = try shard.Reader.init(item.data);
     if (reader.footer.xorb_count == 0) return;
     const origin = hashing.toHex(hashing.data(endpoint));
-    const path = hintName(origin, item.hash[0] % hint_slots);
+    var path = hintName(origin, item.hash[0] % hint_slots);
     var tmp = try dir.createFileAtomic(io, &path, .{ .replace = true });
     defer tmp.deinit(io);
     try tmp.file.writeStreamingAll(io, &item.hash);
     try tmp.file.writeStreamingAll(io, item.data);
+
+    // Probe before evicting. Claim a free slot atomically, refresh an existing
+    // digest in place, or replace the oldest hint when every slot is occupied.
+    var oldest = path;
+    var time: i96 = std.math.maxInt(i96);
+    for (0..hint_slots) |i| {
+        path = hintName(origin, (item.hash[0] + i) % hint_slots);
+        if (tmp.link(io)) return else |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        }
+        const file = try dir.openFile(io, &path, .{});
+        defer file.close(io);
+        var digest: hashing.Hash = undefined;
+        if (try file.readPositionalAll(io, &digest, 0) != digest.len or hashing.eql(digest, item.hash)) {
+            oldest = path;
+            break;
+        }
+        const mtime = (try file.stat(io)).mtime.nanoseconds;
+        if (mtime < time) {
+            time = mtime;
+            oldest = path;
+        }
+    }
+    path = oldest;
     try tmp.replace(io);
 }
 
@@ -2368,6 +2393,37 @@ test "CAS recon plan rejects malformed JSON" {
         null,
         1,
     ));
+}
+
+test "colliding shard hints use free slots and repeated saves refresh in place" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var count: usize = 0;
+    for (0..256) |i| {
+        const chunk = hashing.data(&.{@intCast(i)});
+        const bytes = try shard.serialize(a, &.{}, &.{.{
+            .hash = chunk,
+            .raw_size = 1,
+            .serialized_size = 9,
+            .chunks = &.{.{ .hash = chunk, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        }});
+        defer a.free(bytes);
+        const hash = hashing.data(bytes);
+        if (hash[0] % hint_slots != hint_slots - 1) continue;
+        const item = storage.Object{ .kind = .shard, .hash = hash, .data = bytes, .raw_size = 1 };
+        try saveHint(tmp.dir, io, "cas", item);
+        try saveHint(tmp.dir, io, "cas", item);
+        count += 1;
+        var index = dedup.SessionIndex.init(a);
+        defer index.deinit();
+        try loadHints(tmp.dir, io, "cas", &index);
+        try std.testing.expectEqual(@min(count, hint_slots), index.global.shards.items.len);
+        if (count > hint_slots) return;
+    }
+    return error.MissingCollision;
 }
 
 test "cached shards are scoped to an origin and corrupt hints are skipped" {
