@@ -219,6 +219,29 @@ pub const Client = struct {
         sink: *std.Io.Writer,
         opts: DownloadOptions,
     ) !u64 {
+        return self.downloadInto(id, sink, null, opts);
+    }
+
+    /// Like `download`, but may write independent terms out of order at the
+    /// current position in a seekable file. The file must support concurrent
+    /// positional writes. Discard the destination on failure. A split canonical
+    /// chunk can require an ordered retry of the same plan.
+    pub fn downloadFile(
+        self: *Client,
+        id: hashing.Hash,
+        out: *std.Io.File.Writer,
+        opts: DownloadOptions,
+    ) !u64 {
+        return self.downloadInto(id, &out.interface, out, opts);
+    }
+
+    fn downloadInto(
+        self: *Client,
+        id: hashing.Hash,
+        sink: *std.Io.Writer,
+        file: ?*std.Io.File.Writer,
+        opts: DownloadOptions,
+    ) !u64 {
         try opts.validate();
         if (self.cache) |cache| {
             if (opts.strategy == null and opts.chunks == null) {
@@ -246,7 +269,7 @@ pub const Client = struct {
         if (start) |t| {
             if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
         }
-        return self.downloadPlan(&plan, sink, effective);
+        return self.downloadPlan(&plan, sink, file, effective);
     }
 
     fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
@@ -400,6 +423,7 @@ pub const Client = struct {
         self: *Client,
         plan: *const recon.Plan,
         sink: *std.Io.Writer,
+        file: ?*std.Io.File.Writer,
         opts: DownloadOptions,
     ) !u64 {
         if (self.cache) |cache| {
@@ -408,6 +432,22 @@ pub const Client = struct {
             }
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
+        if (file) |out| {
+            if (opts.range == null and opts.strategy == null and
+                opts.chunks == null and opts.base == null)
+            {
+                const io = self.http_client.io;
+                if (try concurrent.writeFile(
+                    self.allocator,
+                    io,
+                    self.compute orelse io,
+                    plan,
+                    opener_,
+                    out,
+                    opts.window,
+                )) |n| return n;
+            }
+        }
         return concurrent.consumeFile(self.allocator, self.http_client.io, plan, opener_, sink, .{
             .compute = self.compute,
             .window = if (plan.terms.len == 1) opts.window else opts.fileWindow(plan.terms),
@@ -936,7 +976,7 @@ pub const DownloadBatch = struct {
                     continue;
                 }
             }
-            _ = try client.downloadPlan(plan, f.out.writer, .{ .chunks = f.out.chunks });
+            _ = try client.downloadPlan(plan, f.out.writer, null, .{ .chunks = f.out.chunks });
             i += 1;
         }
     }
@@ -963,7 +1003,7 @@ pub const DownloadBatch = struct {
                 .chunks = capture,
             });
         } else {
-            _ = try client.downloadPlan(&first.plan, &sink, .{ .chunks = capture });
+            _ = try client.downloadPlan(&first.plan, &sink, null, .{ .chunks = capture });
         }
         for (files) |f| {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);

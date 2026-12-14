@@ -418,6 +418,133 @@ const Shared = struct {
     }
 };
 
+/// Write independent large terms at their final offsets, retaining only their
+/// canonical chunk hashes. Null leaves the writer position unchanged so the
+/// ordered path can overwrite speculative writes if a chunk spans two terms.
+pub fn writeFile(
+    a: std.mem.Allocator,
+    io: std.Io,
+    compute: std.Io,
+    plan: *const recon.Plan,
+    opener: stream.Opener,
+    out: *std.Io.File.Writer,
+    window: usize,
+) !?u64 {
+    const terms = plan.terms;
+    if (window < 4 or terms.len < 4 or out.mode != .positional or out.interface.end != 0)
+        return null;
+    // Small terms already have enough concurrency. Only the tail can be short.
+    for (terms[0 .. terms.len - 1]) |term| {
+        if (term.unpacked_length < constants.max_xorb_size / 2) return null;
+    }
+    return writeIndependent(a, io, compute, plan, opener, out, window);
+}
+
+fn writeIndependent(
+    a: std.mem.Allocator,
+    io: std.Io,
+    compute: std.Io,
+    plan: *const recon.Plan,
+    opener: stream.Opener,
+    out: *std.Io.File.Writer,
+    window: usize,
+) !?u64 {
+    const id = plan.file_hash orelse return null;
+    const terms = plan.terms;
+    var locator = recon.Locator.init(a, plan.locations);
+    defer locator.deinit();
+    const length = try plan.indexedLength(&locator);
+    if (length > std.math.maxInt(u64) - out.pos) return error.InvalidSize;
+
+    // Leave shared ranges to the ordered reader. Check the entire plan before
+    // issuing requests so an ineligible term never forces a second download.
+    var seen: hashing.Map(void) = .empty;
+    defer seen.deinit(a);
+    for (terms) |term| {
+        if (term.unpacked_length > constants.max_xorb_size or
+            term.range.end - term.range.start > constants.max_xorb_chunks) return null;
+        if ((try seen.getOrPut(a, term.hash)).found_existing) return null;
+        const loc = try locator.select(term) orelse return error.MissingLocation;
+        const range = loc.byte_range orelse return null;
+        if (try stream.rangeLength(range) > constants.max_xorb_size + 2 * constants.max_chunk_size)
+            return null;
+    }
+
+    var file_hash: hashing.Aggregator = .{};
+    var pos = out.pos;
+    const max_workers = 8;
+    var nodes: [max_workers]std.ArrayList(hashing.Node) = @splat(.empty);
+    defer for (&nodes) |*list| list.deinit(a);
+    const Completion = union(enum) { done: anyerror!bool };
+    var slots: [max_workers]Completion = undefined;
+    var jobs = std.Io.Select(Completion).init(io, &slots);
+    defer jobs.cancelDiscard();
+
+    var start: usize = 0;
+    while (start < terms.len) {
+        const count = @min(terms.len - start, window, max_workers);
+        for (terms[start..][0..count], nodes[0..count], start..) |term, *list, i| {
+            const loc = try locator.select(term) orelse return error.MissingLocation;
+            list.clearRetainingCapacity();
+            const dest = FileRange{ .io = out.io, .file = out.file, .pos = pos };
+            const args = .{ a, compute, opener, term, loc.*, dest, list, i + 1 == terms.len };
+            jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
+            pos += term.unpacked_length;
+        }
+        var aligned = true;
+        for (0..count) |_| {
+            if (!try (try jobs.await()).done) aligned = false;
+        }
+        if (!aligned) return null;
+        for (nodes[0..count]) |list| {
+            for (list.items) |node| try file_hash.add(node);
+        }
+        start += count;
+    }
+    if (!hashing.eql(try file_hash.fileHash(), id)) return error.HashMismatch;
+    out.pos = pos;
+    return length;
+}
+
+const FileRange = struct {
+    io: std.Io,
+    file: std.Io.File,
+    pos: u64,
+
+    fn writeAll(self: *FileRange, bytes: []const u8) !void {
+        try self.file.writePositionalAll(self.io, bytes, self.pos);
+        self.pos += bytes.len;
+    }
+};
+
+fn writeRange(
+    a: std.mem.Allocator,
+    compute: std.Io,
+    opener: stream.Opener,
+    term: recon.Term,
+    loc: recon.Location,
+    dest: FileRange,
+    nodes: *std.ArrayList(hashing.Node),
+    last: bool,
+) !bool {
+    const source = try opener.open(.{
+        .hash = loc.hash,
+        .url = loc.url,
+        .byte_range = loc.byte_range,
+    });
+    defer opener.close(source);
+    var verifier = verify.Verifier.initWith(a, null, null);
+    defer verifier.deinit();
+    verifier.chunks = nodes;
+    var sink = dest;
+    try streamFrames(a, compute, opener, term, loc, source, &sink, &verifier, null);
+    if ((try verifier.chunker.finish(a)).chunk) |tail| {
+        if (!last) return false;
+        try nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
+    }
+    return true;
+}
+
 /// Decodes into the destination when it fits, otherwise alternates two group buffers.
 pub fn streamFrames(
     allocator: std.mem.Allocator,
@@ -426,7 +553,7 @@ pub fn streamFrames(
     term: recon.Term,
     loc: recon.Location,
     source: *std.Io.Reader,
-    sink: *std.Io.Writer,
+    sink: anytype,
     target: anytype,
     frame_ends: ?[]u64,
 ) !void {
@@ -440,7 +567,8 @@ pub fn streamFrames(
     const group = verify.frame_group;
     const capacity = group * constants.max_chunk_size;
     var ends: [2][group]u64 = undefined;
-    const direct = sink.buffer.len - sink.end >= term.unpacked_length;
+    const direct = @TypeOf(sink) == *std.Io.Writer and
+        sink.buffer.len - sink.end >= term.unpacked_length;
     const data: []u8 = if (direct) &.{} else try allocator.alloc(u8, 2 * capacity);
     defer allocator.free(data);
     var job: ?std.Io.Future(anyerror!void) = null;
@@ -2603,4 +2731,88 @@ test "shared compressed ranges clip partial replies, check custom chunks and reu
         sink.end = 0;
         try std.testing.expectError(error.SizeMismatch, consumeFile(a, std.testing.io, &plan, op, &sink, .{}));
     }
+}
+
+test "positional downloads verify in order, keep the prefix and retry split chunks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Source = struct {
+        frames: [3][]const u8 = @splat(&.{}),
+
+        fn open(raw: *anyopaque, req: stream.Request) !*std.Io.Reader {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const r = try std.testing.allocator.create(std.Io.Reader);
+            r.* = .fixed(self.frames[req.url[0] - '0']);
+            return r;
+        }
+
+        fn close(_: *anyopaque, r: *std.Io.Reader) void {
+            std.testing.allocator.destroy(r);
+        }
+    };
+    var src: Source = .{};
+    defer for (src.frames) |frame| a.free(frame);
+    const opener: stream.Opener = .{
+        .context = &src,
+        .open_fn = Source.open,
+        .close_fn = Source.close,
+    };
+    const size = constants.max_chunk_size;
+    const bytes = try a.alloc(u8, 2 * size + 7);
+    defer a.free(bytes);
+    @memset(bytes[0..size], 1);
+    @memset(bytes[size..], 2);
+    const chunks = try chunker.chunkBuffer(a, bytes);
+    defer a.free(chunks);
+    try std.testing.expectEqual(3, chunks.len);
+    var nodes: [3]hashing.Node = undefined;
+    var terms: [3]recon.Term = undefined;
+    var locs: [3]recon.Location = undefined;
+    for (chunks, &terms, &locs, &nodes, 0..) |chunk, *term, *loc, *node, i| {
+        var obj = try xorb.serialize(a, &.{chunk}, .lz4);
+        defer obj.deinit(a);
+        src.frames[i] = try a.dupe(u8, obj.bytes[0..obj.body_length]);
+        node.* = .{ .hash = chunk.hash, .size = chunk.data.len };
+        term.* = .{
+            .hash = obj.hash,
+            .range = .{ .start = 0, .end = 1 },
+            .unpacked_length = @intCast(chunk.data.len),
+        };
+        loc.* = .{
+            .hash = obj.hash,
+            .range = term.range,
+            .url = "012"[i..][0..1],
+            .byte_range = .{ .start = 0, .end = obj.body_length - 1 },
+        };
+    }
+    var plan: recon.Plan = .{
+        .terms = &terms,
+        .locations = &locs,
+        .file_hash = try hashing.file(a, &nodes),
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "output", .{ .read = true });
+    defer file.close(io);
+    var out = file.writer(io, &.{});
+    try out.interface.writeAll("prefix");
+    const written = try writeIndependent(a, io, io, &plan, opener, &out, 2);
+    try std.testing.expectEqual(bytes.len, written.?);
+    try std.testing.expectEqual(6 + bytes.len, out.logicalPos());
+    const result = try a.alloc(u8, 6 + bytes.len);
+    defer a.free(result);
+    try std.testing.expectEqual(result.len, try file.readPositionalAll(io, result, 0));
+    try std.testing.expectEqualStrings("prefix", result[0..6]);
+    try std.testing.expectEqualSlices(u8, bytes, result[6..]);
+
+    try out.seekTo(6);
+    plan.file_hash = hashing.zero;
+    try std.testing.expectError(
+        error.HashMismatch,
+        writeIndependent(a, io, io, &plan, opener, &out, 2),
+    );
+    try std.testing.expectEqual(6, out.pos);
+    std.mem.swap(recon.Term, &terms[0], &terms[2]);
+    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &out, 2));
+    try std.testing.expectEqual(6, out.pos);
 }

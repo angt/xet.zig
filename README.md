@@ -150,6 +150,13 @@ On slower connections, `.window = 16` allows 16 reads of 8 MiB or two reads
 of 64 MiB. Cache storage, transport buffers and verification use separate
 memory.
 
+For a seekable temporary file, use `client.downloadFile(id, &file_writer, .{})`.
+On large whole files with independent terms, up to eight workers can write
+at separate offsets and verify chunks in parallel. Each worker uses 4 MiB
+of decode buffers. If a chunk crosses a term boundary, the ordered reader
+can fetch the data again. Flush the writer after success and discard the
+temporary file on failure.
+
 A download can reuse the same signed Xorb range at different positions in
 one file, even with no cache attached. This also applies to partial reads
 and a window of one. Each read starts with an empty set. When a plan
