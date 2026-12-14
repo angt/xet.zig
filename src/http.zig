@@ -1165,7 +1165,9 @@ pub const UploadSession = struct {
 
     fn sendData(self: *UploadSession, item: storage.Object, owner: ?std.mem.Allocator) !void {
         if (self.pending == null) {
-            if (self.finished or self.upload_window == 1 or item.data.len < 4 * 1024 * 1024) {
+            // Compression can shrink a full Xorb below the threshold for concurrent uploads.
+            const small = @max(item.raw_size, item.data.len) < 4 * 1024 * 1024;
+            if (self.finished or self.upload_window == 1 or small) {
                 try self.client.store().put(item);
                 if (owner) |a| a.free(item.data);
                 return;
@@ -2028,6 +2030,35 @@ test "HTTP upload files can reuse a run and release the claim on invalid input" 
     try file.reuse(run);
     try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
     try std.testing.expectError(error.AlreadyFinished, file.reuse(run));
+}
+
+test "large Xorbs still use the upload window after compression" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const responses: [2]support.HttpResponse = @splat(.{ .status = .forbidden });
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    const item: storage.Object = .{
+        .kind = .xorb,
+        .hash = hashing.data("object"),
+        .data = "packed",
+        .raw_size = constants.target_xorb_size,
+    };
+
+    var serial = try client.uploadSession(a, .{});
+    defer serial.deinit();
+    serial.upload_window = 1;
+    try std.testing.expectError(error.Forbidden, serial.sendData(item, null));
+
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    try session.sendData(item, null);
+    try std.testing.expectError(error.Forbidden, session.finish());
+    try server.finish();
 }
 
 test "an invalid upload window leaves the session available for a file" {
