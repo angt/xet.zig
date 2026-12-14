@@ -137,10 +137,11 @@ try client.downloadManyConcurrent(&.{
 }, 4);
 ```
 
-The last argument limits concurrent batches. A value of one uses the ordered
-path. With more than one, duplicate IDs within each window of 4,096 outputs
-share a verified stream. `size` is an optional scheduling hint. The caller
-owns and flushes the writers.
+A value of one uses the ordered path. Larger values share a single limit
+across batches and range reads. Each worker has one slot and can borrow
+idle slots for extra ranges. Duplicate IDs within each concurrent window
+of 4,096 outputs share a verified stream. `size` is an optional scheduling
+hint. The caller owns and flushes the writers.
 
 For a single download, `.window` limits concurrent terms and defaults to
 eight. The streaming whole-file path sizes its prefetch window from the
