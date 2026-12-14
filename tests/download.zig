@@ -46,6 +46,41 @@ test "simple HTTP upload and download keep client and operation allocators separ
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
 }
 
+test "download appends to a file writer with buffered data" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const chunk = xet.xorb.Chunk{ .data = "abc", .hash = xet.hash.data("abc") };
+    const id = try xet.hash.file(a, &.{.{ .hash = chunk.hash, .size = 3 }});
+    var object = try xet.xorb.serialize(a, &.{chunk}, .none);
+    defer object.deinit(a);
+    var responses = [_]support.HttpResponse{ .{ .status = .not_found }, .{}, .{} };
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const plan = try makeReconJson(a, url, &object, 3, 0);
+    defer a.free(plan);
+    responses[1].body = plan;
+    responses[2].body = object.bytes;
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer file.close(io);
+    var buffer: [16]u8 = undefined;
+    var writer = file.writer(io, &buffer);
+    try writer.interface.writeAll("prefix");
+    try std.testing.expectEqual(3, try client.download(id, &writer, .{}));
+    try writer.interface.flush();
+    var result: [9]u8 = undefined;
+    try std.testing.expectEqual(result.len, try file.readPositionalAll(io, &result, 0));
+    try std.testing.expectEqualStrings("prefixabc", &result);
+    try server.finish();
+}
+
 test "HTTP upload and download support fixed chunk boundaries" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

@@ -210,29 +210,21 @@ pub const Client = struct {
         return session.results()[0];
     }
 
-    /// Writes the requested bytes and returns their count. The caller flushes `sink`.
-    /// A whole-file hash failure may follow writes to `sink`. Discard partial output
-    /// on error. Range requests do not perform a whole-file check.
+    /// Downloads to a *std.Io.Writer or *std.Io.File.Writer and returns the byte count.
+    /// Pass a seekable file writer directly to allow concurrent positional writes.
+    /// Flush after success and discard partial output on error. Only complete files
+    /// are verified. A split canonical chunk may require an ordered retry.
     pub fn download(
         self: *Client,
         id: hashing.Hash,
-        sink: *std.Io.Writer,
+        out: anytype,
         opts: DownloadOptions,
     ) !u64 {
-        return self.downloadInto(id, sink, null, opts);
-    }
-
-    /// Like `download`, but may write independent terms out of order at the
-    /// current position in a seekable file. The file must support concurrent
-    /// positional writes. Discard the destination on failure. A split canonical
-    /// chunk can require an ordered retry of the same plan.
-    pub fn downloadFile(
-        self: *Client,
-        id: hashing.Hash,
-        out: *std.Io.File.Writer,
-        opts: DownloadOptions,
-    ) !u64 {
-        return self.downloadInto(id, &out.interface, out, opts);
+        return switch (@TypeOf(out)) {
+            *std.Io.Writer => self.downloadInto(id, out, null, opts),
+            *std.Io.File.Writer => self.downloadInto(id, &out.interface, out, opts),
+            else => @compileError("expected *std.Io.Writer or *std.Io.File.Writer"),
+        };
     }
 
     fn downloadInto(

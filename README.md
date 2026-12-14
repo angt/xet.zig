@@ -150,7 +150,15 @@ On slower connections, `.window = 16` allows 16 reads of 8 MiB or two reads
 of 64 MiB. Cache storage, transport buffers and verification use separate
 memory.
 
-For a seekable temporary file, use `client.downloadFile(id, &file_writer, .{})`.
+`client.download` accepts a `*std.Io.Writer` or a `*std.Io.File.Writer`.
+Pass a seekable temporary file writer directly to enable positional writes.
+
+```zig
+var writer = file.writer(io, &buffer);
+_ = try client.download(id, &writer, .{});
+try writer.interface.flush();
+```
+
 On large whole files with independent terms, up to eight workers can write
 at separate offsets and verify chunks in parallel. Each worker uses 4 MiB
 of decode buffers. If a chunk crosses a term boundary, the ordered reader
