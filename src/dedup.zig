@@ -310,6 +310,11 @@ pub const SessionIndex = struct {
         }
     }
 
+    /// Exact check for a single chunk without allocating a match.
+    pub fn contains(self: *const SessionIndex, hash: hashing.Hash) bool {
+        return self.entries.contains(hash) or self.global.longerThan(&.{hash}, 0) != null;
+    }
+
     /// Returns a `Source` that borrows this index
     pub fn source(self: *SessionIndex) Source {
         return .{ .context = self, .query_fn = query, .may_contain_fn = mayContain };

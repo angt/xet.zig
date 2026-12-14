@@ -1192,6 +1192,37 @@ pub const UploadSession = struct {
         self.* = undefined;
     }
 
+    /// Minimum response wait across synchronous misses in this session.
+    /// Require two misses and pause speculation on a hit or a cached miss.
+    pub fn probeWait(self: *const UploadSession) std.Io.Duration {
+        const global = &self.global;
+        if (!global.last_miss or global.missed_remote.count() < 2) return .zero;
+        return global.min_wait;
+    }
+
+    /// Start up to `upload_window` distinct first-chunk lookups in per-file mode.
+    /// A window of one disables prefetch. The limit is independent of Xorb posts.
+    /// Call between files with a thread-safe client allocator. Replaces unused probes.
+    /// Normal deduplication still decides whether to read each response.
+    pub fn prefetchChunks(self: *UploadSession, hashes: []const hashing.Hash) !void {
+        if (self.finished) return error.AlreadyFinished;
+        if (self.active != null) return error.ActiveFile;
+        const global = &self.global;
+        global.cancelProbes();
+        if (self.upload_window <= 1 or self.first_chunk_probe != .per_file) return;
+        try global.probes.ensureTotalCapacity(self.allocator, @min(self.upload_window, hashes.len));
+        for (hashes) |hash| {
+            if (global.missed_remote.contains(hash) or global.index.contains(hash)) continue;
+            if (self.dedup_source) |source| if (source.mayContain(hash)) continue;
+            if (global.probeIndex(hash) != null) continue;
+            global.probes.appendAssumeCapacity(.{
+                .hash = hash,
+                .task = global.io.async(GlobalDedup.start, .{ self.client, hash }),
+            });
+            if (global.probes.items.len == self.upload_window) break;
+        }
+    }
+
     /// Initializes `file` in place. Only one file can be active. Call `file.deinit()`
     /// even if writing or finishing fails.
     pub fn beginFile(self: *UploadSession, file: *UploadFile) !void {
@@ -1333,6 +1364,7 @@ pub const UploadSession = struct {
     /// Waits for pending uploads and publishes remaining shards. Ends the session.
     pub fn finish(self: *UploadSession) !void {
         try self.beginPublication();
+        self.global.cancelProbes();
         const owned = try self.results_list.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(owned);
         try self.publishBatch();
@@ -1353,11 +1385,16 @@ const GlobalDedup = struct {
     io: std.Io,
     index: dedup.SessionIndex,
     missed_remote: hashing.Map(void) = .empty,
+    probes: std.ArrayList(Probe) = .empty,
+    min_wait: std.Io.Duration = .max,
+    last_miss: bool = false,
     point: ?dedup.SessionIndex.Checkpoint = null,
     first_query: bool = true,
 
     fn deinit(self: *GlobalDedup) void {
         self.rollback();
+        self.cancelProbes();
+        self.probes.deinit(self.index.allocator);
         self.missed_remote.deinit(self.index.allocator);
         self.index.deinit();
     }
@@ -1427,15 +1464,68 @@ const GlobalDedup = struct {
         };
     }
 
+    const Probe = struct {
+        hash: hashing.Hash,
+        task: std.Io.Future(anyerror!Lookup),
+    };
+
+    const Lookup = struct {
+        target: []u8,
+        request: std.http.Client.Request,
+
+        fn deinit(self: *Lookup) void {
+            const allocator = self.request.client.allocator;
+            self.request.deinit();
+            allocator.free(self.target);
+        }
+    };
+
+    // Only send the GET in the worker. The session reads one shard at a time
+    // and owns all index updates, even when several requests are in flight.
+    fn start(client: *Client, hash: hashing.Hash) anyerror!Lookup {
+        const target = try client.url("/v1/chunks/default-merkledb/{s}", .{hashing.toHex(hash)});
+        errdefer client.allocator.free(target);
+        return .{
+            .target = target,
+            .request = try client.request(.GET, target, null, true, null, true),
+        };
+    }
+
+    fn probeIndex(self: *GlobalDedup, hash: hashing.Hash) ?usize {
+        for (self.probes.items, 0..) |probe, i| {
+            if (hashing.eql(probe.hash, hash)) return i;
+        }
+        return null;
+    }
+
+    fn cancelProbes(self: *GlobalDedup) void {
+        for (self.probes.items) |*probe| {
+            var lookup = probe.task.cancel(self.io) catch continue;
+            // A connection with an unread response cannot return to the idle pool.
+            lookup.request.connection.?.closing = true;
+            lookup.deinit();
+        }
+        self.probes.clearRetainingCapacity();
+    }
+
     fn fetch(self: *GlobalDedup, hash: hashing.Hash) !?[]u8 {
+        self.last_miss = false;
         if (self.missed_remote.contains(hash)) return null;
-        const hex = hashing.toHex(hash);
-        const target = try self.client.url("/v1/chunks/default-merkledb/{s}", .{hex});
-        defer self.client.allocator.free(target);
-        var req = try self.client.request(.GET, target, null, true, null, true);
-        defer req.deinit();
-        var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
+        const index = self.probeIndex(hash);
+        var lookup = if (index) |i| blk: {
+            var probe = self.probes.swapRemove(i);
+            break :blk try probe.task.await(self.io);
+        } else try start(self.client, hash);
+        defer lookup.deinit();
+        const req = &lookup.request;
+        const sent = if (index == null) std.Io.Timestamp.now(self.io, .awake) else null;
+        var response = req.receiveHead(&.{}) catch |err| return readFailure(req, err);
         if (response.head.status == .not_found) {
+            if (sent) |time| {
+                const elapsed = time.untilNow(self.io, .awake);
+                if (elapsed.nanoseconds < self.min_wait.nanoseconds) self.min_wait = elapsed;
+            }
+            self.last_miss = self.min_wait.nanoseconds != std.Io.Duration.max.nanoseconds;
             if (self.missed_remote.count() < max_missed_remote)
                 try self.missed_remote.put(self.index.allocator, hash, {});
             return null;
@@ -2089,6 +2179,82 @@ test "recon ranges reject inclusive length overflow" {
         .{ .start = 0, .end = std.math.maxInt(u64) },
         1,
     ));
+}
+
+test "prefetched chunk probes honor the window and deduplicate by hash" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const replies: [2]support.HttpResponse = @splat(.{ .status = .not_found });
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    const local = hashing.data("a");
+    const first = hashing.data("b");
+    const second = hashing.data("c");
+    const later = hashing.data("d");
+    try session.global.index.addXorb(.{
+        .hash = hashing.data("stored"),
+        .chunks = &.{.{ .hash = local, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .raw_size = 1,
+        .serialized_size = 9,
+    });
+    session.first_chunk_probe = .per_session;
+    try session.prefetchChunks(&.{first});
+    try std.testing.expectEqual(0, session.global.probes.items.len);
+    session.first_chunk_probe = .per_file;
+    try session.prefetchChunks(&.{ local, first, first, second, later });
+    try std.testing.expectEqual(2, session.global.probes.items.len);
+    try std.testing.expect(session.global.probeIndex(first) != null);
+    try std.testing.expect(session.global.probeIndex(second) != null);
+    // Consume in reverse order. A miss belongs to the hash, not the queue position.
+    _ = try session.addBytes("c");
+    try std.testing.expect(session.global.missed_remote.contains(second));
+    try std.testing.expect(!session.global.missed_remote.contains(first));
+    _ = try session.addBytes("b");
+    try session.prefetchChunks(&.{ first, second });
+    try std.testing.expectEqual(0, session.global.probes.items.len);
+    try std.testing.expectEqual(std.Io.Duration.zero, session.probeWait());
+    try server.finish();
+    try std.testing.expectEqual(2, server.exchanges.items.len);
+}
+
+test "unused probes are released and failed probes are not cached as misses" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const replies = [_]support.HttpResponse{
+        .{ .status = .internal_server_error },
+        .{ .status = .not_found },
+        .{ .status = .not_found },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    const hash = hashing.data("a");
+    try session.prefetchChunks(&.{hash});
+    try std.testing.expectError(error.ServerError, session.global.fetch(hash));
+    try std.testing.expect(!session.global.missed_remote.contains(hash));
+    try session.prefetchChunks(&.{hash});
+    try std.testing.expect(try session.global.fetch(hash) == null);
+    try std.testing.expect(session.global.missed_remote.contains(hash));
+
+    try session.prefetchChunks(&.{hashing.data("unused")});
+    _ = try session.global.probes.items[0].task.await(io);
+    try server.finish();
+    try session.prefetchChunks(&.{});
+    try std.testing.expectEqual(0, session.global.probes.items.len);
+    try std.testing.expectEqual(1, session.global.missed_remote.count());
+    try session.finish();
+    try std.testing.expectError(error.AlreadyFinished, session.prefetchChunks(&.{hash}));
 }
 
 test "GlobalDedup caches remote misses but retries errors for the same hash" {
