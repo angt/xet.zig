@@ -448,6 +448,24 @@ const Shared = struct {
     }
 };
 
+/// A file writer can start in positional mode even on a pipe.
+pub fn canOverwrite(out: *std.Io.File.Writer) !bool {
+    if (out.mode != .positional and out.mode != .positional_simple) return false;
+    const stat = out.file.stat(out.io) catch |err| switch (err) {
+        error.Canceled, error.SystemResources => return err,
+        else => return false,
+    };
+    if (stat.kind != .file) return false;
+    if (@import("builtin").os.tag == .linux) {
+        // Linux pwrite ignores the offset on append-only descriptors.
+        const linux = std.os.linux;
+        const flags = linux.fcntl(out.file.handle, linux.F.GETFL, 0);
+        const append: u32 = @bitCast(linux.O{ .APPEND = true });
+        if (linux.errno(flags) != .SUCCESS or flags & append != 0) return false;
+    }
+    return true;
+}
+
 /// Write independent large terms at their final offsets, retaining only their
 /// canonical chunk hashes. Null leaves the writer position unchanged so the
 /// ordered path can overwrite speculative writes if a chunk spans two terms.
@@ -473,6 +491,7 @@ pub fn writeFile(
             if (term.unpacked_length < constants.max_xorb_size / 2) return null;
         }
     }
+    if (!try canOverwrite(out)) return null;
     return writeIndependent(a, io, compute, plan, opener, out, window, local);
 }
 
@@ -545,6 +564,14 @@ fn writeIndependent(
     return length;
 }
 
+fn readBase(file: std.Io.File, io: std.Io, bytes: []u8, offset: u64) !void {
+    const n = file.readPositionalAll(io, bytes, offset) catch |err| switch (err) {
+        error.Canceled, error.SystemResources => return err,
+        else => return error.InvalidBase,
+    };
+    if (n != bytes.len) return error.InvalidBase;
+}
+
 const FileRange = struct {
     io: std.Io,
     file: std.Io.File,
@@ -578,8 +605,7 @@ fn writeRange(
         var pos: usize = 0;
         while (pos < term.unpacked_length) {
             const part = buf[0..@min(buf.len, term.unpacked_length - pos)];
-            if (try src.file.readPositionalAll(src.io, part, src.pos + pos) != part.len)
-                return error.SizeMismatch;
+            try readBase(src.file, src.io, part, src.pos + pos);
             try verifier.update(part);
             try sink.writeAll(part);
             pos += part.len;
@@ -1013,8 +1039,7 @@ fn fetchInner(task: *TermTask) !void {
         const base = context.local.?;
         const term = context.plan.terms[task.index];
         if (!task.direct) try task.resize(term.unpacked_length);
-        if (try base.file.readPositionalAll(context.io, task.data, pos) != task.data.len)
-            return error.SizeMismatch;
+        try readBase(base.file, context.io, task.data, pos);
         return hashDecoded(task);
     }
     const location = task.location;
@@ -2888,11 +2913,21 @@ test "positional downloads verify in order, keep the prefix and retry split chun
     locs[1].url = "0";
     try out.seekTo(6);
     try std.testing.expectEqual(bytes.len, (try writeFile(a, io, io, &plan, opener, &out, 4, base)).?);
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        var fds: [2]std.posix.fd_t = undefined;
+        try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+        defer _ = linux.close(fds[0]);
+        defer _ = linux.close(fds[1]);
+        const pipe: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+        var writer = pipe.writer(io, &.{});
+        try std.testing.expectEqual(null, try writeFile(a, io, io, &plan, opener, &writer, 4, base));
+    }
     try old.writePositionalAll(io, "x", size + 7);
     try out.seekTo(6);
     try std.testing.expectError(error.HashMismatch, writeFile(a, io, io, &plan, opener, &out, 4, base));
     try old.setLength(io, 2 * size - 1);
-    try std.testing.expectError(error.SizeMismatch, writeFile(a, io, io, &plan, opener, &out, 4, base));
+    try std.testing.expectError(error.InvalidBase, writeFile(a, io, io, &plan, opener, &out, 4, base));
     try std.testing.expectEqual(6, out.pos);
 
     locs[1].url = "1";

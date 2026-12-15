@@ -48,8 +48,8 @@ pub const Client = struct {
     pub const DownloadOptions = struct {
         /// Bytes to read, including both endpoints. Null requests the complete file.
         range: ?stream.ByteRange = null,
-        /// Reuse matching Xorb ranges from this prior version. Requires a
-        /// whole-file download with canonical boundaries.
+        /// Reuse matching ranges for a complete file with canonical boundaries.
+        /// Requires a rewindable file or a buffer large enough for the result.
         base: ?Download.Base = null,
         /// Must match the upload boundaries. A custom strategy bypasses the decoded
         /// cache.
@@ -248,44 +248,34 @@ pub const Client = struct {
         var effective = opts;
         const extra = if (spare) |b| b.borrow(plan.terms.len, &effective) else 0;
         defer if (spare) |b| b.release(extra);
-        if (opts.base) |base| {
-            const offsets = try self.reusable(base.id, &plan);
-            if (offsets) |items| {
-                defer self.allocator.free(items);
-                const local: concurrent.Local = .{ .file = base.file, .offsets = items };
-                const opener_ = self.opener().verified();
-                if (file) |out| if (opts.chunks == null) {
-                    if (try concurrent.writeFile(
-                        self.allocator,
-                        io,
-                        self.compute orelse io,
-                        &plan,
-                        opener_,
-                        out,
-                        effective.window,
-                        local,
-                    )) |n| return n;
-                };
-                return concurrent.consumeFile(self.allocator, io, &plan, opener_, sink, .{
-                    .compute = self.compute,
-                    .window = @min(effective.fileWindow(plan.terms), 4),
-                    .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
-                    .chunks = opts.chunks,
-                    .local = local,
-                });
-            }
+        if (opts.base) |base| reuse: {
+            var size: u64 = 0;
+            for (plan.terms) |term| size +|= term.unpacked_length;
+            const mark = try Checkpoint.save(sink, size) orelse break :reuse;
+            const offsets = try self.reusable(base.id, &plan) orelse break :reuse;
+            defer self.allocator.free(offsets);
+            const count = if (opts.chunks) |list| list.items.len else 0;
+            const local: concurrent.Local = .{ .file = base.file, .offsets = offsets };
+            return self.downloadPlan(&plan, sink, file, effective, local) catch |err| switch (err) {
+                error.HashMismatch, error.InvalidBase => {
+                    try mark.restore(sink);
+                    if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
+                    break :reuse;
+                },
+                else => return err,
+            };
         }
         if (start) |t| {
             if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
         }
-        return self.downloadPlan(&plan, sink, file, effective);
+        return self.downloadPlan(&plan, sink, file, effective, null);
     }
 
     fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
         if (hashing.eql(id, plan.file_hash.?)) return recon.reuseOffsets(self.allocator, plan.terms, plan.terms);
         var old = self.getPlan(id, null) catch |err| switch (err) {
-            error.NotFound, error.Forbidden, error.Unauthorized => return null,
-            else => return err,
+            error.OutOfMemory, error.Canceled, error.SystemResources => return err,
+            else => return null,
         };
         defer old.deinit(self.allocator);
         return recon.reuseOffsets(self.allocator, old.terms, plan.terms);
@@ -389,23 +379,23 @@ pub const Client = struct {
 
         const groups = try self.allocator.alloc(Fan, ids.count());
         defer self.allocator.free(groups);
-        const next = try self.allocator.alloc(usize, outputs.len);
-        defer self.allocator.free(next);
+        const links = try self.allocator.alloc(Fan.Link, outputs.len);
+        defer self.allocator.free(links);
         const unique = try self.allocator.alloc(Output, groups.len);
         defer self.allocator.free(unique);
-        for (groups) |*g| g.* = .{ .outs = outputs, .next = next, .head = outputs.len };
+        for (groups) |*g| g.* = .{ .outs = outputs, .links = links, .head = outputs.len };
         var i = outputs.len;
         while (i != 0) {
             i -= 1;
             const g = &groups[ids.get(outputs[i].id).?];
-            next[i] = g.head;
+            links[i].next = g.head;
             g.head = i;
             if (outputs[i].base) |base| g.base = base;
             if (outputs[i].chunks) |list| g.manifest = list;
         }
         for (groups, unique) |*g, *out| {
             out.* = outputs[g.head];
-            if (next[g.head] == outputs.len) continue;
+            if (links[g.head].next == outputs.len) continue;
             out.writer = &g.writer;
             out.base = g.base;
             out.chunks = g.manifest;
@@ -440,17 +430,16 @@ pub const Client = struct {
         sink: *std.Io.Writer,
         file: ?*std.Io.File.Writer,
         opts: DownloadOptions,
+        local: ?concurrent.Local,
     ) !u64 {
         if (self.cache) |cache| {
-            if (opts.strategy == null) {
+            if (local == null and opts.strategy == null) {
                 if (try cache.tryConsume(self.allocator, plan, self.opener(), sink, opts.cacheOptions(self))) |n| return n;
             }
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
         if (file) |out| {
-            if (opts.range == null and opts.strategy == null and
-                opts.chunks == null and opts.base == null)
-            {
+            if (opts.range == null and opts.strategy == null and opts.chunks == null) {
                 const io = self.http_client.io;
                 if (try concurrent.writeFile(
                     self.allocator,
@@ -460,13 +449,15 @@ pub const Client = struct {
                     opener_,
                     out,
                     opts.window,
-                    null,
+                    local,
                 )) |n| return n;
             }
         }
+        const window = if (local == null and plan.terms.len == 1) opts.window else opts.fileWindow(plan.terms);
         return concurrent.consumeFile(self.allocator, self.http_client.io, plan, opener_, sink, .{
             .compute = self.compute,
-            .window = if (plan.terms.len == 1) opts.window else opts.fileWindow(plan.terms),
+            .local = local,
+            .window = if (local != null) @min(window, 4) else window,
             .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
             .strategy = opts.strategy,
             .chunks = opts.chunks,
@@ -698,9 +689,55 @@ pub const Client = struct {
     }
 };
 
+// Speculative bytes must fit in the writer's buffer or be safe to overwrite.
+// Batch outputs expose only the writer interface, including shared downloads.
+const Checkpoint = union(enum) {
+    buffered: usize,
+    file: struct { out: *std.Io.File.Writer, pos: u64 },
+    fan: *Fan,
+
+    fn save(w: *std.Io.Writer, size: u64) std.Io.File.StatError!?Checkpoint {
+        if (w.vtable.drain == std.Io.File.Writer.drain) {
+            const out: *std.Io.File.Writer = @alignCast(@fieldParentPtr("interface", w));
+            if (!try concurrent.canOverwrite(out)) return null;
+            return .{ .file = .{ .out = out, .pos = out.logicalPos() } };
+        }
+        if (size <= w.unusedCapacityLen()) return .{ .buffered = w.end };
+        if (w.vtable.drain != Fan.drain) return null;
+        std.debug.assert(w.buffer.len == 0);
+        const f: *Fan = @alignCast(@fieldParentPtr("writer", w));
+        var i = f.head;
+        while (i < f.outs.len) : (i = f.links[i].next)
+            f.links[i].mark = try save(f.outs[i].writer, size) orelse return null;
+        return .{ .fan = f };
+    }
+
+    fn restore(mark: Checkpoint, w: *std.Io.Writer) std.Io.File.SeekError!void {
+        switch (mark) {
+            .buffered => |end| w.end = end,
+            .file => |f| {
+                // Keep any unflushed prefix. Never flush the speculative tail.
+                if (f.out.pos <= f.pos and f.pos - f.out.pos <= w.end) {
+                    w.end = @intCast(f.pos - f.out.pos);
+                } else {
+                    w.end = 0;
+                    try f.out.seekToUnbuffered(f.pos);
+                }
+            },
+            .fan => |f| {
+                var i = f.head;
+                while (i < f.outs.len) : (i = f.links[i].next)
+                    try f.links[i].mark.restore(f.outs[i].writer);
+            },
+        }
+    }
+};
+
 const Fan = struct {
+    const Link = struct { next: usize, mark: Checkpoint };
+
     outs: []const Client.Output,
-    next: []const usize,
+    links: []Link,
     head: usize,
     base: ?Download.Base = null,
     manifest: ?*std.ArrayList(hashing.Node) = null,
@@ -710,7 +747,7 @@ const Fan = struct {
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *@This() = @alignCast(@fieldParentPtr("writer", w));
         var i = self.head;
-        while (i < self.outs.len) : (i = self.next[i]) {
+        while (i < self.outs.len) : (i = self.links[i].next) {
             const dst = self.outs[i].writer;
             for (data[0 .. data.len - 1]) |part| try dst.writeAll(part);
             var tail = [_][]const u8{data[data.len - 1]};
@@ -722,7 +759,7 @@ const Fan = struct {
     fn finish(self: *const @This(), a: std.mem.Allocator) !void {
         const list = self.manifest orelse return;
         var i = self.head;
-        while (i < self.outs.len) : (i = self.next[i]) {
+        while (i < self.outs.len) : (i = self.links[i].next) {
             if (self.outs[i].chunks) |other| {
                 if (other != list) try other.appendSlice(a, list.items[self.start..]);
             }
@@ -1027,7 +1064,7 @@ pub const DownloadBatch = struct {
                     continue;
                 }
             }
-            _ = try client.downloadPlan(plan, f.out.writer, null, opts);
+            _ = try client.downloadPlan(plan, f.out.writer, null, opts, null);
             i += 1;
         }
     }
@@ -1055,7 +1092,7 @@ pub const DownloadBatch = struct {
                 .chunks = capture,
             });
         } else {
-            _ = try client.downloadPlan(&first.plan, &sink, null, .{ .chunks = capture, .window = window });
+            _ = try client.downloadPlan(&first.plan, &sink, null, .{ .chunks = capture, .window = window }, null);
         }
         for (files) |f| {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
@@ -2727,17 +2764,94 @@ test "independent reads borrow a worker released after the first group" {
     try std.testing.expectEqual(1, spare.idle.load(.monotonic));
 }
 
-test "local reconstruction verifies the bytes before accepting an update" {
+test "local reuse rejects a pipe and Linux append mode before the first write" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const io = std.testing.io;
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    const pipe: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    var pipe_writer = pipe.writer(io, &.{});
+    try std.testing.expect(try Checkpoint.save(&pipe_writer.interface, 1) == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "dst", .{});
+    defer file.close(io);
+    const flags = linux.fcntl(file.handle, linux.F.GETFL, 0);
+    try std.testing.expectEqual(.SUCCESS, linux.errno(flags));
+    const append: u32 = @bitCast(linux.O{ .APPEND = true });
+    try std.testing.expectEqual(.SUCCESS, linux.errno(linux.fcntl(file.handle, linux.F.SETFL, flags | append)));
+    var out = file.writer(io, &.{});
+    try std.testing.expect(try Checkpoint.save(&out.interface, 1) == null);
+}
+
+test "local rollback keeps a prefix whether or not it was flushed" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "dst", .{ .read = true });
+    defer file.close(io);
+    var buf: [8]u8 = undefined;
+    var out = file.writer(io, &buf);
+    const w = &out.interface;
+    try w.writeAll("pre");
+    const mark = (try Checkpoint.save(w, 3)).?;
+    try w.writeAll("bad");
+    try mark.restore(w);
+    try std.testing.expectEqualStrings("pre", w.buffered());
+    try std.testing.expectEqual(0, try file.length(io));
+    try w.flush();
+    try w.writeAll("bad");
+    try mark.restore(w);
+    try std.testing.expectEqual(3, out.logicalPos());
+    try std.testing.expectEqual(0, w.end);
+}
+
+test "local rollback discards the speculative tail without flushing" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "dst", .{ .read = true });
+    defer file.close(io);
+    var buf: [4]u8 = undefined;
+    var out = file.writer(io, &buf);
+    const w = &out.interface;
+    try w.writeAll("!");
+    const mark = (try Checkpoint.save(w, 6)).?;
+    try w.writeAll("bad");
+    try w.flush();
+    try w.writeAll("end");
+    try mark.restore(w);
+    try std.testing.expectEqual(1, out.logicalPos());
+    try std.testing.expectEqual(0, w.end);
+    try std.testing.expectEqual(4, try file.length(io));
+}
+
+test "local reconstruction retries stale or short bases without appending twice" {
     const support = @import("test_support");
     const a = std.testing.allocator;
     const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
     const body =
         \\{"terms":[{"hash":"1111111111111111111111111111111111111111111111111111111111111111","range":{"start":0,"end":1},"unpacked_length":3}],
-        \\"fetch_info":{"1111111111111111111111111111111111111111111111111111111111111111":[{"url":"http://127.0.0.1:1/unused","range":{"start":0,"end":1},"url_range":{"start":0,"end":10}}]}}
+        \\"fetch_info":{"1111111111111111111111111111111111111111111111111111111111111111":[{"url":"ORIGIN/object","range":{"start":0,"end":1},"url_range":{"start":0,"end":10}}]}}
     ;
-    const responses: [5]support.HttpResponse = @splat(.{ .body = body });
-    var server = try support.Loopback.init(a, io, &responses);
-    defer server.deinit();
+    const plan = try std.mem.replaceOwned(u8, a, body, "ORIGIN", server.origin);
+    defer a.free(plan);
+    const target: support.HttpResponse = .{ .body = plan };
+    const remote: support.HttpResponse = .{ .body = "\x00\x03\x00\x00\x00\x03\x00\x00abc" };
+    server.responses = &.{
+        target, target, target, // valid base, then two batch outputs
+        target, remote, // stale base
+        target, remote, // short base
+        target, .{ .status = .too_many_requests }, remote, // unavailable plan
+        target, .{ .body = "{" }, remote, // malformed plan
+        target, .{ .body = "\x00\x03\x00\x00\x00\x03\x00\x00xyz" }, // corrupt retry
+    };
     try server.start();
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
@@ -2750,31 +2864,143 @@ test "local reconstruction verifies the bytes before accepting an update" {
         const file = try tmp.dir.openFile(io, "old", .{});
         defer file.close(io);
         const base: Download.Base = .{ .file = file, .id = id };
-        var buf: [3]u8 = undefined;
+        var buf: [4]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buf);
         try std.testing.expectError(error.InvalidOptions, client.download(id, &out, .{ .base = base, .range = .{ .start = 0, .end = 1 } }));
-        const result = client.download(id, &out, .{ .base = base, .window = 1 });
-        switch (i) {
-            0 => {
-                try std.testing.expectEqual(3, try result);
-                try std.testing.expectEqualStrings("abc", out.buffered());
-                var extra: [3]u8 = undefined;
-                var other: std.Io.Writer = .fixed(&extra);
-                out.end = 0;
-                const batch = DownloadBatch{ .client = &client };
-                try batch.downloadMany(&.{
-                    .{ .id = id, .writer = &out, .base = base },
-                    .{ .id = id, .writer = &other, .base = base },
-                });
-                try std.testing.expectEqualStrings("abc", out.buffered());
-                try std.testing.expectEqualStrings("abc", other.buffered());
-            },
-            1 => try std.testing.expectError(error.HashMismatch, result),
-            else => try std.testing.expectError(error.SizeMismatch, result),
+        try out.writeByte('!');
+        var chunks: std.ArrayList(hashing.Node) = .empty;
+        defer chunks.deinit(a);
+        try chunks.append(a, .{ .hash = hashing.data("!"), .size = 1 });
+        try std.testing.expectEqual(3, try client.download(id, &out, .{ .base = base, .window = 1, .chunks = &chunks }));
+        try std.testing.expectEqualStrings("!abc", out.buffered());
+        try std.testing.expectEqual(2, chunks.items.len);
+        try std.testing.expectEqual(hashing.data("abc"), chunks.items[1].hash);
+        if (i == 0) {
+            var extra: [3]u8 = undefined;
+            var other: std.Io.Writer = .fixed(&extra);
+            out.end = 0;
+            const batch = DownloadBatch{ .client = &client };
+            try batch.downloadMany(&.{
+                .{ .id = id, .writer = &out, .base = base },
+                .{ .id = id, .writer = &other, .base = base },
+            });
+            try std.testing.expectEqualStrings("abc", out.buffered());
+            try std.testing.expectEqualStrings("abc", other.buffered());
+        }
+    }
+    const old = try tmp.dir.openFile(io, "old", .{});
+    defer old.close(io);
+    var buf: [3]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    for (0..2) |_| {
+        out.end = 0;
+        const base: Download.Base = .{ .file = old, .id = hashing.data("previous") };
+        _ = try client.download(id, &out, .{ .base = base });
+        try std.testing.expectEqualStrings("abc", out.buffered());
+    }
+    out.end = 0;
+    try std.testing.expectError(error.HashMismatch, client.download(id, &out, .{ .base = .{ .file = old, .id = id } }));
+    try server.finish();
+    try std.testing.expectEqual(server.responses.len, server.exchanges.items.len);
+}
+
+test "local reconstruction retries files and shared outputs, and skips streams" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+
+    // Distinct local offsets, one shared remote range.
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, 2 * n);
+    defer a.free(data);
+    @memset(data[0..n], 'a');
+    @memset(data[n..], 'b');
+    const nodes = [_]hashing.Node{
+        .{ .hash = hashing.data(data[0..n]), .size = n },
+        .{ .hash = hashing.data(data[n..]), .size = n },
+    };
+    const id = try hashing.file(a, &nodes);
+    var obj = try xorb.serialize(a, &.{
+        .{ .hash = nodes[0].hash, .data = data[0..n] },
+        .{ .hash = nodes[1].hash, .data = data[n..] },
+    }, .lz4);
+    defer obj.deinit(a);
+    const plan = try std.fmt.allocPrint(a,
+        \\{{"terms":[{{"hash":"{[0]s}","range":{{"start":0,"end":1}},"unpacked_length":{[1]d}}},
+        \\{{"hash":"{[0]s}","range":{{"start":1,"end":2}},"unpacked_length":{[1]d}}}],
+        \\"fetch_info":{{"{[0]s}":[{{"url":"{[2]s}/object","range":{{"start":0,"end":2}},"url_range":{{"start":0,"end":{[3]d}}}}}]}}}}
+    , .{ hashing.toHex(obj.hash), n, server.origin, obj.body_length - 1 });
+    defer a.free(plan);
+    const cases = [_]enum { positional, ordered, fan, stream }{ .positional, .ordered, .fan, .stream };
+    const target: support.HttpResponse = .{ .body = plan };
+    const remote: support.HttpResponse = .{ .body = obj.bytes[0..obj.body_length] };
+    const round = [_]support.HttpResponse{
+        target, target, remote, // positional
+        target, target, remote, // ordered
+        target, target, remote, // fan
+        target, remote, // a streaming child skips the old plan
+    };
+    server.responses = &(round ++ round);
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+
+    const other_data = try a.alloc(u8, data.len + 1);
+    defer a.free(other_data);
+    const result = try a.alloc(u8, data.len + 2);
+    defer a.free(result);
+    for ([_]usize{ data.len, data.len - 1 }) |len| {
+        if (len == data.len) data[0] = 'x';
+        try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = data[0..len] });
+        data[0] = 'a';
+        const old = try tmp.dir.openFile(io, "old", .{});
+        defer old.close(io);
+        for (cases) |case| {
+            const file = try tmp.dir.createFile(io, "dst", .{ .read = true });
+            defer file.close(io);
+            var buffer: [8]u8 = undefined;
+            var out = if (case == .stream) file.writerStreaming(io, &buffer) else file.writer(io, &buffer);
+            try out.interface.writeByte('!');
+            var chunks: std.ArrayList(hashing.Node) = .empty;
+            defer chunks.deinit(a);
+            const base: Download.Base = .{ .file = old, .id = hashing.data("old") };
+            switch (case) {
+                .positional => {
+                    try out.interface.flush();
+                    _ = try client.download(id, &out, .{ .base = base });
+                },
+                .ordered => _ = try client.download(id, &out, .{ .base = base, .chunks = &chunks }),
+                .fan, .stream => {
+                    var other = std.Io.Writer.fixed(other_data);
+                    try other.writeByte('>');
+                    var copy: std.ArrayList(hashing.Node) = .empty;
+                    defer copy.deinit(a);
+                    try client.downloadManyConcurrent(&.{
+                        .{ .id = id, .writer = &other, .chunks = &copy, .base = base },
+                        .{ .id = id, .writer = &out.interface, .chunks = &chunks },
+                    }, 2);
+                    try std.testing.expectEqual('>', other.buffered()[0]);
+                    try std.testing.expectEqualSlices(u8, data, other.buffered()[1..]);
+                    try std.testing.expectEqualDeep(chunks.items, copy.items);
+                },
+            }
+            if (case != .positional) try std.testing.expectEqualDeep(@as([]const hashing.Node, &nodes), chunks.items);
+            try out.interface.flush();
+            try std.testing.expectEqual(data.len + 1, try file.readPositionalAll(io, result, 0));
+            try std.testing.expectEqual('!', result[0]);
+            try std.testing.expectEqualSlices(u8, data, result[1..][0..data.len]);
         }
     }
     try server.finish();
-    try std.testing.expectEqual(5, server.exchanges.items.len);
+    try std.testing.expectEqual(server.responses.len, server.exchanges.items.len);
+    for (server.exchanges.items, server.responses) |exchange, reply| {
+        if (reply.body.ptr == remote.body.ptr) try std.testing.expectEqualStrings("/object", exchange.target);
+    }
 }
 
 test "confirmed v2 returns a missing file without probing v1" {

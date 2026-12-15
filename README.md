@@ -193,11 +193,19 @@ try writer.flush();
 
 The client can ask the CAS for both IDs. It reads matching Xorb ranges
 from the local file at their original offsets and verifies the complete
-result. A matching prefix or suffix can move to a new offset. A missing
-or inaccessible prior version falls back to a normal download. Keep the
-handle open and stable until the call returns. A short read or a failed
-hash check is an error. Use `.base` only for complete files with canonical
-chunk boundaries. Batch outputs accept the same field.
+result. A matching prefix or suffix can move to a new offset. If the
+previous plan is unavailable, the client uses the target plan alone.
+A failed local read or a hash mismatch during reuse triggers one retry
+without the base. The retry must still match the requested ID.
+
+Keep the base open and stable until the call returns. Use `.base` only
+for complete files with canonical chunk boundaries. Batch outputs accept
+the same field. For file writers, reuse requires a regular file opened
+for positional writes. Pipes, streaming writers and Linux append mode
+skip reuse. Other writers need room for the entire result in their
+buffer. A shared download skips reuse if any destination cannot rewind.
+Discard partial output on error. Rewinding does not undo writes already
+made to a temporary file.
 
 For an in-memory destination, pass a `std.Io.Writer.fixed` over the buffer.
 Workers can decode directly into disjoint slices. Keep the buffer exclusive
