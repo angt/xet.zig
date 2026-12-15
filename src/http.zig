@@ -1207,6 +1207,9 @@ pub const UploadSession = struct {
     /// Probe the first chunk per file, once per session, or less often after misses.
     /// Local matches take precedence. All modes still sample eligible chunks.
     first_chunk_probe: enum { per_file, per_session, adaptive } = .per_file,
+    /// Optional first chunk of a later file. On the first per-file miss,
+    /// its shard may identify the unchanged suffix of the current file.
+    fallback_chunk: ?hashing.Hash = null,
     /// Maximum outstanding Xorb uploads. Set before the first file. One disables
     /// overlap.
     upload_window: usize = 2,
@@ -1529,6 +1532,8 @@ const GlobalDedup = struct {
         const session: *UploadSession = @ptrCast(@alignCast(raw));
         const self = &session.global;
         const allow_remote = self.first_query or dedup.eligible(hashes[0]);
+        const fallback = if (self.first_query and session.first_chunk_probe == .per_file and
+            self.missed_remote.count() == 0) session.fallback_chunk else null;
         self.first_query = false;
         const local = self.index.source();
         if (try local.query(allocator, hashes)) |match| return match;
@@ -1539,7 +1544,7 @@ const GlobalDedup = struct {
         // Back off before I/O so failures also limit probes. A useful shard
         // restores probing for the next file the local index cannot resolve.
         self.probe_stride *|= 16;
-        const bytes = self.fetch(hashes[0]) catch |err| switch (err) {
+        const bytes = self.fetchWithFallback(hashes[0], fallback) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,
         };
@@ -1606,6 +1611,14 @@ const GlobalDedup = struct {
             lookup.deinit();
         }
         self.probes.clearRetainingCapacity();
+    }
+
+    fn fetchWithFallback(self: *GlobalDedup, hash: hashing.Hash, fallback: ?hashing.Hash) !?[]u8 {
+        if (try self.fetch(hash)) |bytes| return bytes;
+        const next = fallback orelse return null;
+        if (hashing.eql(hash, next) or self.index.contains(next)) return null;
+        // A 404 is cached, so this just moves a later probe forward.
+        return self.fetch(next);
     }
 
     fn fetch(self: *GlobalDedup, hash: hashing.Hash) !?[]u8 {
@@ -2357,6 +2370,43 @@ test "recon ranges reject inclusive length overflow" {
         .{ .start = 0, .end = std.math.maxInt(u64) },
         1,
     ));
+}
+
+test "a later first chunk locates the unchanged suffix after a miss" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const tail = hashing.data("tail");
+    const next = hashing.data("next");
+    const bytes = try shard.serialize(a, &.{}, &.{.{
+        .hash = hashing.data("object"),
+        .raw_size = 8,
+        .serialized_size = 24,
+        .chunks = &.{
+            .{ .hash = tail, .byte_range_start = 0, .unpacked_segment_bytes = 4 },
+            .{ .hash = next, .byte_range_start = 4, .unpacked_segment_bytes = 4 },
+        },
+    }});
+    defer a.free(bytes);
+    var server = try support.Loopback.init(a, io, &.{ .{ .status = .not_found }, .{ .body = bytes }, .{} });
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    session.fallback_chunk = next;
+    _ = try session.addChunks(&.{
+        .{ .data = "edit", .hash = hashing.data("edit") },
+        .{ .data = "tail", .hash = tail },
+    });
+    try std.testing.expectEqual(0, session.packing.writer.rawSize());
+    _ = try session.addBytes("next");
+    try std.testing.expectEqual(0, session.packing.writer.rawSize());
+    try server.finish();
+    try std.testing.expectEqual(3, server.exchanges.items.len);
+    try std.testing.expectEqualStrings("edit", server.exchanges.items[2].body[8..]);
+    try std.testing.expect(std.mem.endsWith(u8, server.exchanges.items[1].target, &hashing.toHex(next)));
 }
 
 test "prefetched chunk probes honor the window and deduplicate by hash" {
