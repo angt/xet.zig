@@ -110,15 +110,34 @@ pub const UploadStore = struct {
             if (owner) |a| a.free(object.data);
             return;
         }
-        if (self.in_flight != 0) try self.reap(self.in_flight == self.pool.len);
-        if (self.first_error) |err| return err;
-        const task = self.free_head.?;
+        const task = try self.acquire(null);
         var staged = object;
         if (owner) |a| {
             task.owned = .{ .allocator = a, .bytes = object.data };
         } else {
             staged.data = try task.copyData(self.allocator, object.data);
         }
+        self.submit(task, staged);
+    }
+
+    /// Takes an Xorb allocated by this queue's allocator on success. A completed
+    /// upload can supply the empty output buffer for packing the next Xorb.
+    pub fn enqueueXorb(self: *UploadStore, object: storage.Object, output: *std.ArrayList(u8)) !void {
+        std.debug.assert(object.kind == .xorb and output.capacity == 0);
+        errdefer output.clearAndFree(self.allocator);
+        const task = try self.acquire(output);
+        task.releaseBuffer(self.allocator);
+        task.buffer = @constCast(object.data);
+        self.submit(task, object);
+    }
+
+    fn acquire(self: *UploadStore, output: ?*std.ArrayList(u8)) !*UploadTask {
+        if (self.in_flight != 0) try self.reap(self.in_flight == self.pool.len, output);
+        if (self.first_error) |err| return err;
+        return self.free_head.?;
+    }
+
+    fn submit(self: *UploadStore, task: *UploadTask, staged: storage.Object) void {
         self.free_head = task.next_free;
         self.in_flight += 1;
         self.select.concurrent(.result, upload, .{ self.downstream, task, staged }) catch |err| switch (err) {
@@ -131,13 +150,20 @@ pub const UploadStore = struct {
         return task;
     }
 
-    fn reap(self: *UploadStore, wait: bool) !void {
+    fn reap(self: *UploadStore, wait: bool, output: ?*std.ArrayList(u8)) !void {
         var ready: [8]UploadCompletion = undefined;
         const n = try self.select.awaitMany(&ready, @intFromBool(wait));
         for (ready[0..n]) |done| {
             const task = done.result;
             if (self.first_error == null) self.first_error = task.err;
-            task.releaseOwned();
+            if (output) |out| {
+                if (out.capacity == 0 and self.first_error == null) {
+                    out.* = .fromOwnedSlice(task.buffer);
+                    out.clearRetainingCapacity();
+                    task.buffer = &.{};
+                }
+                task.releaseBuffer(self.allocator);
+            } else task.releaseOwned();
             task.next_free = self.free_head;
             self.free_head = task;
         }
@@ -146,7 +172,7 @@ pub const UploadStore = struct {
 
     /// Waits for every running task and reports the first error
     pub fn finish(self: *UploadStore) !void {
-        while (self.in_flight != 0) try self.reap(true);
+        while (self.in_flight != 0) try self.reap(true, null);
         for (self.pool) |*task| task.releaseBuffer(self.allocator);
         if (self.first_error) |err| return err;
     }
@@ -2133,6 +2159,26 @@ test "upload slots survive allocation failure and release staging at finish" {
         try std.testing.expectEqual(metadata_bytes, tracked.allocated_bytes - tracked.freed_bytes);
     }
     try std.testing.expectEqual(@as(usize, 4), receiver.count);
+}
+
+test "Xorb packing reuses only completed queue buffers" {
+    const a = std.testing.allocator;
+    var queue = try UploadStore.init(a, std.testing.io, storage.noStore(), 1);
+    defer queue.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var first: [*]u8 = undefined;
+    for (0..2) |i| {
+        const data = try a.dupe(u8, "payload");
+        errdefer a.free(data);
+        if (i == 0) first = data.ptr;
+        try queue.enqueueXorb(.{ .kind = .xorb, .hash = hashing.zero, .data = data, .raw_size = data.len }, &out);
+    }
+    try std.testing.expectEqual(first, out.items.ptr);
+    try std.testing.expectEqual(0, out.items.len);
+    out.appendSliceAssumeCapacity("reused");
+    try queue.finish();
+    try std.testing.expectEqualStrings("reused", out.items);
 }
 
 test "ready uploads release owned bytes before the window fills" {

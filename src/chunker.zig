@@ -338,14 +338,20 @@ pub const Batch = struct {
     /// result requests scalar processing. The data borrows `input` and the next call
     /// overwrites the descriptors.
     pub fn collect(self: *Batch, io: std.Io, bytes: []const u8) []const Chunk {
-        const input = bytes[0..@min(bytes.len, block_size)];
+        return self.collectMore(io, bytes[0..@min(bytes.len, block_size)]);
+    }
+
+    /// Scan up to one Xorb of input using the same scratch space
+    /// as collect. Dense inputs leave the excess for the next call.
+    pub fn collectMore(self: *Batch, io: std.Io, bytes: []const u8) []const Chunk {
+        const input = bytes[0..@min(bytes.len, constants.target_xorb_size)];
         const max = constants.max_chunk_size;
         if (input.len >= 2 * max and std.mem.eql(u8, input[0..32], input[max..][0..32])) {
             var c = Chunker.init();
             const step = c.findDefault(input[0..max]).?;
             if (isPeriodic(input, step)) {
                 const hash = hashing.data(input[0..step]);
-                const chunks = self.chunks[0 .. input.len / step];
+                const chunks = self.chunks[0..@min(input.len / step, self.chunks.len)];
                 for (chunks, 0..) |*chunk, i|
                     chunk.* = .{ .data = input[i * step ..][0..step], .hash = hash };
                 return chunks;
@@ -382,8 +388,10 @@ pub const Batch = struct {
     }
 
     fn cut(self: *Batch, input: []const u8, start: *usize, count: *usize, end: usize) void {
-        self.chunks[count.*].data = input[start.*..end];
-        count.* += 1;
+        if (count.* < self.chunks.len) {
+            self.chunks[count.*].data = input[start.*..end];
+            count.* += 1;
+        }
         start.* = end;
     }
 };
@@ -952,5 +960,31 @@ test "frame boundary check agrees with the first canonical cut" {
         defer a.free(chunks);
         if (chunks.len >= 2 and chunks[0].data.len + chunks[1].data.len <= constants.max_chunk_size)
             try std.testing.expect(!isCompleteChunk(data[0 .. chunks[0].data.len + chunks[1].data.len]));
+    }
+}
+
+test "dense batches leave unreturned chunks for the next pass" {
+    const a = std.testing.allocator;
+    const step = 16 * 1024;
+    const data = try a.alloc(u8, 320 * step);
+    defer a.free(data);
+    // Keep the 64-byte suffix of the first canonical cut from the fixture above.
+    fillRandom(data[0..84493], 0);
+    @memcpy(data[step - 64 .. step], data[84493 - 64 .. 84493]);
+    for (1..320) |i| @memcpy(data[i * step ..][0..step], data[0..step]);
+    try std.testing.expect(isCompleteChunk(data[0..step]));
+    var batch: Batch = undefined;
+    for (0..2) |_| {
+        var rest: []const u8 = data;
+        while (rest.len > 0) {
+            const chunks = batch.collectMore(std.testing.io, rest);
+            try std.testing.expectEqual(@min(rest.len / step, batch.chunks.len), chunks.len);
+            for (chunks) |chunk| {
+                try std.testing.expectEqual(step, chunk.data.len);
+                try std.testing.expectEqual(hashing.data(rest[0..step]), chunk.hash);
+                rest = rest[step..];
+            }
+        }
+        data[0] ^= 1; // Exercise the non-periodic path too.
     }
 }

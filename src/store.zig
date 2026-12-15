@@ -1381,6 +1381,7 @@ pub const Publisher = struct {
         io: std.Io,
         input: []const u8,
         previous: []const chunker.Chunk,
+        wide: bool,
     ) []const chunker.Chunk {
         for (previous, 0..) |first, start| {
             const end = first.data.len;
@@ -1388,18 +1389,21 @@ pub const Publisher = struct {
                 !std.mem.eql(u8, input[end - 16 ..][0..16], first.data[end - 16 ..])) continue;
             var tail = input;
             var n: usize = 0;
-            for (previous[start..]) |chunk| {
+            // The matching suffix can repeat. Verify each copy before reusing its hash.
+            const run = previous[start..];
+            while (n < dst.chunks.len) : (n += 1) {
+                const chunk = run[n % run.len];
                 if (tail.len < chunk.data.len) break;
                 const bytes = tail[0..chunk.data.len];
                 if (!equalRun(bytes, chunk.data)) break;
                 dst.chunks[n] = .{ .data = bytes, .hash = chunk.hash };
                 tail = tail[chunk.data.len..];
-                n += 1;
             }
             if (n != 0) return dst.chunks[0..n];
             break;
         }
-        return dst.collect(io, input);
+        // Keep hashing and compression overlapped while packing new data.
+        return if (wide) dst.collectMore(io, input) else dst.collect(io, input);
     }
 
     fn packBatches(self: *Publisher, io: std.Io, input: []const u8) ![]const u8 {
@@ -1419,7 +1423,7 @@ pub const Publisher = struct {
             rest = rest[@intFromPtr(last.ptr) - @intFromPtr(rest.ptr) + last.len ..];
             slot ^= 1;
             var job = if (chunker.canBatch(rest.len))
-                io.async(collectNext, .{ &buf[slot], io, rest, chunks })
+                io.async(collectNext, .{ &buf[slot], io, rest, chunks, self.open_index == null })
             else
                 null;
             defer chunks = if (job) |*f| f.await(io) else &.{};
@@ -2887,11 +2891,22 @@ test "batch reuse borrows the new bytes and checks the middle of a candidate" {
     var old: chunker.Batch = undefined;
     var new: chunker.Batch = undefined;
     const prev = old.collect(std.testing.io, src);
-    const hit = Publisher.collectNext(&new, std.testing.io, dup, prev);
+    const hit = Publisher.collectNext(&new, std.testing.io, dup, prev, true);
     try std.testing.expectEqual(prev.len, hit.len);
     try std.testing.expectEqual(dup.ptr, hit[0].data.ptr);
     for (prev, hit) |x, y| try std.testing.expectEqual(x.hash, y.hash);
+    const last = prev[prev.len - 1];
+    const tile = last.data;
+    const copies = try a.alloc(u8, 3 * tile.len);
+    defer a.free(copies);
+    for (0..3) |i| @memcpy(copies[i * tile.len ..][0..tile.len], tile);
+    copies[2 * tile.len + tile.len / 2] ^= 1;
+    const run = Publisher.collectNext(&new, std.testing.io, copies, prev, true);
+    try std.testing.expectEqual(2, run.len);
+    try std.testing.expectEqual(copies[tile.len..].ptr, run[1].data.ptr);
+    try std.testing.expectEqual(last.hash, run[1].hash);
+
     dup[prev[0].data.len / 2] ^= 1;
-    const fresh = Publisher.collectNext(&new, std.testing.io, dup, prev);
+    const fresh = Publisher.collectNext(&new, std.testing.io, dup, prev, true);
     for (fresh) |c| try std.testing.expectEqual(hashing.data(c.data), c.hash);
 }

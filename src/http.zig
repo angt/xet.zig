@@ -1210,6 +1210,12 @@ pub const UploadSession = struct {
     /// Maximum outstanding Xorb uploads. Set before the first file. One disables
     /// overlap.
     upload_window: usize = 2,
+    /// Optional check on the caller before each Xorb is sent or queued.
+    /// The session borrows the context. An error stops the upload.
+    before_upload: ?struct {
+        context: *anyopaque,
+        call: *const fn (*anyopaque) anyerror!void,
+    } = null,
     /// Reused buffer for large file reads
     read_buffer: []u8 = &.{},
     /// Chunk lookup over this session and the store
@@ -1241,6 +1247,7 @@ pub const UploadSession = struct {
     }
 
     fn sendData(self: *UploadSession, item: storage.Object, owner: ?std.mem.Allocator) !void {
+        if (self.before_upload) |check| try check.call(check.context);
         if (self.pending == null) {
             // Compression can shrink a full Xorb below the threshold for concurrent uploads.
             const small = @max(item.raw_size, item.data.len) < 4 * 1024 * 1024;
@@ -1255,6 +1262,10 @@ pub const UploadSession = struct {
                 self.client.store(),
                 self.upload_window,
             );
+        }
+        // The packing writer and queue share the session allocator.
+        if (owner != null and !self.finished) {
+            return self.pending.?.enqueueXorb(item, &self.packing.writer.serializer.output);
         }
         try self.pending.?.enqueue(item, owner);
     }
@@ -2142,6 +2153,30 @@ test "HTTP upload files can reuse a run and release the claim on invalid input" 
     try file.reuse(run);
     try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
     try std.testing.expectError(error.AlreadyFinished, file.reuse(run));
+}
+
+test "upload check can stop both direct and queued Xorbs" {
+    const Check = struct {
+        fn reject(_: *anyopaque) !void {
+            return error.Rejected;
+        }
+    };
+    const a = std.testing.allocator;
+    var client = try Client.init(a, std.testing.io, "http://localhost", "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    session.before_upload = .{ .context = &client, .call = Check.reject };
+    for ([_]usize{ 1, 2 }) |window| {
+        session.upload_window = window;
+        try std.testing.expectError(error.Rejected, session.sendData(.{
+            .kind = .xorb,
+            .hash = hashing.data("object"),
+            .data = "packed",
+            .raw_size = constants.target_xorb_size,
+        }, null));
+        try std.testing.expect(session.pending == null);
+    }
 }
 
 test "large Xorbs still use the upload window after compression" {
