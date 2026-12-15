@@ -480,3 +480,42 @@ test "directory uploads probe once per session and still look up sampled chunks"
     try std.testing.expectEqual(@as(usize, 2), probes);
     try std.testing.expectEqual(@as(usize, 3), xorbs);
 }
+
+test "adaptive uploads reuse earlier files discovered by a later probe" {
+    const a = std.testing.allocator;
+    var bytes: [16][2]u8 = undefined;
+    var chunks: [16]xet.xorb.Chunk = undefined;
+    for (&bytes, &chunks, 0..) |*data, *chunk, i| {
+        data.* = .{ @intCast(i), 0 };
+        while (xet.dedup.eligible(xet.hash.data(data))) data[1] += 1;
+        chunk.* = .{ .data = data, .hash = xet.hash.data(data) };
+    }
+    var obj = try xet.xorb.serialize(a, &chunks, .none);
+    defer obj.deinit(a);
+    const remote = try support.makeGlobalDedupShard(a, &obj, null);
+    defer a.free(remote);
+    const replies = [_]support.HttpResponse{
+        .{ .status = .not_found },
+        .{ .body = remote },
+        .{},
+        .{ .body = support.result_json },
+    };
+    var server = try support.Loopback.init(a, std.testing.io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    session.first_chunk_probe = .adaptive;
+    _ = try session.addBytes("AAA");
+    for (chunks) |chunk| _ = try session.addBytes(chunk.data);
+    try session.finish();
+    try server.finish();
+    try std.testing.expectEqual(4, server.exchanges.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, server.exchanges.items[1].target, &xet.hash.toHex(chunks[15].hash)));
+    try support.checkXorbBody(server.exchanges.items[2].body);
+    const reader = try xet.shard.Reader.init(server.exchanges.items[3].body);
+    try std.testing.expectEqual(17, reader.footer.file_count);
+    try std.testing.expectEqual(1, reader.footer.chunk_count);
+}

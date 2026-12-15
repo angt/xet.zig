@@ -1459,6 +1459,10 @@ pub const UploadSession = struct {
     }
 
     fn publishBatch(self: *UploadSession) !void {
+        if (self.global.recheck != 0) {
+            self.packing.reuseBuffered(&self.global.index.global, self.global.recheck);
+            self.global.recheck = 0;
+        }
         try self.packing.seal();
         if (self.pending) |*pending| try pending.finish();
         try self.packing.publish();
@@ -1501,6 +1505,8 @@ const GlobalDedup = struct {
     min_wait: std.Io.Duration = .max,
     last_miss: bool = false,
     probe_stride: u16 = 1,
+    // Only chunks buffered before the latest shard arrived can benefit.
+    recheck: u32 = 0,
     point: ?dedup.SessionIndex.Checkpoint = null,
     first_query: bool = true,
 
@@ -1530,6 +1536,7 @@ const GlobalDedup = struct {
     fn addXorb(raw: *anyopaque, item: shard.Xorb) !void {
         const self: *GlobalDedup = @ptrCast(@alignCast(raw));
         try self.index.addXorb(item);
+        self.recheck = 0;
     }
 
     fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
@@ -1575,6 +1582,8 @@ const GlobalDedup = struct {
                 else => false,
             };
             if (!added) return null;
+            if (session.first_chunk_probe == .adaptive)
+                self.recheck = session.packing.writer.count();
         }
         const found = local.query(allocator, hashes) catch |err| switch (err) {
             error.OutOfMemory => return err,

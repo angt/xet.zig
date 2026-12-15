@@ -294,6 +294,10 @@ pub const XorbWriter = struct {
             }
             self.xorbs.shrinkRetainingCapacity(self.retained);
         }
+        self.reindex();
+    }
+
+    fn reindex(self: *XorbWriter) void {
         self.open.clearRetainingCapacity();
         for (self.serializer.chunks.items, 0..) |chunk, index| {
             self.open.putAssumeCapacity(chunk.hash, @intCast(index));
@@ -1049,6 +1053,49 @@ pub const Packing = struct {
         } else try self.batch.append(&plan);
         try file.acceptPlan();
         return result;
+    }
+
+    /// A later probe can cover earlier files. Recheck independent chunks before
+    /// sealing, leaving shared or multi-chunk segments untouched.
+    pub fn reuseBuffered(self: *Packing, index: *const dedup.ShardIndex, limit: u32) void {
+        std.debug.assert(self.writer.active_publisher == null);
+        const buf = &self.writer.serializer;
+        const waiting = self.batch.waiting.items;
+        if (waiting.len == 0 or waiting.len != buf.chunks.items.len) return;
+        for (waiting, 0..) |seg, i| {
+            if (seg.chunk_index_start != i or seg.chunk_index_end != i + 1) return;
+        }
+        var count: u32 = 0;
+        var start: u32 = 0;
+        var packed_end: u32 = 0;
+        var raw: u32 = 0;
+        for (waiting, buf.chunks.items, buf.packed_boundaries.items, 0..) |seg, chunk, end, i| {
+            defer start = end;
+            if (i < limit) if (index.findChunk(chunk)) |hit| {
+                seg.* = hit;
+                continue;
+            };
+            const frame = buf.output.items[start..end];
+            if (start != packed_end) std.mem.copyForwards(u8, buf.output.items[packed_end..], frame);
+            packed_end += end - start;
+            buf.packed_boundaries.items[count] = packed_end;
+            buf.chunks.items[count] = chunk;
+            buf.chunks.items[count].byte_range_start = raw;
+            raw += chunk.unpacked_segment_bytes;
+            seg.chunk_index_start = count;
+            seg.chunk_index_end = count + 1;
+            waiting[count] = seg;
+            count += 1;
+        }
+        if (count == waiting.len) return;
+        self.batch.waiting.shrinkRetainingCapacity(count);
+        buf.chunks.shrinkRetainingCapacity(count);
+        buf.packed_boundaries.shrinkRetainingCapacity(count);
+        buf.output.shrinkRetainingCapacity(packed_end);
+        buf.raw_size = raw;
+        if (count == 0) self.batch.waiting_writer = null;
+        self.writer.reindex();
+        self.writer.advanceFloor();
     }
 
     /// Closes the open Xorb when it holds chunks
@@ -2909,4 +2956,55 @@ test "batch reuse borrows the new bytes and checks the middle of a candidate" {
     dup[prev[0].data.len / 2] ^= 1;
     const fresh = Publisher.collectNext(&new, std.testing.io, dup, prev, true);
     for (fresh) |c| try std.testing.expectEqual(hashing.data(c.data), c.hash);
+}
+
+test "late shard reuse compacts encoded frames and preserves pending references" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const remote = &@as([2560]u8, @splat('k'));
+    var obj = try xorb.serialize(a, &.{.{ .hash = hashing.data(remote), .data = remote }}, .none);
+    defer obj.deinit(a);
+    var index = dedup.ShardIndex.init(0);
+    defer index.deinit(a);
+    try std.testing.expect(try index.addOwned(a, try support.makeGlobalDedupShard(a, &obj, hashing.data("key")), 0));
+    var store = support.MemoryStore{ .allocator = a };
+    defer store.deinit();
+    var packing = Packing.init(a, store.store(), store.store(), .lz4);
+    defer packing.deinit();
+    const before = &@as([1024]u8, @splat('a'));
+    const after = &@as([2520]u8, @splat('b'));
+    for ([_][]const u8{ before, remote, after }) |data| {
+        var file = try packing.begin(.{});
+        defer file.deinit();
+        try file.write(data);
+        _ = try packing.endFile(&file);
+    }
+    packing.reuseBuffered(&index, 2);
+    try std.testing.expectEqual(2, packing.writer.count());
+    try std.testing.expectEqual(before.len + after.len, packing.writer.rawSize());
+    try std.testing.expectEqual(null, packing.writer.find(hashing.data(remote)));
+    try std.testing.expectEqual(1, packing.writer.find(hashing.data(after)).?);
+    try packing.writer.rollback();
+    try packing.seal();
+    try packing.publish();
+    try std.testing.expectEqual(1, store.count(.xorb));
+    try xorb.verify(a, store.objects.items[0].data);
+    var decoded = try xorb.decodeRange(a, store.objects.items[0].data, 0, 2);
+    defer decoded.deinit(a);
+    try std.testing.expectEqualSlices(u8, before ++ after, decoded.bytes);
+    const plans = packing.batch.plans.items;
+    try std.testing.expectEqual(obj.hash, plans[1].file.segments[0].xorb_hash);
+    try std.testing.expectEqual(plans[0].file.segments[0].xorb_hash, plans[2].file.segments[0].xorb_hash);
+    try std.testing.expectEqual(1, plans[2].file.segments[0].chunk_index_start);
+    packing.nextBatch();
+    var file = try packing.begin(.{});
+    defer file.deinit();
+    try file.write(remote);
+    _ = try packing.endFile(&file);
+    packing.reuseBuffered(&index, 1);
+    try std.testing.expectEqual(0, packing.writer.count());
+    try packing.seal();
+    try packing.publish();
+    try std.testing.expectEqual(1, store.count(.xorb));
+    try std.testing.expectEqual(2, store.count(.shard));
 }

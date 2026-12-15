@@ -178,6 +178,20 @@ pub const ShardIndex = struct {
         return false;
     }
 
+    /// Reuse a single buffered chunk only when both the digest and size agree.
+    pub fn findChunk(self: *const ShardIndex, chunk: shard.Chunk) ?shard.Segment {
+        const hit = self.longerThan(&.{chunk.hash}, 0) orelse return null;
+        const entry = hit.object.chunk(hit.chunk_index) catch return null;
+        if (entry.unpacked_segment_bytes != chunk.unpacked_segment_bytes or
+            hashing.eql(hit.object.hash, hashing.zero)) return null;
+        return .{
+            .xorb_hash = hit.object.hash,
+            .chunk_index_start = hit.chunk_index,
+            .chunk_index_end = hit.chunk_index + 1,
+            .unpacked_segment_bytes = entry.unpacked_segment_bytes,
+        };
+    }
+
     fn longerThan(self: *const ShardIndex, hashes: []const hashing.Hash, minimum: usize) ?Located {
         if (hashes.len <= minimum) return null;
         var best: ?Located = null;
