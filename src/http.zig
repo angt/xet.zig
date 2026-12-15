@@ -252,12 +252,26 @@ pub const Client = struct {
             const offsets = try self.reusable(base.id, &plan);
             if (offsets) |items| {
                 defer self.allocator.free(items);
-                return concurrent.consumeFile(self.allocator, self.http_client.io, &plan, self.opener().verified(), sink, .{
+                const local: concurrent.Local = .{ .file = base.file, .offsets = items };
+                const opener_ = self.opener().verified();
+                if (file) |out| if (opts.chunks == null) {
+                    if (try concurrent.writeFile(
+                        self.allocator,
+                        io,
+                        self.compute orelse io,
+                        &plan,
+                        opener_,
+                        out,
+                        effective.window,
+                        local,
+                    )) |n| return n;
+                };
+                return concurrent.consumeFile(self.allocator, io, &plan, opener_, sink, .{
                     .compute = self.compute,
                     .window = @min(effective.fileWindow(plan.terms), 4),
                     .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
                     .chunks = opts.chunks,
-                    .local = .{ .file = base.file, .offsets = items },
+                    .local = local,
                 });
             }
         }
@@ -446,6 +460,7 @@ pub const Client = struct {
                     opener_,
                     out,
                     opts.window,
+                    null,
                 )) |n| return n;
             }
         }

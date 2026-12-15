@@ -210,9 +210,13 @@ const UploadTask = struct {
     }
 };
 
-const Local = struct {
+pub const Local = struct {
     file: std.Io.File,
     offsets: []const ?u64,
+
+    fn range(self: Local, io: std.Io, i: usize) ?FileRange {
+        return .{ .io = io, .file = self.file, .pos = self.offsets[i] orelse return null };
+    }
 };
 
 /// Limits for one concurrent download
@@ -455,15 +459,21 @@ pub fn writeFile(
     opener: stream.Opener,
     out: *std.Io.File.Writer,
     window: usize,
+    local: ?Local,
 ) !?u64 {
     const terms = plan.terms;
-    if (window < 4 or terms.len < 4 or out.mode != .positional or out.interface.end != 0)
-        return null;
-    // Small terms already have enough concurrency. Only the tail can be short.
-    for (terms[0 .. terms.len - 1]) |term| {
-        if (term.unpacked_length < constants.max_xorb_size / 2) return null;
+    if (window < 4 or out.mode != .positional or out.interface.end != 0) return null;
+    if (local) |base| {
+        if (base.offsets.len != terms.len) return error.InvalidOptions;
+        if (terms.len < 2) return null;
+    } else {
+        // Small remote terms already have enough concurrency. Only the tail can be short.
+        if (terms.len < 4) return null;
+        for (terms[0 .. terms.len - 1]) |term| {
+            if (term.unpacked_length < constants.max_xorb_size / 2) return null;
+        }
     }
-    return writeIndependent(a, io, compute, plan, opener, out, window);
+    return writeIndependent(a, io, compute, plan, opener, out, window, local);
 }
 
 fn writeIndependent(
@@ -474,6 +484,7 @@ fn writeIndependent(
     opener: stream.Opener,
     out: *std.Io.File.Writer,
     window: usize,
+    local: ?Local,
 ) !?u64 {
     const id = plan.file_hash orelse return null;
     const terms = plan.terms;
@@ -486,9 +497,10 @@ fn writeIndependent(
     // issuing requests so an ineligible term never forces a second download.
     var seen: hashing.Map(void) = .empty;
     defer seen.deinit(a);
-    for (terms) |term| {
+    for (terms, 0..) |term, i| {
         if (term.unpacked_length > constants.max_xorb_size or
             term.range.end - term.range.start > constants.max_xorb_chunks) return null;
+        if (local) |base| if (base.offsets[i] != null) continue;
         if ((try seen.getOrPut(a, term.hash)).found_existing) return null;
         const loc = try locator.select(term) orelse return error.MissingLocation;
         const range = loc.byte_range orelse return null;
@@ -513,7 +525,8 @@ fn writeIndependent(
             const loc = try locator.select(term) orelse return error.MissingLocation;
             list.clearRetainingCapacity();
             const dest = FileRange{ .io = out.io, .file = out.file, .pos = pos };
-            const args = .{ a, compute, opener, term, loc.*, dest, list, i + 1 == terms.len };
+            const base = if (local) |src| src.range(io, i) else null;
+            const args = .{ a, compute, opener, term, loc.*, dest, list, i + 1 == terms.len, base };
             jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
             pos += term.unpacked_length;
         }
@@ -552,18 +565,34 @@ fn writeRange(
     dest: FileRange,
     nodes: *std.ArrayList(hashing.Node),
     last: bool,
+    base: ?FileRange,
 ) !bool {
-    const source = try opener.open(.{
-        .hash = loc.hash,
-        .url = loc.url,
-        .byte_range = loc.byte_range,
-    });
-    defer opener.close(source);
     var verifier = verify.Verifier.initWith(a, null, null);
     defer verifier.deinit();
     verifier.chunks = nodes;
     var sink = dest;
-    try streamFrames(a, compute, opener, term, loc, source, &sink, &verifier, null);
+    if (base) |src| {
+        // Each range already has its own worker. Verify the same bytes we write.
+        const buf = try a.alloc(u8, @min(term.unpacked_length, 2 * constants.max_chunk_size));
+        defer a.free(buf);
+        var pos: usize = 0;
+        while (pos < term.unpacked_length) {
+            const part = buf[0..@min(buf.len, term.unpacked_length - pos)];
+            if (try src.file.readPositionalAll(src.io, part, src.pos + pos) != part.len)
+                return error.SizeMismatch;
+            try verifier.update(part);
+            try sink.writeAll(part);
+            pos += part.len;
+        }
+    } else {
+        const source = try opener.open(.{
+            .hash = loc.hash,
+            .url = loc.url,
+            .byte_range = loc.byte_range,
+        });
+        defer opener.close(source);
+        try streamFrames(a, compute, opener, term, loc, source, &sink, &verifier, null);
+    }
     if ((try verifier.chunker.finish(a)).chunk) |tail| {
         if (!last) return false;
         try nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
@@ -2842,7 +2871,7 @@ test "positional downloads verify in order, keep the prefix and retry split chun
     defer file.close(io);
     var out = file.writer(io, &.{});
     try out.interface.writeAll("prefix");
-    const written = try writeIndependent(a, io, io, &plan, opener, &out, 2);
+    const written = try writeIndependent(a, io, io, &plan, opener, &out, 2, null);
     try std.testing.expectEqual(bytes.len, written.?);
     try std.testing.expectEqual(6 + bytes.len, out.logicalPos());
     const result = try a.alloc(u8, 6 + bytes.len);
@@ -2851,14 +2880,29 @@ test "positional downloads verify in order, keep the prefix and retry split chun
     try std.testing.expectEqualStrings("prefix", result[0..6]);
     try std.testing.expectEqualSlices(u8, bytes, result[6..]);
 
+    // The local term starts at a nonzero offset and has no usable remote data.
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = bytes });
+    const old = try tmp.dir.openFile(io, "old", .{ .mode = .read_write });
+    defer old.close(io);
+    const base: Local = .{ .file = old, .offsets = &.{ null, size, null } };
+    locs[1].url = "0";
     try out.seekTo(6);
+    try std.testing.expectEqual(bytes.len, (try writeFile(a, io, io, &plan, opener, &out, 4, base)).?);
+    try old.writePositionalAll(io, "x", size + 7);
+    try out.seekTo(6);
+    try std.testing.expectError(error.HashMismatch, writeFile(a, io, io, &plan, opener, &out, 4, base));
+    try old.setLength(io, 2 * size - 1);
+    try std.testing.expectError(error.SizeMismatch, writeFile(a, io, io, &plan, opener, &out, 4, base));
+    try std.testing.expectEqual(6, out.pos);
+
+    locs[1].url = "1";
     plan.file_hash = hashing.zero;
     try std.testing.expectError(
         error.HashMismatch,
-        writeIndependent(a, io, io, &plan, opener, &out, 2),
+        writeIndependent(a, io, io, &plan, opener, &out, 2, null),
     );
     try std.testing.expectEqual(6, out.pos);
     std.mem.swap(recon.Term, &terms[0], &terms[2]);
-    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &out, 2));
+    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &out, 2, null));
     try std.testing.expectEqual(6, out.pos);
 }
