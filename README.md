@@ -78,8 +78,10 @@ A local pack holds complete, decoded files and can serve reads offline.
 Use one session to share Xorbs and deduplication metadata across files.
 Feed it from one producer. For a new snapshot, `.per_session` reduces remote
 lookups by allowing an initial probe once per session. The default `.per_file`
-allows one per file. Both policies also sample eligible chunks. A local
-match can avoid a remote request.
+allows one per file. For small files, `.adaptive` starts with per-file probes,
+spaces them 16 times farther apart after each miss, and resumes per-file
+probes when a lookup finds a usable shard. All three policies also sample
+eligible chunks. A local match can avoid a remote request.
 
 When readers usually request files in path order, feed them to the session
 in that order. Small files share the open Xorb until it reaches a packing

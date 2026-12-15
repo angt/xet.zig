@@ -1204,9 +1204,9 @@ pub const UploadSession = struct {
     opts: storage.PackOptions,
     /// Optional caller index of chunks present at this destination, consulted before network probes.
     dedup_source: ?storage.DedupSource = null,
-    /// Allow an initial remote lookup per file or per session, in addition to sampled
-    /// chunks. Local matches take precedence.
-    first_chunk_probe: enum { per_file, per_session } = .per_file,
+    /// Probe the first chunk per file, once per session, or less often after misses.
+    /// Local matches take precedence. All modes still sample eligible chunks.
+    first_chunk_probe: enum { per_file, per_session, adaptive } = .per_file,
     /// Maximum outstanding Xorb uploads. Set before the first file. One disables
     /// overlap.
     upload_window: usize = 2,
@@ -1314,7 +1314,11 @@ pub const UploadSession = struct {
         self.active = id;
         errdefer self.active = null;
         self.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
-        self.global.beginFile(self.first_chunk_probe == .per_file);
+        self.global.beginFile(switch (self.first_chunk_probe) {
+            .per_file => true,
+            .per_session => false,
+            .adaptive => id % self.global.probe_stride == 0,
+        });
         errdefer self.global.rollback();
         self.packing.writer.new_xorb_listener = .{
             .context = &self.global,
@@ -1467,6 +1471,7 @@ const GlobalDedup = struct {
     probes: std.ArrayList(Probe) = .empty,
     min_wait: std.Io.Duration = .max,
     last_miss: bool = false,
+    probe_stride: u16 = 1,
     point: ?dedup.SessionIndex.Checkpoint = null,
     first_query: bool = true,
 
@@ -1520,6 +1525,9 @@ const GlobalDedup = struct {
             if (try source.query(allocator, hashes)) |match| return match;
         }
         if (!allow_remote) return null;
+        // Back off before I/O so failures also limit probes. A useful shard
+        // restores probing for the next file the local index cannot resolve.
+        self.probe_stride *|= 16;
         const bytes = self.fetch(hashes[0]) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,
@@ -1537,10 +1545,12 @@ const GlobalDedup = struct {
             };
             if (!added) return null;
         }
-        return local.query(allocator, hashes) catch |err| switch (err) {
+        const found = local.query(allocator, hashes) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,
         };
+        if (found != null) self.probe_stride = 1;
+        return found;
     }
 
     const Probe = struct {

@@ -380,6 +380,63 @@ test "Client.upload gates remote misses after the first chunk" {
     try std.testing.expect(lookups <= 4);
 }
 
+test "adaptive directory probes follow remote matches across shards" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var responses = [_]support.HttpResponse{ .{}, .{}, .{ .body = support.result_json } };
+    var count: usize = 0;
+    defer for (responses[0..count]) |r| a.free(r.body);
+    for ([_][]const u8{ "AAA", "BBB" }) |data| {
+        const hash = xet.hash.data(data);
+        try std.testing.expect(!xet.dedup.eligible(hash));
+        var object = try xet.xorb.serialize(a, &.{.{ .data = data, .hash = hash }}, .none);
+        defer object.deinit(a);
+        responses[count].body = try support.makeGlobalDedupShard(a, &object, null);
+        count += 1;
+    }
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    session.first_chunk_probe = .adaptive;
+    for ([_][]const u8{ "AAA", "AAA", "BBB", "AAA" }) |data|
+        _ = try session.addBytes(data);
+    try session.finish();
+    try server.finish();
+    for (server.exchanges.items[0..2]) |req|
+        try std.testing.expect(std.mem.startsWith(u8, req.target, "/v1/chunks/"));
+    const reader = try xet.shard.Reader.init(server.exchanges.items[2].body);
+    try std.testing.expectEqual(0, reader.footer.xorb_count);
+}
+
+test "adaptive directory probes stop on cold data" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    session.first_chunk_probe = .adaptive;
+    for (0..64) |i| {
+        var data = [_]u8{ @intCast(i), 0 };
+        while (xet.dedup.eligible(xet.hash.data(&data))) data[1] += 1;
+        _ = try session.addBytes(&data);
+    }
+    try session.finish();
+    try server.finish();
+    var lookups: usize = 0;
+    for (server.exchanges.items) |req| {
+        if (std.mem.startsWith(u8, req.target, "/v1/chunks/")) lookups += 1;
+    }
+    try std.testing.expectEqual(2, lookups);
+}
+
 test "directory uploads probe once per session and still look up sampled chunks" {
     const a = std.testing.allocator;
     const io = std.testing.io;
