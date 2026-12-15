@@ -420,7 +420,9 @@ If the first chunk lookup misses, the client can ask the CAS for the
 previous reconstruction. It compares complete Xorbs against local chunks
 at the same distance from either end of the file. This also covers a suffix
 shifted by an insertion or deletion. A match requires the same decoded
-length and Xorb hash. The client uses normal chunk deduplication for gaps
+length and Xorb hash. After a prepend, the client can also re-chunk up to
+four chunks at the old start and verify the first Xorb before reusing its
+unchanged tail. The client uses normal chunk deduplication for gaps
 or if the old plan is unavailable. The lookup fetches metadata only.
 
 For a range, both HTTP and custom upload sessions accept the original byte

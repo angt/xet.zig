@@ -39,6 +39,7 @@ pub const XorbMatches = struct {
     used: usize = 0,
     front: Cursor = .{},
     back: Cursor = .{},
+    source: ?struct { io: std.Io, file: std.Io.File } = null,
 
     const Match = struct { term: Term, start: usize, end: usize, offset: u64 };
 
@@ -46,9 +47,13 @@ pub const XorbMatches = struct {
         pos: u64 = 0,
         index: usize = 0,
 
-        fn find(c: *Cursor, a: std.mem.Allocator, nodes: []const hashing.Node, offset: u64, term: Term, used: usize) !?Match {
+        fn seek(c: *Cursor, nodes: []const hashing.Node, offset: u64) void {
             while (c.index < nodes.len and c.pos < offset) : (c.index += 1)
                 c.pos += nodes[c.index].size;
+        }
+
+        fn find(c: *Cursor, a: std.mem.Allocator, nodes: []const hashing.Node, offset: u64, term: Term, used: usize) !?Match {
+            c.seek(nodes, offset);
             if (c.pos != offset or c.index < used or term.range.end > nodes.len - c.index) return null;
             const end = c.index + term.range.end;
             const run = nodes[c.index..end];
@@ -70,6 +75,48 @@ pub const XorbMatches = struct {
         return .{ .terms = terms, .nodes = nodes, .delta = @as(i128, size) - old };
     }
 
+    // A prepend can put the old start inside a new chunk. Rechunk just
+    // enough to meet the scan, then verify the entire Xorb before reusing its tail.
+    fn afterPrepend(m: *const XorbMatches, a: std.mem.Allocator, term: Term, offset: u64) !?Match {
+        const source = m.source orelse return null;
+        var start = m.back;
+        if (start.pos == offset or term.range.end < 2) return null;
+        var end = start;
+        end.seek(m.nodes, offset + term.unpacked_length);
+        if (end.pos != offset + term.unpacked_length or end.index == start.index) return null;
+
+        // Bound speculative reads even if the two streams never resynchronize.
+        const limit = 4;
+        if (term.range.end > end.index - start.index + limit) return null;
+        const buf = try a.alloc(u8, @min(term.unpacked_length, constants.max_chunk_size));
+        defer a.free(buf);
+        var chunks = chunker.Chunker.init();
+        defer chunks.deinit(a);
+        var tree: hashing.Aggregator = .{};
+        for (0..limit) |_| {
+            const bytes = buf[0..@min(buf.len, term.unpacked_length - tree.size)];
+            const n = source.file.readPositionalAll(source.io, bytes, offset + tree.size) catch |err| switch (err) {
+                error.Canceled, error.SystemResources => return err,
+                else => return null,
+            };
+            if (n != bytes.len) return null;
+            const chunk = (try chunks.next(a, bytes, true)).chunk orelse return null;
+            try tree.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+            start.seek(m.nodes, offset + tree.size);
+            if (start.index >= end.index) return null;
+            if (start.pos == offset + tree.size) break;
+        } else return null;
+
+        const tail = m.nodes[start.index..end.index];
+        if (tree.leaves + tail.len != term.range.end) return null;
+        var rest = term;
+        rest.range.start = @intCast(tree.leaves);
+        rest.unpacked_length -= @intCast(tree.size);
+        for (tail) |node| try tree.add(node);
+        if (!hashing.eql(try tree.root(), term.hash)) return null;
+        return .{ .term = rest, .start = start.index, .end = end.index, .offset = start.pos };
+    }
+
     pub fn next(m: *XorbMatches, a: std.mem.Allocator) !?Match {
         while (m.terms.len != 0) {
             const term = m.terms[0];
@@ -80,7 +127,9 @@ pub const XorbMatches = struct {
             const hit = try m.front.find(a, m.nodes, pos, term, m.used) orelse blk: {
                 if (m.delta == 0) continue;
                 const shifted = std.math.cast(u64, pos + m.delta) orelse continue;
-                break :blk try m.back.find(a, m.nodes, shifted, term, m.used) orelse continue;
+                if (try m.back.find(a, m.nodes, shifted, term, m.used)) |hit| break :blk hit;
+                if (pos != 0) continue;
+                break :blk try m.afterPrepend(a, term, shifted) orelse continue;
             };
             m.used = hit.end;
             return hit;
@@ -2826,4 +2875,57 @@ test "partial Xorbs, incorrect sizes and different bytes never qualify for cold 
     var m = try XorbMatches.init(&terms, &@as([5]hashing.Node, @splat(node)));
     try std.testing.expect(try m.next(a) == null);
     try std.testing.expectError(error.InvalidChunkSize, XorbMatches.init(&terms, &.{.{ .hash = node.hash, .size = 0 }}));
+}
+
+test "cold reuse verifies a prepended Xorb across shifted chunk boundaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const n = constants.max_chunk_size;
+    const prefix = n + 22;
+    const data = try a.alloc(u8, prefix + 4 * n);
+    defer a.free(data);
+    @memset(data[0 .. prefix + n], 0);
+    var rng = std.Random.DefaultPrng.init(42);
+    rng.random().bytes(data[prefix + n ..]);
+
+    const old = try chunker.chunkBuffer(a, data[prefix..]);
+    defer a.free(old);
+    var tree: hashing.Aggregator = .{};
+    for (old) |chunk| try tree.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+    const term: Term = .{
+        .hash = try tree.root(),
+        .unpacked_length = @intCast(tree.size),
+        .range = .{ .start = 0, .end = @intCast(old.len) },
+    };
+    const new = try chunker.chunkBuffer(a, data);
+    defer a.free(new);
+    const nodes = try a.alloc(hashing.Node, new.len);
+    defer a.free(nodes);
+    for (new, nodes) |chunk, *node| node.* = .{ .hash = chunk.hash, .size = chunk.data.len };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, data, 0);
+    var m = try XorbMatches.init(&.{term}, nodes);
+    m.source = .{ .io = io, .file = file };
+    const initial = m;
+    const hit = (try m.next(a)).?;
+    try std.testing.expectEqual(2, hit.term.range.start);
+    try std.testing.expectEqual(3, hit.start);
+    try std.testing.expectEqual(nodes.len, hit.end);
+    try std.testing.expectEqual(data.len, hit.offset + hit.term.unpacked_length);
+    try std.testing.expect(try m.next(a) == null);
+
+    m = initial;
+    nodes[nodes.len - 1].hash[0] ^= 1;
+    try std.testing.expect(try m.next(a) == null);
+    nodes[nodes.len - 1].hash[0] ^= 1;
+    m = initial;
+    try file.writePositionalAll(io, "x", prefix);
+    try std.testing.expect(try m.next(a) == null);
+    m = initial;
+    try file.setLength(io, prefix);
+    try std.testing.expect(try m.next(a) == null);
 }

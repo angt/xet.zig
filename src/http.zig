@@ -1453,6 +1453,7 @@ pub const UploadSession = struct {
             var plan = value;
             defer plan.deinit(self.client.allocator);
             var matches = try recon.XorbMatches.init(plan.terms, nodes);
+            if (prefix == 0) matches.source = .{ .io = io, .file = source };
             while (try matches.next(self.allocator)) |match| {
                 if (match.end <= start) continue;
                 if (match.start > start) {
@@ -1462,7 +1463,7 @@ pub const UploadSession = struct {
                 // A verified Xorb may straddle the end of the reused prefix.
                 try file.reuse(.{
                     .xorb_hash = match.term.hash,
-                    .chunk_index_start = @intCast(start - match.start),
+                    .chunk_index_start = @intCast(match.term.range.start + (start - match.start)),
                     .nodes = nodes[start..match.end],
                 });
                 start = match.end;
@@ -3071,4 +3072,72 @@ test "indexed upload fetches the base only after a genuine gap" {
     try std.testing.expectEqual(try hashing.file(a, &nodes), result.file_hash);
     try server.finish();
     try std.testing.expectEqual(1, server.exchanges.items.len);
+}
+
+test "indexed upload publishes the verified tail after a prepend" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, 3 * n);
+    defer a.free(data);
+    var rng = std.Random.DefaultPrng.init(52);
+    rng.random().bytes(data);
+
+    // Three new chunks meet the end of two short old chunks. The second
+    // old chunk starts inside the first read buffer.
+    const old = try chunker.chunkBuffer(a, data[n..]);
+    defer a.free(old);
+    try std.testing.expect(old[0].data.len < n and old[1].data.len < n);
+    var tree: hashing.Aggregator = .{};
+    for (old) |chunk| try tree.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+    const new = try chunker.chunkBuffer(a, data);
+    defer a.free(new);
+    const nodes = try a.alloc(hashing.Node, new.len);
+    defer a.free(nodes);
+    for (new, nodes) |chunk, *node| node.* = .{ .hash = chunk.hash, .size = chunk.data.len };
+
+    const hex = hashing.toHex(try tree.root());
+    const plan = try std.fmt.allocPrint(a,
+        \\{{"terms":[{{"hash":"{s}","range":{{"start":0,"end":{d}}},"unpacked_length":{d}}}],
+        \\"xorbs":{{"{s}":[{{"url":"unused","ranges":[{{"chunks":{{"start":0,"end":{d}}},"bytes":{{"start":0,"end":{d}}}}}]}}]}}}}
+    , .{ hex, old.len, tree.size, hex, old.len, tree.size + 8 * old.len - 1 });
+    defer a.free(plan);
+    const replies = [_]support.HttpResponse{
+        .{ .status = .not_found }, .{ .body = plan }, .{}, .{ .body = support.result_json },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{ .compression = .none });
+    defer session.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = data });
+    const file = try tmp.dir.openFile(io, "data", .{});
+    defer file.close(io);
+    const result = try session.addIndexed(file, nodes, try tree.fileHash());
+    try session.finish();
+    try server.finish();
+
+    try std.testing.expectEqual(try hashing.file(a, nodes), result.file_hash);
+    const requests = server.exchanges.items;
+    try std.testing.expectEqual(4, requests.len);
+    try std.testing.expectEqualStrings("/v2/shards", requests[3].target);
+    const reader = try shard.Reader.init(requests[3].body);
+    const info = (try reader.findFile(result.file_hash)).?;
+    try std.testing.expectEqual(2, info.count);
+    const sent = try support.readUncompressedXorb(a, requests[2].body);
+    defer a.free(sent);
+    try std.testing.expectEqual(3, sent.len);
+    for (sent, new[0..3]) |actual, expected| try std.testing.expectEqualSlices(u8, expected.data, actual.bytes);
+    try std.testing.expectEqual(try hashing.xorb(a, nodes[0..3]), (try info.segment(0)).xorb_hash);
+    try std.testing.expectEqualDeep(shard.Segment{
+        .xorb_hash = try tree.root(),
+        .unpacked_segment_bytes = @intCast(data.len - n - old[0].data.len - old[1].data.len),
+        .chunk_index_start = 2,
+        .chunk_index_end = @intCast(old.len),
+    }, try info.segment(1));
 }
