@@ -409,6 +409,15 @@ chunk hashes on download requires reconstruction even on a verified file hit.
 For offline scans, use `xet.chunker.Chunker` or `xet.chunker.Iterator`.
 A normal HTTP reconstruction does not include expected chunk hashes.
 
+Before scanning a large replacement, you can call
+`try session.tryStream(source_file, size, previous_id)`. Pass `null` as the
+previous ID for a new file. Supply a stable
+file and its current size. A result means the file was queued. On `null`,
+scan it and call `addIndexed` as usual. The session keeps at most one old
+plan for that call. Boundary checks only guide this choice. If the first
+chunk misses and the old plan is unavailable, the upload can still stream.
+The stream hashes the bytes it packs and uses normal chunk deduplication.
+
 For a scanned file, pass its ordered chunk nodes to the HTTP session.
 The last argument is the previous file ID at this destination, or `null`.
 

@@ -75,6 +75,44 @@ pub const XorbMatches = struct {
         return .{ .terms = terms, .nodes = nodes, .delta = @as(i128, size) - old };
     }
 
+    // Test alternate interior edges, including the last, so every term
+    // touches a tested edge. A possible cut only requests the normal scan.
+    pub fn possible(terms: []const Term, io: std.Io, file: std.Io.File, size: u64, buf: []u8) !bool {
+        std.debug.assert(buf.len >= constants.max_chunk_size);
+        if (terms.len < 2 or terms.len > size / (constants.target_xorb_size / 2)) return true;
+        var old: u64 = 0;
+        for (terms) |term| old = std.math.add(u64, old, term.unpacked_length) catch return true;
+        var pos: u64 = 0;
+        for (terms[0 .. terms.len - 1], 0..) |term, i| {
+            pos += term.unpacked_length;
+            if (i % 2 != 0 and i + 2 != terms.len) continue;
+            if (pos == size or (pos < size and try boundary(io, file, pos, buf))) return true;
+            const tail = old - pos;
+            if (size != old and tail <= size and try boundary(io, file, size - tail, buf)) return true;
+        }
+        return false;
+    }
+
+    fn boundary(io: std.Io, file: std.Io.File, offset: u64, buf: []u8) !bool {
+        var end = offset;
+        for (0..4) |_| {
+            if (end == 0) return true;
+            if (end < constants.min_chunk_size) return false;
+            const bytes = buf[0..@min(end, constants.max_chunk_size)];
+            const n = file.readPositionalAll(io, bytes, end - bytes.len) catch |err| switch (err) {
+                error.Canceled, error.SystemResources => return err,
+                else => return true,
+            };
+            if (n != bytes.len) return true;
+            // A minimum-length suffix tests only the natural cut at its end.
+            // A forced cut also needs a boundary one maximum chunk earlier.
+            if (chunker.isCompleteChunk(bytes[bytes.len - constants.min_chunk_size ..])) return true;
+            if (bytes.len != constants.max_chunk_size or !chunker.isCompleteChunk(bytes)) return false;
+            end -= bytes.len;
+        }
+        return true;
+    }
+
     // A prepend can put the old start inside a new chunk. Rechunk just
     // enough to meet the scan, then verify the entire Xorb before reusing its tail.
     fn afterPrepend(m: *const XorbMatches, a: std.mem.Allocator, term: Term, offset: u64) !?Match {
@@ -2928,4 +2966,41 @@ test "cold reuse verifies a prepended Xorb across shifted chunk boundaries" {
     m = initial;
     try file.setLength(io, prefix);
     try std.testing.expect(try m.next(a) == null);
+}
+
+test "rewrite detection keeps natural, forced and shifted boundaries" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, 8 * n);
+    defer a.free(data);
+    const buf = try a.alloc(u8, n);
+    defer a.free(buf);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    var rng = std.Random.DefaultPrng.init(52);
+    rng.random().bytes(data);
+    @memset(data[0..n], 0);
+    try file.writePositionalAll(io, data, 0);
+    const chunks = try chunker.chunkBuffer(a, data);
+    defer a.free(chunks);
+    var offset: u64 = 0;
+    for (chunks[0 .. chunks.len - 1]) |chunk| {
+        offset += chunk.data.len;
+        try std.testing.expect(try XorbMatches.boundary(io, file, offset, buf));
+    }
+
+    // The old first term ends one byte past a forced cut. Only alignment
+    // from the end of the shortened file can produce a match.
+    const size = 8 << 20;
+    try file.setLength(io, size);
+    const first: Term = .{ .hash = hashing.zero, .range = .{ .start = 0, .end = 2 }, .unpacked_length = n + 1 };
+    var last = first;
+    last.unpacked_length = size - first.unpacked_length;
+    try std.testing.expect(!try XorbMatches.possible(&.{ first, last }, io, file, size, buf));
+    last.unpacked_length += 1;
+    try std.testing.expect(try XorbMatches.possible(&.{ first, last }, io, file, size, buf));
+    try std.testing.expect(try XorbMatches.possible(&.{first}, io, file, size, buf));
 }

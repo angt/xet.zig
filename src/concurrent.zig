@@ -110,7 +110,7 @@ pub const UploadStore = struct {
             if (owner) |a| a.free(object.data);
             return;
         }
-        const task = try self.acquire(null);
+        const task = try self.acquire();
         var staged = object;
         if (owner) |a| {
             task.owned = .{ .allocator = a, .bytes = object.data };
@@ -124,15 +124,15 @@ pub const UploadStore = struct {
     /// upload can supply the empty output buffer for packing the next Xorb.
     pub fn enqueueXorb(self: *UploadStore, object: storage.Object, output: *std.ArrayList(u8)) !void {
         std.debug.assert(object.kind == .xorb and output.capacity == 0);
-        errdefer output.clearAndFree(self.allocator);
-        const task = try self.acquire(output);
-        task.releaseBuffer(self.allocator);
+        const task = try self.acquire();
+        output.* = .fromOwnedSlice(task.buffer);
+        output.clearRetainingCapacity();
         task.buffer = @constCast(object.data);
         self.submit(task, object);
     }
 
-    fn acquire(self: *UploadStore, output: ?*std.ArrayList(u8)) !*UploadTask {
-        if (self.in_flight != 0) try self.reap(self.in_flight == self.pool.len, output);
+    fn acquire(self: *UploadStore) !*UploadTask {
+        if (self.in_flight != 0) try self.reap(self.in_flight == self.pool.len);
         if (self.first_error) |err| return err;
         return self.free_head.?;
     }
@@ -150,20 +150,13 @@ pub const UploadStore = struct {
         return task;
     }
 
-    fn reap(self: *UploadStore, wait: bool, output: ?*std.ArrayList(u8)) !void {
+    fn reap(self: *UploadStore, wait: bool) !void {
         var ready: [8]UploadCompletion = undefined;
         const n = try self.select.awaitMany(&ready, @intFromBool(wait));
         for (ready[0..n]) |done| {
             const task = done.result;
             if (self.first_error == null) self.first_error = task.err;
-            if (output) |out| {
-                if (out.capacity == 0 and self.first_error == null) {
-                    out.* = .fromOwnedSlice(task.buffer);
-                    out.clearRetainingCapacity();
-                    task.buffer = &.{};
-                }
-                task.releaseBuffer(self.allocator);
-            } else task.releaseOwned();
+            task.releaseOwned();
             task.next_free = self.free_head;
             self.free_head = task;
         }
@@ -172,7 +165,7 @@ pub const UploadStore = struct {
 
     /// Waits for every running task and reports the first error
     pub fn finish(self: *UploadStore) !void {
-        while (self.in_flight != 0) try self.reap(true, null);
+        while (self.in_flight != 0) try self.reap(true);
         for (self.pool) |*task| task.releaseBuffer(self.allocator);
         if (self.first_error) |err| return err;
     }

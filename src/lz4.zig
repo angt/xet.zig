@@ -333,6 +333,9 @@ fn appendFrame(
     header[14] = @truncate(checksum(header[4..14]) >> 8);
     output.appendSliceAssumeCapacity(&header);
 
+    // A raw first block may belong to a frame we discard. Copy it
+    // only once we know the frame is smaller than the input.
+    var raw_start: ?usize = null;
     var pos: usize = 0;
     while (pos < input.len) {
         const size = @min(block_size, input.len - pos);
@@ -355,7 +358,7 @@ fn appendFrame(
                 output.shrinkRetainingCapacity(frame_start);
                 return false;
             }
-            @memcpy(dst, block);
+            if (smaller_only and pos == 0) raw_start = payload_pos else @memcpy(dst, block);
             std.mem.writeInt(
                 u32,
                 output.items[payload_pos - 4 ..][0..4],
@@ -370,6 +373,8 @@ fn appendFrame(
         output.shrinkRetainingCapacity(frame_start);
         return false;
     }
+    // A partial raw first block would have failed the size check above.
+    if (raw_start) |start| @memcpy(output.items[start..][0..block_size], input[0..block_size]);
     var trailer: [8]u8 = @splat(0);
     std.mem.writeInt(u32, trailer[4..8], checksum(input), .little);
     output.appendSliceAssumeCapacity(&trailer);
@@ -558,4 +563,25 @@ test "block descriptors allow the standard sizes and bound decoded blocks" {
     std.mem.writeInt(u32, encoded[7..11], @intCast(n - 11), .little);
     @memset(encoded[n..][0..4], 0);
     try std.testing.expectError(error.InvalidFrame, decompress(a, encoded[0 .. n + 4], size));
+}
+
+test "a raw first block survives only when the complete frame shrinks" {
+    const a = std.testing.allocator;
+    const input = try a.alloc(u8, 2 * block_size);
+    defer a.free(input);
+    var random = std.Random.DefaultPrng.init(19);
+    random.random().bytes(input);
+    var scratch: Scratch = .{};
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.append(a, 42);
+    try std.testing.expect(!try compressIfSmaller(a, input, &out, &scratch));
+    try std.testing.expectEqualSlices(u8, &.{42}, out.items);
+    @memset(input[block_size..], 0);
+    try std.testing.expect(try compressIfSmaller(a, input, &out, &scratch));
+    const frame = out.items[1..];
+    try std.testing.expectEqual(0x80000000 | block_size, std.mem.readInt(u32, frame[15..19], .little));
+    const decoded = try decompress(a, frame, input.len);
+    defer a.free(decoded);
+    try std.testing.expectEqualSlices(u8, input, decoded);
 }

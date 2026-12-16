@@ -1407,7 +1407,9 @@ pub const Publisher = struct {
         if (self.opts.chunks) |list| try list.append(self.allocator, node);
     }
 
-    fn equalRun(a: []const u8, b: []const u8) bool {
+    /// Compare two candidate repetitions before reusing a chunk hash.
+    pub fn equalRun(a: []const u8, b: []const u8) bool {
+        if (a.len != b.len) return false;
         const V = @Vector(32, u8);
         var i: usize = 0;
         while (a.len - i >= 128) : (i += 128) {

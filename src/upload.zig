@@ -601,23 +601,66 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
         fn readMisses(self: *Self, io: std.Io, file: std.Io.File, at: u64, nodes: []const hashing.Node, len: usize) !void {
             const buf = try readBuffer(self.session);
             if (len > buf.len) return error.InvalidChunkSize;
-            if (try file.readPositionalAll(io, buf[0..len], at) != len) return error.SizeMismatch;
+            const compute = self.publisher.opts.io orelse io;
             var batch: [storage.dedup_window]chunker.Chunk = undefined;
             const chunks = batch[0..nodes.len];
+            // Keep reads on the file runtime when hashing uses a separate pool.
+            const lanes = 8;
+            if (len >= lanes * constants.max_chunk_size and std.meta.eql(io, compute)) {
+                var jobs: [lanes - 1]std.Io.Future(anyerror!void) = undefined;
+                var start: usize = 0;
+                var offset: usize = 0;
+                for (&jobs, 1..) |*job, i| {
+                    // Balance bytes without splitting a chunk.
+                    var end = start;
+                    var next = offset;
+                    while (next < i * len / lanes) : (end += 1) next += @intCast(nodes[end].size);
+                    job.* = io.async(readChunks, .{ io, file, at + offset, buf[offset..next], nodes[start..end], chunks[start..end], null });
+                    offset = next;
+                    start = end;
+                }
+                var result = readChunks(io, file, at + offset, buf[offset..len], nodes[start..], chunks[start..], null);
+                // Join every reader. Cancellation takes precedence over a stale range.
+                var it = std.mem.reverseIterator(&jobs);
+                while (it.nextPtr()) |job| job.await(io) catch |err| {
+                    result catch |prev| if (prev == error.Canceled) continue;
+                    result = err;
+                };
+                try result;
+            } else try readChunks(io, file, at, buf[0..len], nodes, chunks, compute);
+            try self.publisher.writeMisses(chunks);
+        }
+
+        fn readChunks(
+            io: std.Io,
+            file: std.Io.File,
+            at: u64,
+            buf: []u8,
+            nodes: []const hashing.Node,
+            chunks: []chunker.Chunk,
+            compute: ?std.Io,
+        ) anyerror!void {
+            if (try file.readPositionalAll(io, buf, at) != buf.len) return error.SizeMismatch;
             var pos: usize = 0;
             for (chunks, nodes) |*chunk, node| {
                 chunk.data = buf[pos..][0..@intCast(node.size)];
                 pos += chunk.data.len;
             }
-            if (chunker.canBatch(len)) {
-                chunker.hashBatch(self.publisher.opts.io orelse io, chunks);
+            if (compute != null and chunker.canBatch(buf.len)) {
+                chunker.hashBatch(compute.?, chunks);
             } else {
-                for (chunks) |*chunk| chunk.hash = hashing.data(chunk.data);
+                for (chunks, 0..) |*chunk, i| {
+                    // Repeated nodes still require byte-for-byte verification.
+                    chunk.hash = if (i != 0 and hashing.eql(nodes[i - 1].hash, nodes[i].hash) and
+                        storage.Publisher.equalRun(chunks[i - 1].data, chunk.data))
+                        chunks[i - 1].hash
+                    else
+                        hashing.data(chunk.data);
+                }
             }
             for (chunks, nodes) |chunk, expected| {
                 if (!hashing.eql(chunk.hash, expected.hash)) return error.HashMismatch;
             }
-            try self.publisher.writeMisses(chunks);
         }
 
         /// Appends a run already present at the destination. The caller guarantees
@@ -659,6 +702,80 @@ fn readBuffer(session: anytype) ![]u8 {
     if (session.read_buffer.len == 0)
         session.read_buffer = try session.allocator.alloc(u8, constants.target_xorb_size);
     return session.read_buffer;
+}
+
+// Cut the next block while packing the previous one. Only the unfinished
+// suffix crosses buffers, so every prepared chunk borrows contiguous data.
+const Block = struct {
+    buffer: []u8,
+    batch: chunker.Batch = undefined,
+    chunks: []const chunker.Chunk = &.{},
+    tail: []const u8 = &.{},
+
+    fn read(b: *Block, reader: *std.Io.File.Reader, tail: []const u8, compute: std.Io) !void {
+        @memcpy(b.buffer[0..tail.len], tail);
+        const dst = b.buffer[tail.len..];
+        const n = reader.interface.readSliceShort(dst) catch |err| return reader.err orelse err;
+        b.tail = b.buffer[0 .. tail.len + n];
+        b.chunks = if (n == dst.len) b.batch.collectMore(compute, b.tail) else &.{};
+        for (b.chunks) |chunk| b.tail = b.tail[chunk.data.len..];
+    }
+};
+
+// On a missing plan the first sampled lookup can recover the entire
+// shifted prefix. Return null on a hit, otherwise the number of known misses.
+fn probeBlock(file: anytype, chunks: []const chunker.Chunk) !?usize {
+    const opts = &file.publisher.opts;
+    const source = opts.dedup_source.?;
+    const writer = &file.session.packing.writer;
+    var size = writer.rawSize();
+    for (chunks, 0..) |chunk, i| {
+        size += chunk.data.len;
+        // A flush would change the index. Don't look past it.
+        if (size > opts.max_xorb_size or writer.count() + i >= opts.max_xorb_chunks) break;
+        if (!source.mayContain(chunk.hash)) continue;
+        if (!dedup.eligible(chunk.hash)) break;
+        const a = file.session.allocator;
+        var hit = try source.query(a, &.{chunk.hash}) orelse return i + 1;
+        hit.deinit(a);
+        return null;
+    }
+    return 0;
+}
+
+pub fn finishRewrite(file: anytype, reader: *std.Io.File.Reader, probe: bool) !storage.PublishResult {
+    const io = reader.io;
+    const compute = file.publisher.opts.io orelse io;
+    const buffer = try readBuffer(file.session);
+    if (buffer.len < 2 * constants.max_chunk_size) return finishReader(file, &reader.interface);
+    const block = buffer.len / 2;
+    var blocks = [2]Block{ .{ .buffer = buffer[0..block] }, .{ .buffer = buffer[block..][0..block] } };
+    var slot: u1 = 0;
+    try blocks[0].read(reader, &.{}, compute);
+    var misses = if (probe) try probeBlock(file, blocks[0].chunks) orelse {
+        // The shard can cover the rest. Use the full buffer for matching.
+        try file.publisher.writePrepared(blocks[0].chunks);
+        try file.write(blocks[0].tail);
+        return finishReader(file, &reader.interface);
+    } else 0;
+    while (blocks[slot].chunks.len != 0) {
+        const cur = &blocks[slot];
+        slot ^= 1;
+        var next = io.async(Block.read, .{ &blocks[slot], reader, cur.tail, compute });
+        errdefer _ = next.cancel(io) catch {};
+        if (misses != 0) try file.publisher.writeMisses(cur.chunks[0..misses]);
+        try file.publisher.writePrepared(cur.chunks[misses..]);
+        misses = 0;
+        try next.await(io);
+    }
+    const tail = blocks[slot].tail;
+    if (tail.len == block) {
+        // Too many candidate cuts. Let the ordinary chunker resume here.
+        try file.write(tail);
+        return finishReader(file, &reader.interface);
+    }
+    if (tail.len != 0) try file.publisher.writeLast(tail);
+    return file.finish();
 }
 
 /// Uses the caller's buffered bytes directly and reuses one large read buffer per session.
@@ -815,4 +932,143 @@ test "indexed gaps query each miss once and respect newly closed Xorbs" {
     for (checks) |check| try std.testing.expectEqual(hashing.verificationNodes(nodes[0..3]), check);
     try session.finish();
     try std.testing.expectEqual(1, dst.count(.xorb));
+}
+
+test "parallel indexed reads verify every slice before publishing" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var destination = @import("test_support").MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var session = try Session.initConcurrent(a, io, destination.store(), 1);
+    defer session.deinit();
+    const bytes = try a.alloc(u8, 2 * 1024 * 1024 + 19);
+    defer a.free(bytes);
+    var rng = std.Random.DefaultPrng.init(12);
+    rng.random().bytes(bytes);
+    const chunks = try chunker.chunkBuffer(a, bytes[19..]);
+    defer a.free(chunks);
+    const nodes = try a.alloc(hashing.Node, chunks.len);
+    defer a.free(nodes);
+    for (chunks, nodes) |chunk, *node| node.* = .{ .hash = chunk.hash, .size = chunk.data.len };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer src.close(io);
+    try src.writePositionalAll(io, bytes, 0);
+    for (0..8) |i| {
+        var file: File = undefined;
+        try session.beginFile(&file, i, .{});
+        defer file.deinit();
+        const pos = 19 + i * (256 << 10) + 128 * 1024;
+        try src.writePositionalAll(io, &.{bytes[pos] ^ 1}, pos);
+        try std.testing.expectError(error.HashMismatch, file.writeIndexed(io, src, 19, nodes));
+        try src.writePositionalAll(io, bytes[pos..][0..1], pos);
+    }
+    var short: File = undefined;
+    try session.beginFile(&short, 8, .{});
+    defer short.deinit();
+    try src.setLength(io, bytes.len - 1);
+    try std.testing.expectError(error.SizeMismatch, short.writeIndexed(io, src, 19, nodes));
+    try std.testing.expectEqual(0, destination.count(.xorb));
+
+    try src.writePositionalAll(io, bytes[bytes.len - 1 ..], bytes.len - 1);
+    var file: File = undefined;
+    try session.beginFile(&file, 9, .{});
+    defer file.deinit();
+    try file.writeIndexed(io, src, 19, nodes);
+    try std.testing.expectEqual(try hashing.file(a, nodes), (try file.finish()).file_hash);
+    try session.finish();
+}
+
+test "a canceled indexed read takes precedence over other read errors" {
+    const Fault = struct {
+        fn read(_: ?*anyopaque, _: std.Io.File, _: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
+            if (offset >= 512 << 10) return error.Canceled;
+            return 0;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileReadPositional = Fault.read;
+    var io = std.testing.io;
+    io.vtable = &vtable;
+    const a = std.testing.allocator;
+    var destination = @import("test_support").MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var session = Session.init(a, destination.store(), .{ .compute = io });
+    defer session.deinit();
+    var file: File = undefined;
+    try session.beginFile(&file, 0, .{});
+    defer file.deinit();
+    const nodes: [8]hashing.Node = @splat(.{ .hash = hashing.zero, .size = 128 << 10 });
+    try std.testing.expectError(error.Canceled, file.writeIndexed(io, std.Io.File.stdin(), 0, &nodes));
+}
+
+test "file read-ahead preserves canonical boundaries across buffers and dense cuts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer src.close(io);
+    var dst = @import("test_support").MemoryStore{ .allocator = a };
+    defer dst.deinit();
+    var session = try Session.initConcurrent(a, io, dst.store(), 1);
+    defer session.deinit();
+    const block = constants.target_xorb_size / 2;
+    const bytes = try a.alloc(u8, 2 * block + 37);
+    defer a.free(bytes);
+    var rng = std.Random.DefaultPrng.init(37);
+    rng.random().bytes(bytes);
+    for ([_]usize{ block - 1, block, block + 1, bytes.len, bytes.len }, 0..) |len, i| {
+        if (i == 4) {
+            // Many rolling hash hits in one lane force the scalar fallback.
+            var c = chunker.Chunker.init();
+            defer c.deinit(a);
+            const first = (try c.next(a, bytes, true)).chunk.?.data;
+            try std.testing.expect(first.len < constants.max_chunk_size);
+            const suffix = first[first.len - 64 ..][0..64].*;
+            for (0..4096) |j| @memcpy(bytes[j * 64 ..][0..64], &suffix);
+            var batch: chunker.Batch = undefined;
+            try std.testing.expectEqual(0, batch.collectMore(io, bytes[0..block]).len);
+        }
+        try src.writePositionalAll(io, bytes[0..len], 0);
+        const chunks = try chunker.chunkBuffer(a, bytes[0..len]);
+        defer a.free(chunks);
+        var tree: hashing.Aggregator = .{};
+        for (chunks) |chunk| try tree.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+        var file: File = undefined;
+        try session.beginFile(&file, i, .{ .sha256 = false });
+        defer file.deinit();
+        var reader = src.reader(io, &.{});
+        const result = try finishRewrite(&file, &reader, false);
+        try std.testing.expectEqual(len, result.size);
+        try std.testing.expectEqual(try tree.fileHash(), result.file_hash);
+    }
+    try session.finish();
+}
+
+test "duplicate indexed nodes still verify every source byte" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer src.close(io);
+    const n = constants.max_chunk_size;
+    const zeros = try a.alloc(u8, n);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    const nodes: [16]hashing.Node = @splat(.{ .hash = hashing.data(zeros), .size = n });
+    try src.setLength(io, nodes.len * n);
+    try src.writePositionalAll(io, &.{1}, 2 * n - 1);
+    var dst = @import("test_support").MemoryStore{ .allocator = a };
+    defer dst.deinit();
+    var session = try Session.initConcurrent(a, io, dst.store(), 1);
+    defer session.deinit();
+    var file: File = undefined;
+    try session.beginFile(&file, 0, .{});
+    defer file.deinit();
+    try std.testing.expectError(error.HashMismatch, file.writeIndexed(io, src, 0, &nodes));
+    try std.testing.expectEqual(0, dst.count(.xorb));
 }

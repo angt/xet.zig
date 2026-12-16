@@ -1271,6 +1271,7 @@ pub const UploadSession = struct {
         context: *anyopaque,
         call: *const fn (*anyopaque) anyerror!void,
     } = null,
+    pending_base: ?recon.Plan = null,
     /// Reused buffer for large file reads
     read_buffer: []u8 = &.{},
     /// Chunk lookup over this session and the store
@@ -1329,6 +1330,7 @@ pub const UploadSession = struct {
     /// the files should be visible.
     pub fn deinit(self: *UploadSession) void {
         if (self.pending) |*pending| pending.deinit();
+        if (self.pending_base) |*plan| plan.deinit(self.client.allocator);
         self.allocator.free(self.read_buffer);
         self.results_list.deinit(self.allocator);
         self.allocator.free(self.published);
@@ -1433,6 +1435,60 @@ pub const UploadSession = struct {
         return file.finish();
     }
 
+    /// Stream a large file from disk. With a previous ID, decline when
+    /// indexed reuse looks promising. On null, nothing has been queued
+    /// and addIndexed can reuse any plan fetched here.
+    pub fn tryStream(self: *UploadSession, source: std.Io.File, size: u64, previous: ?hashing.Hash) !?storage.PublishResult {
+        if (self.opts.strategy != null or size < constants.target_xorb_size) return null;
+        if (previous) |id| if (size <= constants.max_xorb_size or hashing.eql(id, hashing.zero)) return null;
+        const io = self.client.http_client.io;
+        var file: UploadFile = undefined;
+        try self.beginFile(&file);
+        defer file.deinit();
+        const base = previous orelse {
+            var reader = source.reader(io, &.{});
+            return try uploading.finishRewrite(&file, &reader, false);
+        };
+        const n = constants.max_chunk_size;
+        const buf = try self.allocator.alloc(u8, 2 * n);
+        defer self.allocator.free(buf);
+        const warm = self.global.index.global.coversFile(base);
+        var reader = source.reader(io, if (warm) buf else buf[0..n]);
+        var chunks = chunker.Chunker.init();
+        defer chunks.deinit(self.allocator);
+        const head = reader.interface.peek(reader.interface.buffer.len) catch |err| return reader.err orelse err;
+        const first = (try chunks.next(self.allocator, head, false)).chunk.?;
+        if (try file.publisher.opts.dedup_source.?.query(self.allocator, &.{first.hash})) |hit| {
+            var match = hit;
+            match.deinit(self.allocator);
+            return null;
+        }
+        var missing = false;
+        if (warm) {
+            // A prepend can miss the first chunk but hit the very next one.
+            const next = (try chunks.next(self.allocator, head[first.data.len..], false)).chunk.?;
+            if (self.global.index.contains(next.hash)) return null;
+            try file.publisher.writeMisses(&.{first});
+            try file.publisher.writePrepared(&.{next});
+            reader.interface.toss(first.data.len + next.data.len);
+        } else {
+            if (try self.basePlan(base)) |value| {
+                var plan = value;
+                errdefer plan.deinit(self.client.allocator);
+                if (try recon.XorbMatches.possible(plan.terms, io, source, size, buf[n..])) {
+                    self.pending_base = plan;
+                    return null;
+                }
+                plan.deinit(self.client.allocator);
+            } else missing = true;
+            // A missing plan also leaves only normal chunk deduplication.
+            // The probe already hashed the first chunk.
+            try file.publisher.writeMisses(&.{first});
+            reader.interface.toss(first.data.len);
+        }
+        return try uploading.finishRewrite(&file, &reader, missing and self.dedup_source == null);
+    }
+
     /// Adds a scanned file. On a deduplication miss a previous file ID lets
     /// the client verify and reuse complete Xorbs from its reconstruction.
     /// The nodes follow the same contract as File.writeIndexed.
@@ -1474,9 +1530,14 @@ pub const UploadSession = struct {
     }
 
     fn basePlan(self: *UploadSession, id: hashing.Hash) !?recon.Plan {
+        if (self.pending_base) |*plan| {
+            defer self.pending_base = null;
+            if (hashing.eql(plan.file_hash.?, id)) return plan.*;
+            plan.deinit(self.client.allocator);
+        }
         if (self.global.index.global.coversFile(id)) return null;
         return self.client.getPlan(id, null) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => return err,
+            error.OutOfMemory, error.SystemResources, error.Canceled => return err,
             else => null,
         };
     }
@@ -3140,4 +3201,217 @@ test "indexed upload publishes the verified tail after a prepend" {
         .chunk_index_start = 2,
         .chunk_index_end = @intCast(old.len),
     }, try info.segment(1));
+}
+
+test "rewrite probing keeps one plan and streams only after both alignments miss" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const n = constants.max_chunk_size;
+    const size = constants.max_xorb_size + n + 1;
+    const h = hashing.toHex(hashing.data("old"));
+    const body = try std.fmt.allocPrint(a,
+        \\{{"terms":[{{"hash":"{s}","range":{{"start":0,"end":2}},"unpacked_length":{d}}},
+        \\{{"hash":"{s}","range":{{"start":0,"end":512}},"unpacked_length":{d}}}],
+        \\"fetch_info":{{"{s}":[{{"url":"unused","range":{{"start":0,"end":512}},"url_range":{{"start":0,"end":{d}}}}}]}}}}
+    , .{ h, n + 1, h, constants.max_xorb_size, h, size });
+    defer a.free(body);
+    const replies = [_]support.HttpResponse{
+        .{ .status = .not_found }, .{ .body = body }, .{}, .{ .body = support.result_json },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    var session = try client.uploadSession(a, .{ .sha256 = false });
+    defer session.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    const base = hashing.data("base");
+    try file.setLength(io, size - 1);
+    try std.testing.expect(try session.tryStream(file, size - 1, base) == null);
+    try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+    try file.setLength(io, size);
+    const result = (try session.tryStream(file, size, base)).?;
+    try session.finish();
+    try server.finish();
+    try std.testing.expectEqual(4, server.exchanges.items.len);
+    const bytes = try a.alloc(u8, n);
+    defer a.free(bytes);
+    @memset(bytes, 0);
+    const hash = hashing.data(bytes);
+    var expected: hashing.Aggregator = .{};
+    for (0..size / n) |_| try expected.add(.{ .hash = hash, .size = n });
+    try expected.add(.{ .hash = hashing.data(bytes[0..1]), .size = 1 });
+    try std.testing.expectEqual(size, result.size);
+    try std.testing.expectEqual(try expected.fileHash(), result.file_hash);
+}
+
+test "new files stream starting at the target Xorb size" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{ .compression = .none });
+    defer session.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    const size = constants.target_xorb_size;
+    try file.setLength(io, size - 1);
+    try std.testing.expect(try session.tryStream(file, size - 1, null) == null);
+    try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+    try file.setLength(io, size);
+    const result = (try session.tryStream(file, size, null)).?;
+    try session.finish();
+    try server.finish();
+    const requests = server.exchanges.items;
+    try std.testing.expectEqual(3, requests.len);
+    try std.testing.expect(std.mem.startsWith(u8, requests[0].target, "/v1/chunks/"));
+    const sent = try support.readUncompressedXorb(a, requests[1].body);
+    defer a.free(sent);
+    try std.testing.expectEqual(1, sent.len);
+    try std.testing.expectEqual(size, result.size);
+    var expected: hashing.Aggregator = .{};
+    try std.testing.expectEqual(constants.max_chunk_size, sent[0].bytes.len);
+    try std.testing.expect(std.mem.allEqual(u8, sent[0].bytes, 0));
+    const node: hashing.Node = .{ .hash = hashing.data(sent[0].bytes), .size = constants.max_chunk_size };
+    for (0..size / constants.max_chunk_size) |_| try expected.add(node);
+    try std.testing.expectEqual(try expected.fileHash(), result.file_hash);
+}
+
+test "rewrites publish the full SHA-256 with a warm shard or a missing plan" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, constants.max_xorb_size + 19);
+    defer a.free(data);
+    @memset(data, 0);
+    var old = try storage.pack(a, data[0..n], .{});
+    defer old.deinit(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    for ([_]bool{ false, true }) |warm| {
+        @memset(data[0 .. 2 * n], 0);
+        try file.writePositionalAll(io, data, 0);
+        var server = try support.Loopback.init(a, io, &.{});
+        defer server.deinit();
+        // Unlike a 404, a transient failure does not populate the miss cache.
+        if (warm) server.lookup_status = .service_unavailable;
+        try server.startGlobalDedup(null);
+        var client = try Client.init(a, io, server.origin, "");
+        defer client.deinit();
+        client.recon_version.store(1, .monotonic);
+        var session = try client.uploadSession(a, .{ .sha256 = true });
+        defer session.deinit();
+        if (warm) {
+            try std.testing.expect(try session.global.index.addGlobalOwned(try a.dupe(u8, old.shard_bytes), 0));
+            // Both a first-chunk hit and a shifted second-chunk hit keep the scan.
+            try std.testing.expect(try session.tryStream(file, data.len, old.file_hash) == null);
+            data[0] = 1;
+            try file.writePositionalAll(io, data[0..1], 0);
+            try std.testing.expect(try session.tryStream(file, data.len, old.file_hash) == null);
+            try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+        }
+        std.mem.writeInt(u16, data[0..2], 1160, .little);
+        const first = hashing.data(data[0..n]);
+        try std.testing.expect(dedup.eligible(first));
+        var rng = std.Random.DefaultPrng.init(42);
+        rng.random().bytes(data[n..][0..n]);
+        try file.writePositionalAll(io, data[0 .. 2 * n], 0);
+        const result = try session.tryStream(file, data.len, old.file_hash) orelse return error.TestExpectedRewrite;
+        try session.finish();
+        try server.finish();
+        const requests = server.exchanges.items;
+        var plans: usize = 0;
+        var probes: usize = 0;
+        for (requests) |req| {
+            if (std.mem.startsWith(u8, req.target, "/v1/reconstructions/")) plans += 1;
+            if (std.mem.endsWith(u8, req.target, &hashing.toHex(first))) probes += 1;
+        }
+        try std.testing.expectEqual(@intFromBool(!warm), plans);
+        try std.testing.expectEqual(1, probes);
+        const reader = try shard.Reader.init(requests[requests.len - 1].body);
+        const info = (try reader.findFile(result.file_hash)).?;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+        try std.testing.expectEqual(data.len, result.size);
+        try std.testing.expectEqual(hashing.fromStandard(digest), (try info.sha256()).?);
+    }
+}
+
+test "a sampled shard recovers earlier chunks when the previous plan is unavailable" {
+    try sampledRewrite(true);
+}
+
+test "a sampled miss still deduplicates repeated chunks in the open Xorb" {
+    try sampledRewrite(false);
+}
+
+fn sampledRewrite(hit: bool) !void {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, 2 * n);
+    defer a.free(data);
+    @memset(data, 0);
+    // Both chunks reach the forced cut. Only the second triggers a sample.
+    std.mem.writeInt(u16, data[n..][0..2], 1160, .little);
+    try std.testing.expect(!dedup.eligible(hashing.data(data[0..n])));
+    try std.testing.expect(dedup.eligible(hashing.data(data[n..])));
+    var old = try storage.pack(a, data, .{});
+    defer old.deinit(a);
+    const replies = [_]support.HttpResponse{
+        .{ .status = .not_found },
+        .{ .status = .service_unavailable },
+        if (hit) .{ .body = old.shard_bytes } else .{ .status = .not_found },
+        .{},
+        .{ .body = support.result_json },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    var session = try client.uploadSession(a, .{ .compression = .none, .sha256 = false });
+    defer session.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    const size = constants.max_xorb_size + n;
+    try file.setLength(io, size);
+    try file.writePositionalAll(io, &.{1}, 0);
+    // Two zero chunks precede the sampled chunk in the first block.
+    try file.writePositionalAll(io, data, 2 * n);
+    const result = (try session.tryStream(file, size, old.file_hash)).?;
+    try session.finish();
+    try server.finish();
+    const requests = server.exchanges.items;
+    try std.testing.expectEqual(5, requests.len);
+    const sent = try support.readUncompressedXorb(a, requests[3].body);
+    defer a.free(sent);
+    try std.testing.expect(std.mem.endsWith(u8, requests[2].target, &hashing.toHex(hashing.data(data[n..]))));
+    try std.testing.expectEqual(if (hit) @as(usize, 1) else 3, sent.len);
+    if (!hit) {
+        try std.testing.expectEqualSlices(u8, data[0..n], sent[1].bytes);
+        try std.testing.expectEqualSlices(u8, data[n..], sent[2].bytes);
+    }
+    data[0] = 1;
+    try std.testing.expectEqualSlices(u8, data[0..n], sent[0].bytes);
+    try std.testing.expectEqual(size, result.size);
 }

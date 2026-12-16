@@ -283,7 +283,7 @@ pub fn chunkWith(
 }
 
 const block_size = 2 * 1024 * 1024;
-const lanes = 4;
+const lanes = 8;
 const min_batch = block_size / 4;
 
 const Candidates = struct {
@@ -303,19 +303,25 @@ const Candidates = struct {
                     if (!@reduce(.And, run == repeated)) break;
                 }
             }
-            const group_end = @min(i + 32, end);
-            while (i < group_end) : (i += 1) {
-                hash = hash *% 2 +% constants.gear_table[input[i]];
-                if (hash & constants.gear_mask == 0) {
-                    if (self.count == self.offsets.len) {
-                        self.count += 1;
-                        return;
-                    }
-                    self.offsets[self.count] = @intCast(i + 1);
-                    self.count += 1;
+            const group_end = @min(i + 128, end);
+            while (group_end - i >= 4) : (i += 4) {
+                inline for (0..4) |j| {
+                    hash = hash *% 2 +% constants.gear_table[input[i + j]];
+                    if (hash & constants.gear_mask == 0 and !self.hit(i + j + 1)) return;
                 }
             }
+            while (i < group_end) : (i += 1) {
+                hash = hash *% 2 +% constants.gear_table[input[i]];
+                if (hash & constants.gear_mask == 0 and !self.hit(i + 1)) return;
+            }
         }
+    }
+
+    fn hit(self: *Candidates, offset: usize) bool {
+        defer self.count += 1;
+        if (self.count == self.offsets.len) return false;
+        self.offsets[self.count] = @intCast(offset);
+        return true;
     }
 };
 
@@ -400,12 +406,20 @@ pub const Batch = struct {
 pub fn hashBatch(io: std.Io, chunks: []Chunk) void {
     const count = chunks.len;
     if (count < lanes) return hashChunks(chunks);
+    // Chunk lengths vary by up to 16x. Let each lane take the next free chunk.
+    var index = std.atomic.Value(usize).init(0);
     var jobs: [lanes - 1]std.Io.Future(void) = undefined;
-    for (&jobs, 0..) |*job, i| {
-        job.* = io.async(hashChunks, .{chunks[i * count / lanes .. (i + 1) * count / lanes]});
-    }
-    hashChunks(chunks[(lanes - 1) * count / lanes ..]);
+    for (&jobs) |*job| job.* = io.async(hashNext, .{ chunks, &index });
+    hashNext(chunks, &index);
     for (&jobs) |*job| job.await(io);
+}
+
+fn hashNext(chunks: []Chunk, index: *std.atomic.Value(usize)) void {
+    while (true) {
+        const n = index.fetchAdd(1, .monotonic);
+        if (n >= chunks.len) return;
+        chunks[n].hash = hashing.data(chunks[n].data);
+    }
 }
 
 /// One independent hash per chunk
@@ -447,7 +461,7 @@ pub const Iterator = struct {
                     if (canBatch(self.input.len) and c.strategy == null and
                         (c.pending.items.len == 0 or c.returned_pending))
                     {
-                        self.ready = self.batch.collect(io, self.input);
+                        self.ready = self.batch.collectMore(io, self.input);
                         if (self.ready.len == 0) self.io = null;
                     }
                 }
