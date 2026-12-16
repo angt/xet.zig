@@ -39,6 +39,7 @@ pub const Error = error{
 /// Keep it at a stable address while any session, store, opener or source refers to
 /// it.
 pub const Client = struct {
+    pub const Transport = @import("transport.zig");
     /// One producer can pack several files and share deduplication metadata.
     pub const UploadSession = module.UploadSession;
     /// A shared range scheduler bound to this client.
@@ -95,6 +96,8 @@ pub const Client = struct {
     compute: ?std.Io = null,
     /// The HTTP connection pool
     http_client: std.http.Client,
+    /// HTTP timeouts shared by all requests made by this client.
+    transport: Transport,
     /// Confirmed reconstruction version. Zero probes v2 first.
     recon_version: std.atomic.Value(u8) = .init(0),
     /// Remembers which batch reconstruction method this endpoint accepted.
@@ -129,6 +132,7 @@ pub const Client = struct {
             .allocator = allocator,
             .endpoint = owned_endpoint,
             .bearer = try std.fmt.allocPrint(allocator, "Bearer {s}", .{access_token}),
+            .transport = .{ .io = io },
             .http_client = .{
                 .allocator = allocator,
                 .io = io,
@@ -273,7 +277,7 @@ pub const Client = struct {
 
     fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
         if (hashing.eql(id, plan.file_hash.?)) return recon.reuseOffsets(self.allocator, plan.terms, plan.terms);
-        var old = self.getPlan(id, null) catch |err| switch (err) {
+        var old = self.fetchPlan(id, null, .none) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.SystemResources => return err,
             else => return null,
         };
@@ -515,18 +519,32 @@ pub const Client = struct {
             &decompress,
             decompress_buffer,
         );
-        return reader.allocRemaining(allocator, .limited(limit)) catch |err| switch (err) {
-            error.StreamTooLong => error.ResponseTooLarge,
-            error.ReadFailed => bodyFailure(response, error.ReadFailed),
-            else => err,
+        const bytes = reader.allocRemaining(allocator, .limited(limit)) catch |err| switch (err) {
+            error.StreamTooLong => return error.ResponseTooLarge,
+            error.ReadFailed => {
+                // A malformed frame can fail before the full HTTP body is read.
+                // Only an early EOF with outstanding bytes proves truncation.
+                if (response.head.content_encoding != .identity) {
+                    const cause: anyerror = switch (decompress) {
+                        inline .flate, .zstd => |*d| d.err orelse err,
+                        .none => unreachable,
+                    };
+                    if (cause == error.EndOfStream) try Transport.checkBody(response);
+                    if (cause != error.ReadFailed) return err;
+                }
+                return Transport.bodyError(response.request, err);
+            },
+            else => return err,
         };
+        errdefer allocator.free(bytes);
+        try Transport.checkBody(response);
+        return bytes;
     }
 
     const Body = union(enum) { binary: []const u8, json: []const u8 };
 
     fn request(
         self: *Client,
-        method: std.http.Method,
         target: []const u8,
         body: ?Body,
         authenticated: bool,
@@ -545,7 +563,11 @@ pub const Client = struct {
             headers[0] = .{ .name = "Range", .value = value };
         }
         const uri = try std.Uri.parse(target);
-        var req = try self.http_client.request(method, uri, .{
+        const bytes: ?[]const u8 = if (body) |b| switch (b) {
+            inline else => |data| data,
+        } else null;
+        const method: std.http.Method = if (body == null) .GET else .POST;
+        const req = try self.transport.send(&self.http_client, method, uri, .{
             .extra_headers = if (range != null) &headers else &.{},
             .redirect_behavior = .unhandled,
             .headers = .{
@@ -556,30 +578,54 @@ pub const Client = struct {
                 } } else .default,
                 .accept_encoding = if (identity_only) .{ .override = "identity" } else .default,
             },
-        });
-        if (identity_only) {
-            req.accept_encoding = @splat(false);
-            req.accept_encoding[@backingInt(std.http.ContentEncoding.identity)] = true;
-        }
-        errdefer req.deinit();
-        if (body) |b| {
-            const bytes = switch (b) {
-                inline else => |data| data,
-            };
-            req.transfer_encoding = .{ .content_length = bytes.len };
-            var req_body = req.sendBodyUnflushed(&.{}) catch |err| return writeFailure(&req, err);
-            req_body.writer.writeAll(bytes) catch |err| return writeFailure(&req, err);
-            req_body.end() catch |err| return writeFailure(&req, err);
-            req.connection.?.flush() catch |err| return writeFailure(&req, err);
-            if (b == .binary) {
-                self.upload_bytes_mutex.lockUncancelable(self.http_client.io);
-                defer self.upload_bytes_mutex.unlock(self.http_client.io);
-                self.upload_bytes += bytes.len;
-            }
-        } else {
-            req.sendBodiless() catch |err| return writeFailure(&req, err);
+        }, bytes);
+        if (body != null and body.? == .binary) {
+            self.upload_bytes_mutex.lockUncancelable(self.http_client.io);
+            defer self.upload_bytes_mutex.unlock(self.http_client.io);
+            self.upload_bytes += bytes.?.len;
         }
         return req;
+    }
+
+    // Only replay complete, repeatable requests. Version negotiation belongs to
+    // the caller and does not replenish the retry budget.
+    const Exchange = struct {
+        target: []const u8,
+        body: ?Body = null,
+        range: ?recon.ByteRange = null,
+        shard_version: ?u8 = null,
+        batch: bool = false,
+    };
+
+    fn exchange(self: *Client, retry: *Transport.Retry, op: Exchange) ![]u8 {
+        while (true) {
+            return self.attempt(retry, op) catch |err| {
+                try retry.wait(self.http_client.io, err);
+                continue;
+            };
+        }
+    }
+
+    fn attempt(self: *Client, retry: *Transport.Retry, op: Exchange) ![]u8 {
+        var req = try self.request(op.target, op.body, true, op.range, op.shard_version != null);
+        defer req.deinit();
+        var res = try Transport.receive(&req);
+        try retry.status(&res);
+        if (res.head.status != .ok) {
+            if (op.batch) switch (res.head.status) {
+                .method_not_allowed => return error.MethodNotAllowed,
+                .payload_too_large, .uri_too_long => return error.RequestTooLarge,
+                else => {},
+            };
+            return statusError(res.head.status);
+        }
+        if (op.shard_version == 2) {
+            if (try validateShardUpload(self.allocator, &res, retry.available()) == .retry)
+                return error.RetryShard;
+            return &.{};
+        }
+        const binary = op.body != null and op.body.? == .binary;
+        return readResponse(self.allocator, &res, if (binary) 64 * 1024 else 32 * 1024 * 1024);
     }
 
     /// Fetches an owned plan. Release it with `plan.deinit(client.allocator)`.
@@ -590,25 +636,26 @@ pub const Client = struct {
         file_hash: hashing.Hash,
         range: ?recon.ByteRange,
     ) !recon.Plan {
+        return self.fetchPlan(file_hash, range, .{});
+    }
+
+    fn fetchPlan(self: *Client, file_hash: hashing.Hash, range: ?recon.ByteRange, policy: Transport.Retry) !recon.Plan {
+        var retry = policy;
         const hex = hashing.toHex(file_hash);
         const known = self.recon_version.load(.monotonic);
         var version: u8 = if (known == 1) 1 else 2;
         while (true) {
             const target = try self.url("/v{d}/reconstructions/{s}", .{ version, hex });
             defer self.allocator.free(target);
-            var req = try self.request(.GET, target, null, true, range, false);
-            defer req.deinit();
-            var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
-            if (response.head.status != .ok) {
-                if (version == 2 and (response.head.status == .not_implemented or
-                    (response.head.status == .not_found and self.recon_version.load(.monotonic) != 2)))
+            const body = self.exchange(&retry, .{ .target = target, .range = range }) catch |err| {
+                if (version == 2 and (err == error.NotImplemented or
+                    (err == error.NotFound and self.recon_version.load(.monotonic) != 2)))
                 {
                     version = 1;
                     continue;
                 }
-                return statusError(response.head.status);
-            }
-            const body = try readResponse(self.allocator, &response, 32 * 1024 * 1024);
+                return err;
+            };
             defer self.allocator.free(body);
             var plan = try parsePlan(self.allocator, body, range, version);
             errdefer plan.deinit(self.allocator);
@@ -633,16 +680,12 @@ pub const Client = struct {
             bytes[0..footer.body_length]
         else |_|
             bytes;
-        var req = try self.request(.POST, target, .{ .binary = upload_bytes }, true, null, false);
-        defer req.deinit();
-        var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
-        if (response.head.status != .ok) return statusError(response.head.status);
-        const body = try readResponse(self.allocator, &response, 64 * 1024);
-        defer self.allocator.free(body);
+        var retry: Transport.Retry = .{};
+        const body = try self.exchange(&retry, .{ .target = target, .body = .{ .binary = upload_bytes } });
+        self.allocator.free(body);
     }
 
-    /// Uploads one shard without its lookup tables. Retries only explicit
-    /// transient v2 failures, at most twice, reusing the serialized bytes.
+    /// Uploads one shard without lookup tables. All attempts reuse its bytes.
     pub fn putShard(self: *Client, bytes: []const u8) !void {
         var owned_bytes: ?[]u8 = null;
         defer if (owned_bytes) |copy| self.allocator.free(copy);
@@ -656,33 +699,23 @@ pub const Client = struct {
             break :blk copy;
         } else |_| bytes;
 
-        const backoff_ms = [_]i64{ 250, 1000 };
-        var retries: usize = 0;
+        var retry: Transport.Retry = .{};
         var version = self.shard_version.load(.monotonic);
         while (true) {
-            if (version == 2 and retries != 0)
-                try std.Io.sleep(self.http_client.io, .fromMilliseconds(backoff_ms[retries - 1]), .awake);
             const target = try self.url("/v{d}/shards", .{version});
             defer self.allocator.free(target);
-            var req = try self.request(.POST, target, .{ .binary = upload_bytes }, true, null, true);
-            defer req.deinit();
-            var response = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
-            if (response.head.status != .ok) {
-                if (version == 2 and (response.head.status == .not_found or response.head.status == .not_implemented)) {
+            const body = self.exchange(&retry, .{
+                .target = target,
+                .body = .{ .binary = upload_bytes },
+                .shard_version = version,
+            }) catch |err| {
+                if (version == 2 and (err == error.NotFound or err == error.NotImplemented)) {
                     version = 1;
                     continue;
                 }
-                return statusError(response.head.status);
-            }
-            if (version == 2) {
-                if (try validateShardUpload(self.allocator, &response, retries < backoff_ms.len) == .retry) {
-                    retries += 1;
-                    continue;
-                }
-            } else {
-                const body = try readResponse(self.allocator, &response, 64 * 1024);
-                defer self.allocator.free(body);
-            }
+                return err;
+            };
+            self.allocator.free(body);
             self.shard_version.store(version, .release);
             return;
         }
@@ -883,7 +916,13 @@ pub const DownloadBatch = struct {
 
     const Reply = union(enum) { ok: []const u8, unsupported, too_large };
 
-    fn query(a: std.mem.Allocator, client: *Client, ids: []const hashing.Hash, post: bool) !Reply {
+    fn query(
+        a: std.mem.Allocator,
+        client: *Client,
+        ids: []const hashing.Hash,
+        post: bool,
+        retry: *Client.Transport.Retry,
+    ) !Reply {
         var target: std.Io.Writer.Allocating = .init(a);
         var json: std.Io.Writer.Allocating = .init(a);
         try target.writer.print("{s}/v1/reconstructions", .{client.endpoint});
@@ -900,15 +939,16 @@ pub const DownloadBatch = struct {
         }
         if (post) try json.writer.writeByte(']');
         const body: ?Client.Body = if (post) .{ .json = json.written() } else null;
-        var req = try client.request(if (post) .POST else .GET, target.written(), body, true, null, false);
-        defer req.deinit();
-        var res = req.receiveHead(&.{}) catch |err| return readFailure(&req, err);
-        return switch (res.head.status) {
-            .ok => .{ .ok = try Client.readResponse(a, &res, 32 * 1024 * 1024) },
-            .not_found, .method_not_allowed, .not_implemented => .unsupported,
-            .payload_too_large, .uri_too_long => .too_large,
-            else => statusError(res.head.status),
+        const bytes = client.exchange(retry, .{
+            .target = target.written(),
+            .body = body,
+            .batch = true,
+        }) catch |err| switch (err) {
+            error.NotFound, error.MethodNotAllowed, error.NotImplemented => return .unsupported,
+            error.RequestTooLarge => return .too_large,
+            else => return err,
         };
+        return .{ .ok = bytes };
     }
 
     fn writeCached(cache: *Cache, outputs: []const Client.Output, comptime reverse: bool) !usize {
@@ -956,10 +996,11 @@ pub const DownloadBatch = struct {
             }
         }
         const post = client.batch_post.load(.monotonic);
-        var reply = try query(allocator, client, ids[0..n], post);
+        var retry: Client.Transport.Retry = .{};
+        var reply = try query(allocator, client, ids[0..n], post, &retry);
         var split = reply == .too_large;
         if (reply != .ok) {
-            reply = try query(allocator, client, ids[0..n], !post);
+            reply = try query(allocator, client, ids[0..n], !post, &retry);
             if (reply == .ok) client.batch_post.store(!post, .monotonic);
             split = split or reply == .too_large;
         }
@@ -972,6 +1013,7 @@ pub const DownloadBatch = struct {
             for (outputs) |output| try downloadOne(client, output, spare);
             return;
         };
+        defer client.allocator.free(body);
         const json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{});
         const root = try object(json);
         const records = try object(try field(root, "files"));
@@ -1536,7 +1578,7 @@ pub const UploadSession = struct {
             plan.deinit(self.client.allocator);
         }
         if (self.global.index.global.coversFile(id)) return null;
-        return self.client.getPlan(id, null) catch |err| switch (err) {
+        return self.client.fetchPlan(id, null, .none) catch |err| switch (err) {
             error.OutOfMemory, error.SystemResources, error.Canceled => return err,
             else => null,
         };
@@ -1715,7 +1757,7 @@ const GlobalDedup = struct {
         errdefer client.allocator.free(target);
         return .{
             .target = target,
-            .request = try client.request(.GET, target, null, true, null, true),
+            .request = try client.request(target, null, true, null, true),
         };
     }
 
@@ -1755,7 +1797,7 @@ const GlobalDedup = struct {
         defer lookup.deinit();
         const req = &lookup.request;
         const sent = if (index == null) std.Io.Timestamp.now(self.io, .awake) else null;
-        var response = req.receiveHead(&.{}) catch |err| return readFailure(req, err);
+        var response = try Client.Transport.receive(req);
         if (response.head.status == .not_found) {
             if (sent) |time| {
                 const elapsed = time.untilNow(self.io, .awake);
@@ -1789,7 +1831,7 @@ fn validateShardUpload(
             '\n',
             .limited(max_line_size + 1),
         ) catch |err| switch (err) {
-            error.ReadFailed => return bodyFailure(response, error.InvalidResponse),
+            error.ReadFailed => return Client.Transport.bodyError(response.request, error.InvalidResponse),
             error.WriteFailed => return error.OutOfMemory,
             error.StreamTooLong => return error.ResponseTooLarge,
         };
@@ -1797,9 +1839,10 @@ fn validateShardUpload(
             byte != '\n'
         else |err| switch (err) {
             error.EndOfStream => true,
-            error.ReadFailed => return bodyFailure(response, error.InvalidResponse),
+            error.ReadFailed => return Client.Transport.bodyError(response.request, error.InvalidResponse),
         };
 
+        if (eof) try Client.Transport.checkBody(response);
         const frame = std.mem.trim(u8, line.written(), " \t\r");
         if (frame.len != 0) {
             const parsed = std.json.parseFromSlice(std.json.Value, allocator, frame, .{}) catch |err|
@@ -1890,71 +1933,110 @@ fn responsePrefix(
 }
 
 const ResponseStream = struct {
-    allocator: std.mem.Allocator,
-    request: std.http.Client.Request,
-    response: std.http.Client.Response,
-    limited: std.Io.Reader.Limited,
-    transfer_buffer: [16 * 1024]u8,
-    range_buffer: [16 * 1024]u8,
+    client: *Client,
+    url: []const u8,
+    range: ?recon.ByteRange,
+    verify_file: bool,
+    request: std.http.Client.Request = undefined,
+    body: *std.Io.Reader = undefined,
+    reader: std.Io.Reader = undefined,
+    retry: Client.Transport.Retry = .{},
+    offset: u64 = 0,
+    remaining: u64 = undefined,
+    failure: ?anyerror = null,
+    transfer_buffer: [16 * 1024]u8 = undefined,
+    range_buffer: [16 * 1024]u8 = undefined,
 
     fn open(client: *Client, item: stream.Request, verify_file: bool) !*std.Io.Reader {
-        const self = try client.allocator.create(ResponseStream);
-        errdefer client.allocator.destroy(self);
-        self.allocator = client.allocator;
-        self.request = try client.request(.GET, item.url, null, false, item.byte_range, true);
-        errdefer self.request.deinit();
-        self.response = self.request.receiveHead(&.{}) catch |err| return readFailure(
-            &self.request,
-            err,
-        );
-        const prefix = try responsePrefix(&self.response, item.byte_range, verify_file);
-        const body = self.response.reader(&self.transfer_buffer);
-        body.discardAll64(prefix.skip) catch |err| return self.responseError(err);
-        self.limited = .init(body, .limited64(prefix.remaining), &self.range_buffer);
-        return &self.limited.interface;
+        const a = client.allocator;
+        const self = try a.create(ResponseStream);
+        errdefer a.destroy(self);
+        self.* = .{
+            .client = client,
+            .url = try a.dupe(u8, item.url),
+            .range = item.byte_range,
+            .verify_file = verify_file,
+        };
+        errdefer a.free(self.url);
+        try self.start(null);
+        self.reader = .{ .vtable = &.{ .stream = read }, .buffer = &self.range_buffer, .seek = 0, .end = 0 };
+        return &self.reader;
     }
 
-    fn responseError(self: *ResponseStream, err: std.Io.Reader.Error) anyerror {
-        return switch (err) {
-            error.EndOfStream => error.InvalidResponse,
-            error.ReadFailed => self.bodyError(),
+    fn start(self: *ResponseStream, failure: ?anyerror) !void {
+        if (failure) |err| try self.retry.wait(self.client.http_client.io, err);
+        while (true) {
+            self.connect() catch |err| {
+                try self.retry.wait(self.client.http_client.io, err);
+                continue;
+            };
+            return;
+        }
+    }
+
+    fn connect(self: *ResponseStream) !void {
+        self.request = try self.client.request(self.url, null, false, self.range, true);
+        errdefer self.request.deinit();
+        var res = try Client.Transport.receive(&self.request);
+        try self.retry.status(&res);
+        const prefix = try responsePrefix(&res, self.range, self.verify_file);
+        self.body = res.reader(&self.transfer_buffer);
+        // Keep the original signed range. Skip exactly what this reader
+        // already delivered, including bytes buffered by its caller.
+        self.body.discardAll64(prefix.skip + self.offset) catch |err| switch (err) {
+            error.ReadFailed => return Client.Transport.bodyError(res.request, err),
+            error.EndOfStream => {
+                try Client.Transport.checkBody(&res);
+                return error.InvalidResponse;
+            },
         };
+        self.remaining = prefix.remaining - self.offset;
+    }
+
+    fn fromReader(reader: *std.Io.Reader) *ResponseStream {
+        return @alignCast(@fieldParentPtr("reader", reader));
+    }
+
+    fn read(reader: *std.Io.Reader, out: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self = fromReader(reader);
+        if (self.failure != null) return error.ReadFailed;
+        if (self.remaining == 0) return error.EndOfStream;
+        while (true) {
+            const n = self.body.stream(out, limit.min(.limited64(self.remaining))) catch |err| {
+                const cause: anyerror = switch (err) {
+                    error.WriteFailed => return error.WriteFailed,
+                    error.EndOfStream => if (self.request.reader.state == .body_remaining_content_length)
+                        error.HttpRequestTruncated
+                    else
+                        return error.EndOfStream,
+                    error.ReadFailed => Client.Transport.bodyError(&self.request, err),
+                };
+                if (self.request.connection) |conn| conn.closing = true;
+                self.request.deinit();
+                self.start(cause) catch |failure| {
+                    self.failure = failure;
+                    return error.ReadFailed;
+                };
+                continue;
+            };
+            self.offset += n;
+            self.remaining -= n;
+            return n;
+        }
     }
 
     fn readError(reader: *std.Io.Reader) ?anyerror {
-        const limited: *std.Io.Reader.Limited = @fieldParentPtr("interface", reader);
-        const self: *ResponseStream = @alignCast(@fieldParentPtr("limited", limited));
-        return self.bodyError();
-    }
-
-    fn bodyError(self: *ResponseStream) anyerror {
-        return bodyFailure(&self.response, error.ReadFailed);
+        return fromReader(reader).failure;
     }
 
     fn close(reader: *std.Io.Reader) void {
-        const limited: *std.Io.Reader.Limited = @fieldParentPtr("interface", reader);
-        const self: *ResponseStream = @alignCast(@fieldParentPtr("limited", limited));
-        self.request.deinit();
-        self.allocator.destroy(self);
+        const self = fromReader(reader);
+        if (self.failure == null) self.request.deinit();
+        const a = self.client.allocator;
+        a.free(self.url);
+        a.destroy(self);
     }
 };
-
-fn bodyFailure(response: *const std.http.Client.Response, fallback: anyerror) anyerror {
-    return readFailure(response.request, response.bodyErr() orelse fallback);
-}
-
-/// Recovers the error behind a reader's `ReadFailed` report
-fn readFailure(request: *std.http.Client.Request, fallback: anyerror) anyerror {
-    const connection = request.connection orelse return fallback;
-    return connection.stream_reader.err orelse fallback;
-}
-
-/// A failed write leaves a truncated request, so the connection must not be reused
-fn writeFailure(request: *std.http.Client.Request, fallback: anyerror) anyerror {
-    const connection = request.connection orelse return fallback;
-    connection.closing = true;
-    return connection.stream_writer.err orelse fallback;
-}
 
 fn statusError(status: std.http.Status) Error {
     return switch (status) {

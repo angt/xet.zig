@@ -792,7 +792,7 @@ test "UploadSession stops publishing after a flush loses a committed Xorb" {
     defer file.deinit();
     try file.write("beta");
     try std.testing.expectError(error.ServerError, file.finish());
-    try std.testing.expectEqual(@as(usize, 3), server.exchanges.items.len);
+    try std.testing.expectEqual(@as(usize, 5), server.exchanges.items.len);
 
     var rejected: xet.Client.UploadSession.File = undefined;
     try std.testing.expectError(error.OperationFailed, session.beginFile(&rejected));
@@ -1149,4 +1149,26 @@ fn reconstructCapturedHttp(
     });
     defer allocator.free(output);
     try std.testing.expectEqualSlices(u8, expected, output);
+}
+
+test "HTTP retry sends identical Xorb bytes after a lost response and a busy server" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const replies = [_]support.HttpResponse{
+        .{ .raw = "" }, .{ .status = .service_unavailable }, .{}, .{ .status = .forbidden },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    const hash = xet.hash.data("xorb");
+    try client.putXorb(hash, "xorb");
+    try std.testing.expectEqual(12, client.uploadedBytes());
+    try std.testing.expectError(error.Forbidden, client.putXorb(hash, "xorb"));
+    try server.finish();
+    for (server.exchanges.items) |item| {
+        try std.testing.expectEqualStrings(server.exchanges.items[0].target, item.target);
+        try std.testing.expectEqualStrings("xorb", item.body);
+    }
 }

@@ -54,6 +54,24 @@ reach the writer. For a local file, write to a temporary file and publish it
 only after the download and flush succeed. Range reads alone cannot verify
 the whole file.
 
+## HTTP failures
+
+Required plans, object reads and uploads retry transient network failures and
+HTTP 408, 429, 500, 502, 503 and 504 at most twice. Backoff starts at 250 ms
+and 1 s with up to 25% jitter. A numeric `Retry-After` can extend either wait
+to 60 s. Longer waits and HTTP dates return the error to the caller.
+V2 shard errors marked `retryable` share this budget. Optional deduplication
+probes and old plans fall back immediately on failure.
+
+A resumed read repeats the signed request and discards the prefix already
+delivered. The caller still needs to discard partial output on final failure.
+
+Set `client.transport.timeout_ms` before sharing the client. The default is
+60 seconds for connection setup and each socket read. Uploads check for
+progress every interval in 1 MiB increments. A stalled upload can take up to
+two intervals to stop. Deadlines require a runtime with concurrent tasks and
+cancelable network I/O. Set the value to zero to disable them.
+
 ## Design
 
 | Type                | Role                                                              |

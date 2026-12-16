@@ -241,6 +241,10 @@ pub const MemoryStore = struct {
 
 /// One canned response of the loopback server
 pub const HttpResponse = struct {
+    /// Send these wire bytes verbatim, e.g. for an interrupted response.
+    raw: ?[]const u8 = null,
+    /// Keep the connection open after sending a partial response.
+    stall_ms: u32 = 0,
     /// Status the server answers with
     status: std.http.Status = .ok,
     /// Response body
@@ -297,6 +301,12 @@ fn cancelOneOperation(
 const cancel_vtable: std.Io.VTable = cancel: {
     var vtable = std.testing.io.vtable.*;
     vtable.operate = cancelOneOperation;
+    // Drive timed socket reads through the instrumented operate callback.
+    vtable.batchAwaitConcurrent = struct {
+        fn unavailable(_: ?*anyopaque, _: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+            return error.ConcurrencyUnavailable;
+        }
+    }.unavailable;
     break :cancel vtable;
 };
 
@@ -549,6 +559,12 @@ pub const Loopback = struct {
         };
         self.exchange_mutex.unlock(self.io);
         owned = false;
+        if (response.raw) |raw| {
+            try writer.interface.writeAll(raw);
+            try writer.interface.flush();
+            if (response.stall_ms != 0) try std.Io.sleep(self.io, .fromMilliseconds(response.stall_ms), .awake);
+            return false;
+        }
         var headers: [2]std.http.Header = undefined;
         var header_count: usize = 0;
         if (response.content_range) |value| {

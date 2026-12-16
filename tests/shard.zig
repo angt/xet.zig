@@ -376,13 +376,14 @@ fn expectShardUploadError(response_body: []const u8, expected: anyerror) !void {
     try std.testing.expectEqual(@as(usize, 1), server.exchanges.items.len);
 }
 
-test "V2 shard upload retries an explicit transient error with identical bytes" {
+test "V2 shard upload shares its retry budget across transport and frame errors" {
     const allocator = std.testing.allocator;
     const responses = [_]support.HttpResponse{
         .{ .body =
         \\{"type":"validating","verified":1,"total":2}
         \\{"type":"error","message":"try again","retryable":true}
         },
+        .{ .status = .bad_gateway },
         .{ .body = support.result_json },
     };
     var server = try support.Loopback.init(allocator, std.testing.io, &responses);
@@ -392,7 +393,7 @@ test "V2 shard upload retries an explicit transient error with identical bytes" 
     defer client.deinit();
     try client.putShard("shard");
     try server.finish();
-    try std.testing.expectEqual(2, server.exchanges.items.len);
+    try std.testing.expectEqual(3, server.exchanges.items.len);
     for (server.exchanges.items) |exchange| {
         try std.testing.expectEqualStrings("/v2/shards", exchange.target);
         try std.testing.expectEqualStrings("shard", exchange.body);

@@ -1010,7 +1010,7 @@ test "a GET-only reconstruction endpoint is remembered across batches" {
     , .{xet.hash.toHex(xet.hash.zero)});
     defer a.free(body);
     const replies = [_]support.HttpResponse{
-        .{ .status = .method_not_allowed }, .{ .body = body }, .{ .body = body },
+        .{ .status = .bad_gateway }, .{ .status = .method_not_allowed }, .{ .body = body }, .{ .body = body },
     };
     var server = try support.Loopback.init(a, io, &replies);
     defer server.deinit();
@@ -1023,11 +1023,13 @@ test "a GET-only reconstruction endpoint is remembered across batches" {
     try client.downloadMany(&outputs);
     try server.finish();
     const req = server.exchanges.items;
-    try std.testing.expectEqual(3, req.len);
+    try std.testing.expectEqual(4, req.len);
     try std.testing.expectEqualStrings("/v1/reconstructions", req[0].target);
-    try std.testing.expect(std.mem.startsWith(u8, req[1].target, "/v1/reconstructions?file_id="));
-    try std.testing.expectEqualStrings(req[1].target, req[2].target);
-    try std.testing.expectEqualStrings(req[1].body, req[2].body);
+    try std.testing.expectEqualStrings(req[0].target, req[1].target);
+    try std.testing.expectEqualStrings(req[0].body, req[1].body);
+    try std.testing.expect(std.mem.startsWith(u8, req[2].target, "/v1/reconstructions?file_id="));
+    try std.testing.expectEqualStrings(req[2].target, req[3].target);
+    try std.testing.expectEqualStrings(req[2].body, req[3].body);
     try std.testing.expectEqual(0, client.uploadedBytes());
 }
 
@@ -1642,4 +1644,114 @@ test "uncached readRanges fetches each interleaved Xorb range once per read" {
         try std.testing.expectEqualStrings("bytes=0-10", server.exchanges.items[i + 1].range.?);
         try std.testing.expectEqualStrings("bytes=11-21", server.exchanges.items[i + 2].range.?);
     }
+}
+
+test "HTTP retry recovers an interrupted plan and resumes the original signed range" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const replies = [_]support.HttpResponse{
+        .{ .raw = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{" },
+        .{ .body = "{\"terms\":[],\"xorbs\":{}}" },
+        .{ .status = .too_many_requests },
+        .{ .raw = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-8/9\r\nContent-Length: 6\r\n\r\nabc" },
+        .{ .body = "000abcdef" },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var plan = try client.getPlan(xet.hash.data("file"), null);
+    defer plan.deinit(a);
+    const op = client.opener();
+    const reader = try op.open(.{ .hash = xet.hash.zero, .url = server.origin, .byte_range = .{ .start = 3, .end = 8 } });
+    defer op.close(reader);
+    var bytes: [6]u8 = undefined;
+    try reader.readSliceAll(&bytes);
+    try std.testing.expectEqualStrings("abcdef", &bytes);
+    try std.testing.expectError(error.EndOfStream, reader.takeByte());
+    try server.finish();
+    for (server.exchanges.items[2..]) |item| try std.testing.expectEqualStrings("bytes=3-8", item.range.?);
+}
+
+test "HTTP retry times out a stalled response and respects a long Retry-After" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const replies = [_]support.HttpResponse{
+        .{ .raw = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\na", .stall_ms = 200 },
+        .{ .raw = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n" },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.transport.timeout_ms = 100;
+    const op = client.opener();
+    const reader = try op.open(.{ .hash = xet.hash.zero, .url = server.origin, .byte_range = null });
+    defer op.close(reader);
+    try std.testing.expectEqual('a', try reader.takeByte());
+    try std.testing.expectError(error.ReadFailed, reader.takeByte());
+    try std.testing.expectEqual(error.RateLimited, op.readError(reader, error.ReadFailed));
+    try server.finish();
+}
+
+test "HTTP retry distinguishes interrupted compression from malformed content" {
+    const a = std.testing.allocator;
+    const gzip = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 42\r\n\r\n";
+    const prefix = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x03\xab\x56";
+    const replies = [_]support.HttpResponse{
+        .{ .raw = gzip ++ "invalid gzip header" },
+        .{ .body = prefix, .content_encoding = "gzip" },
+        .{ .raw = gzip ++ prefix },
+        .{ .raw = "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: 31\r\n\r\n\x78\x9c\xab\x56" },
+        .{ .body = "{\"terms\":[],\"xorbs\":{}}" },
+    };
+    var server = try support.Loopback.init(a, std.testing.io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    try std.testing.expectError(error.ReadFailed, client.getPlan(xet.hash.zero, null));
+    try std.testing.expectError(error.ReadFailed, client.getPlan(xet.hash.zero, null));
+    var plan = try client.getPlan(xet.hash.zero, null);
+    defer plan.deinit(a);
+    try server.finish();
+    try std.testing.expectEqual(replies.len, server.exchanges.items.len);
+}
+
+test "HTTP retry respects an HTTP-date Retry-After" {
+    const a = std.testing.allocator;
+    const replies = [_]support.HttpResponse{
+        .{ .raw = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: Thu, 01 Jan 2099 00:00:00 GMT\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" },
+        .{ .status = .forbidden },
+    };
+    var server = try support.Loopback.init(a, std.testing.io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, std.testing.io, server.origin, "");
+    defer client.deinit();
+    try std.testing.expectError(error.RateLimited, client.getPlan(xet.hash.zero, null));
+    try std.testing.expectError(error.Forbidden, client.getPlan(xet.hash.zero, null));
+    try server.finish();
+}
+
+test "HTTP send bounds a stalled connect unless timeouts are disabled" {
+    const Ip = std.Io.net.IpAddress;
+    var vtable = std.testing.io.vtable.*;
+    vtable.netConnectIp = struct {
+        fn connect(_: ?*anyopaque, _: *const Ip, _: Ip.ConnectOptions) Ip.ConnectError!std.Io.net.Socket {
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(200), .awake);
+            return error.ConnectionRefused;
+        }
+    }.connect;
+    const io: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    var http: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer http.deinit();
+    var t: xet.Client.Transport = .{ .io = io, .timeout_ms = 25 };
+    const uri = try std.Uri.parse("http://127.0.0.1/");
+    const opts: std.http.Client.RequestOptions = .{ .redirect_behavior = .unhandled };
+    try std.testing.expectError(error.ConnectionTimedOut, t.send(&http, .GET, uri, opts, null));
+    t.timeout_ms = 0;
+    try std.testing.expectError(error.ConnectionRefused, t.send(&http, .GET, uri, opts, null));
 }
