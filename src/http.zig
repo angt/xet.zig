@@ -3203,7 +3203,7 @@ test "indexed upload publishes the verified tail after a prepend" {
     }, try info.segment(1));
 }
 
-test "rewrite probing keeps one plan and streams only after both alignments miss" {
+test "rewrite probing replaces a skipped plan and streams only after both alignments miss" {
     const support = @import("test_support");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -3217,7 +3217,7 @@ test "rewrite probing keeps one plan and streams only after both alignments miss
     , .{ h, n + 1, h, constants.max_xorb_size, h, size });
     defer a.free(body);
     const replies = [_]support.HttpResponse{
-        .{ .status = .not_found }, .{ .body = body }, .{}, .{ .body = support.result_json },
+        .{ .status = .not_found }, .{ .body = body }, .{ .body = body }, .{}, .{ .body = support.result_json },
     };
     var server = try support.Loopback.init(a, io, &replies);
     defer server.deinit();
@@ -3233,13 +3233,17 @@ test "rewrite probing keeps one plan and streams only after both alignments miss
     defer file.close(io);
     const base = hashing.data("base");
     try file.setLength(io, size - 1);
-    try std.testing.expect(try session.tryStream(file, size - 1, base) == null);
-    try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+    // The caller can skip addIndexed when the scan finds a known file.
+    for ([_]hashing.Hash{ hashing.data("skipped"), base }) |id| {
+        try std.testing.expect(try session.tryStream(file, size - 1, id) == null);
+        try std.testing.expectEqual(id, session.pending_base.?.file_hash.?);
+        try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+    }
     try file.setLength(io, size);
     const result = (try session.tryStream(file, size, base)).?;
     try session.finish();
     try server.finish();
-    try std.testing.expectEqual(4, server.exchanges.items.len);
+    try std.testing.expectEqual(5, server.exchanges.items.len);
     const bytes = try a.alloc(u8, n);
     defer a.free(bytes);
     @memset(bytes, 0);
