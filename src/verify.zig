@@ -100,7 +100,9 @@ pub const Verifier = struct {
         }
     }
 
-    fn addNode(self: *Verifier, node: hashing.Node) !void {
+    /// Accept a verified chunk at a known canonical boundary.
+    pub fn addNode(self: *Verifier, node: hashing.Node) !void {
+        std.debug.assert(self.chunker.pending.items.len == 0 or self.chunker.returned_pending);
         try self.nodes.add(node);
         if (self.chunks) |list| try list.append(self.allocator, node);
     }

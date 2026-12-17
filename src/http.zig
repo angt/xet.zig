@@ -56,7 +56,8 @@ pub const Client = struct {
         /// cache.
         strategy: ?chunker.Strategy = null,
         /// Appends whole-file chunks in order with the client allocator. Discard new
-        /// entries on error. Incompatible with `range`.
+        /// entries on error. Incompatible with `range`. For parallel positional
+        /// writes with chunk capture, use a readable output file.
         chunks: ?*std.ArrayList(hashing.Node) = null,
         /// Maximum concurrent reconstruction terms. One selects serial processing.
         /// Whole-file prefetch scales down for large terms and fast plan requests.
@@ -443,7 +444,7 @@ pub const Client = struct {
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
         if (file) |out| {
-            if (opts.range == null and opts.strategy == null and opts.chunks == null) {
+            if (opts.range == null and opts.strategy == null) {
                 const io = self.http_client.io;
                 if (try concurrent.writeFile(
                     self.allocator,
@@ -454,6 +455,7 @@ pub const Client = struct {
                     out,
                     opts.window,
                     local,
+                    opts.chunks,
                 )) |n| return n;
             }
         }

@@ -471,6 +471,7 @@ pub fn writeFile(
     out: *std.Io.File.Writer,
     window: usize,
     local: ?Local,
+    chunks: ?*std.ArrayList(hashing.Node),
 ) !?u64 {
     const terms = plan.terms;
     if (window < 4 or out.mode != .positional or out.interface.end != 0) return null;
@@ -485,7 +486,8 @@ pub fn writeFile(
         }
     }
     if (!try canOverwrite(out)) return null;
-    return writeIndependent(a, io, compute, plan, opener, out, window, local);
+    if (chunks) |list| return writeIndependent(a, io, compute, plan, opener, out, window, local, list);
+    return writeIndependent(a, io, compute, plan, opener, out, window, local, null);
 }
 
 fn writeIndependent(
@@ -497,7 +499,10 @@ fn writeIndependent(
     out: *std.Io.File.Writer,
     window: usize,
     local: ?Local,
+    chunks: anytype,
 ) !?u64 {
+    // Specialize once per file. The ordinary path needs only a Merkle accumulator.
+    const capture = @TypeOf(chunks) != @TypeOf(null);
     const id = plan.file_hash orelse return null;
     const terms = plan.terms;
     var locator = recon.Locator.init(a, plan.locations);
@@ -520,7 +525,21 @@ fn writeIndependent(
             return null;
     }
 
-    var file_hash: hashing.Aggregator = .{};
+    if (capture) {
+        // Keep write-only files on the ordered path before issuing any GETs.
+        var byte: [1]u8 = undefined;
+        _ = out.file.readPositionalAll(out.io, &byte, out.pos) catch |err| switch (err) {
+            error.Canceled, error.SystemResources => return err,
+            else => return null,
+        };
+    }
+    const saved = if (capture) chunks.items.len else 0;
+    errdefer if (capture) chunks.shrinkRetainingCapacity(saved);
+    var file_hash = if (capture)
+        Capture{ .out = out, .verifier = .{ .allocator = a, .chunks = chunks } }
+    else
+        hashing.Aggregator{};
+    defer if (capture) file_hash.deinit();
     var pos = out.pos;
     const max_workers = 8;
     var nodes: [max_workers]std.ArrayList(hashing.Node) = @splat(.empty);
@@ -546,16 +565,59 @@ fn writeIndependent(
         for (0..count) |_| {
             if (!try (try jobs.await()).done) aligned = false;
         }
-        if (!aligned) return null;
-        for (nodes[0..count]) |list| {
-            for (list.items) |node| try file_hash.add(node);
+        if (capture) {
+            for (nodes[0..count], terms[start..][0..count]) |list, term|
+                try file_hash.merge(term.unpacked_length, list.items);
+        } else {
+            if (!aligned) return null;
+            for (nodes[0..count]) |list| {
+                for (list.items) |node| try file_hash.add(node);
+            }
         }
         start += count;
     }
-    if (!hashing.eql(try file_hash.fileHash(), id)) return error.HashMismatch;
+    if (capture) {
+        try file_hash.verifier.finish(id);
+    } else if (!hashing.eql(try file_hash.fileHash(), id)) return error.HashMismatch;
     out.pos = pos;
     return length;
 }
+
+const Capture = struct {
+    out: *std.Io.File.Writer,
+    verifier: verify.Verifier,
+    pos: u64 = 0,
+    buf: []u8 = &.{},
+
+    fn deinit(c: *Capture) void {
+        c.verifier.allocator.free(c.buf);
+        c.verifier.deinit();
+    }
+
+    fn merge(c: *Capture, len: u32, nodes: []const hashing.Node) !void {
+        const end = c.pos + len;
+        for (nodes) |node| {
+            if (node.size > end - c.pos) return error.SizeMismatch;
+            // Only complete chunks count towards nodes.size. After a split,
+            // resume using worker hashes at the first shared boundary.
+            if (c.verifier.nodes.size == c.pos) {
+                try c.verifier.addNode(node);
+                c.pos += node.size;
+            } else try c.read(node.size);
+        }
+        if (c.pos < end) try c.read(end - c.pos);
+    }
+
+    fn read(c: *Capture, len: u64) !void {
+        // Workers leave at most one unfinished chunk per term.
+        if (len > constants.max_chunk_size) return error.SizeMismatch;
+        if (c.buf.len == 0) c.buf = try c.verifier.allocator.alloc(u8, constants.max_chunk_size);
+        const buf = c.buf[0..@intCast(len)];
+        if (try c.out.file.readPositionalAll(c.out.io, buf, c.out.pos + c.pos) != buf.len) return error.SizeMismatch;
+        try c.verifier.update(buf);
+        c.pos += len;
+    }
+};
 
 fn readBase(file: std.Io.File, io: std.Io, bytes: []u8, offset: u64) !void {
     const n = file.readPositionalAll(io, bytes, offset) catch |err| switch (err) {
@@ -2889,8 +2951,13 @@ test "positional downloads verify in order, keep the prefix and retry split chun
     defer file.close(io);
     var out = file.writer(io, &.{});
     try out.interface.writeAll("prefix");
-    const written = try writeIndependent(a, io, io, &plan, opener, &out, 2, null);
+    var captured: std.ArrayList(hashing.Node) = .empty;
+    defer captured.deinit(a);
+    try captured.append(a, nodes[2]);
+    const written = try writeIndependent(a, io, io, &plan, opener, &out, 2, null, &captured);
     try std.testing.expectEqual(bytes.len, written.?);
+    try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
+    captured.shrinkRetainingCapacity(1);
     try std.testing.expectEqual(6 + bytes.len, out.logicalPos());
     const result = try a.alloc(u8, 6 + bytes.len);
     defer a.free(result);
@@ -2905,7 +2972,9 @@ test "positional downloads verify in order, keep the prefix and retry split chun
     const base: Local = .{ .file = old, .offsets = &.{ null, size, null } };
     locs[1].url = "0";
     try out.seekTo(6);
-    try std.testing.expectEqual(bytes.len, (try writeFile(a, io, io, &plan, opener, &out, 4, base)).?);
+    try std.testing.expectEqual(bytes.len, (try writeFile(a, io, io, &plan, opener, &out, 4, base, &captured)).?);
+    try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
+    captured.shrinkRetainingCapacity(1);
     if (@import("builtin").os.tag == .linux) {
         const linux = std.os.linux;
         var fds: [2]std.posix.fd_t = undefined;
@@ -2914,23 +2983,108 @@ test "positional downloads verify in order, keep the prefix and retry split chun
         defer _ = linux.close(fds[1]);
         const pipe: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
         var writer = pipe.writer(io, &.{});
-        try std.testing.expectEqual(null, try writeFile(a, io, io, &plan, opener, &writer, 4, base));
+        try std.testing.expectEqual(null, try writeFile(a, io, io, &plan, opener, &writer, 4, base, null));
     }
     try old.writePositionalAll(io, "x", size + 7);
     try out.seekTo(6);
-    try std.testing.expectError(error.HashMismatch, writeFile(a, io, io, &plan, opener, &out, 4, base));
+    try std.testing.expectError(error.HashMismatch, writeFile(a, io, io, &plan, opener, &out, 4, base, &captured));
     try old.setLength(io, 2 * size - 1);
-    try std.testing.expectError(error.InvalidBase, writeFile(a, io, io, &plan, opener, &out, 4, base));
+    try std.testing.expectError(error.InvalidBase, writeFile(a, io, io, &plan, opener, &out, 4, base, &captured));
     try std.testing.expectEqual(6, out.pos);
 
     locs[1].url = "1";
     plan.file_hash = hashing.zero;
     try std.testing.expectError(
         error.HashMismatch,
-        writeIndependent(a, io, io, &plan, opener, &out, 2, null),
+        writeIndependent(a, io, io, &plan, opener, &out, 2, null, &captured),
     );
     try std.testing.expectEqual(6, out.pos);
-    std.mem.swap(recon.Term, &terms[0], &terms[2]);
-    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &out, 2, null));
+    try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
+    // Moving the short run of twos before the full run preserves the
+    // file but splits a canonical chunk across two worker windows.
+    std.mem.swap(recon.Term, &terms[1], &terms[2]);
+    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &out, 1, null, null));
+    try std.testing.expectError(error.HashMismatch, writeIndependent(a, io, io, &plan, opener, &out, 1, null, &captured));
+    try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
     try std.testing.expectEqual(6, out.pos);
+    plan.file_hash = try hashing.file(a, &nodes);
+    try std.testing.expectEqual(bytes.len, (try writeIndependent(a, io, io, &plan, opener, &out, 1, null, &captured)).?);
+    try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
+    try std.testing.expectEqual(6 + bytes.len, out.pos);
+    try std.testing.expectEqual(result.len, try file.readPositionalAll(io, result, 0));
+    try std.testing.expectEqualSlices(u8, bytes, result[6..]);
+
+    const wo = try tmp.dir.createFile(io, "write-only", .{});
+    defer wo.close(io);
+    var write_only = wo.writer(io, &.{});
+    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &write_only, 1, null, &captured));
+    try std.testing.expectEqual(0, (try wo.stat(io)).size);
+    try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
+}
+
+test "capture spans short terms and resynchronizes with worker chunks" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "output", .{ .read = true });
+    defer file.close(io);
+
+    const data = try a.alloc(u8, 8 * constants.max_chunk_size + 7);
+    defer a.free(data);
+    var random = std.Random.DefaultPrng.init(2827);
+    random.random().bytes(data);
+    var out = file.writer(io, &.{});
+    try out.seekTo(5);
+    const canonical = try chunker.chunkBuffer(a, data);
+    defer a.free(canonical);
+    var expected: hashing.Aggregator = .{};
+    for (canonical) |chunk| try expected.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+    const id = try expected.fileHash();
+
+    // The first worker cut after 8191 coincides with the first canonical cut.
+    // Leave the rest unreadable so rereading any subsequent node fails.
+    // The second layout splits the final chunk three bytes before EOF.
+    const Case = struct { ends: []const usize, readable: usize };
+    for ([_]Case{
+        .{ .ends = &.{ 1, 7, 64, 8191, data.len }, .readable = canonical[0].data.len },
+        .{ .ends = &.{ 1, 7, 64, 8191, data.len / 2, data.len - 3, data.len }, .readable = data.len },
+    }) |case| {
+        try file.writePositionalAll(io, data[0..case.readable], 5);
+        var chunks: std.ArrayList(hashing.Node) = .empty;
+        defer chunks.deinit(a);
+        var c: Capture = .{ .out = &out, .verifier = .{ .allocator = a, .chunks = &chunks } };
+        defer c.deinit();
+        var start: usize = 0;
+        for (case.ends) |end| {
+            var local = verify.Verifier.initWith(a, null, null);
+            defer local.deinit();
+            var nodes: std.ArrayList(hashing.Node) = .empty;
+            defer nodes.deinit(a);
+            local.chunks = &nodes;
+            try local.update(data[start..end]);
+            if (end == data.len) {
+                const tail = (try local.chunker.finish(a)).chunk.?;
+                try nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
+            }
+            try c.merge(@intCast(end - start), nodes.items);
+            start = end;
+        }
+        try c.verifier.finish(id);
+        try std.testing.expectEqual(canonical.len, chunks.items.len);
+        for (chunks.items, canonical) |node, chunk| {
+            try std.testing.expectEqual(chunk.hash, node.hash);
+            try std.testing.expectEqual(chunk.data.len, node.size);
+        }
+    }
+}
+
+test "capture rejects inconsistent worker lengths before reading" {
+    var out = std.Io.File.stdout().writer(.failing, &.{});
+    var c: Capture = .{ .out = &out, .verifier = .{ .allocator = std.testing.failing_allocator } };
+    defer c.deinit();
+    try std.testing.expectError(error.SizeMismatch, c.merge(constants.max_chunk_size + 1, &.{}));
+    try std.testing.expectError(error.SizeMismatch, c.merge(1, &.{.{ .hash = hashing.zero, .size = 2 }}));
+    try std.testing.expectEqual(0, c.pos);
+    try std.testing.expectEqual(0, c.buf.len);
 }
