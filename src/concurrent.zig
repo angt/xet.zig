@@ -459,9 +459,8 @@ pub fn canOverwrite(out: *std.Io.File.Writer) !bool {
     return true;
 }
 
-/// Write independent large terms at their final offsets, retaining only their
-/// canonical chunk hashes. Null leaves the writer position unchanged so the
-/// ordered path can overwrite speculative writes if a chunk spans two terms.
+/// Write independent large terms at their final offsets. A null result
+/// selects the ordered reader before any term has been requested.
 pub fn writeFile(
     a: std.mem.Allocator,
     io: std.Io,
@@ -486,8 +485,7 @@ pub fn writeFile(
         }
     }
     if (!try canOverwrite(out)) return null;
-    if (chunks) |list| return writeIndependent(a, io, compute, plan, opener, out, window, local, list);
-    return writeIndependent(a, io, compute, plan, opener, out, window, local, null);
+    return writeIndependent(a, io, compute, plan, opener, out, window, local, chunks);
 }
 
 fn writeIndependent(
@@ -499,10 +497,8 @@ fn writeIndependent(
     out: *std.Io.File.Writer,
     window: usize,
     local: ?Local,
-    chunks: anytype,
+    chunks: ?*std.ArrayList(hashing.Node),
 ) !?u64 {
-    // Specialize once per file. The ordinary path needs only a Merkle accumulator.
-    const capture = @TypeOf(chunks) != @TypeOf(null);
     const id = plan.file_hash orelse return null;
     const terms = plan.terms;
     var locator = recon.Locator.init(a, plan.locations);
@@ -525,26 +521,24 @@ fn writeIndependent(
             return null;
     }
 
-    if (capture) {
-        // Keep write-only files on the ordered path before issuing any GETs.
-        var byte: [1]u8 = undefined;
-        _ = out.file.readPositionalAll(out.io, &byte, out.pos) catch |err| switch (err) {
-            error.Canceled, error.SystemResources => return err,
-            else => return null,
-        };
-    }
-    const saved = if (capture) chunks.items.len else 0;
-    errdefer if (capture) chunks.shrinkRetainingCapacity(saved);
-    var file_hash = if (capture)
-        Capture{ .out = out, .verifier = .{ .allocator = a, .chunks = chunks } }
-    else
-        hashing.Aggregator{};
-    defer if (capture) file_hash.deinit();
+    // A split may need readback. Fall back before fetching any terms.
+    var byte: [1]u8 = undefined;
+    _ = out.file.readPositionalAll(out.io, &byte, out.pos) catch |err| switch (err) {
+        error.Canceled, error.SystemResources => return err,
+        else => return null,
+    };
+    const saved = if (chunks) |list| list.items.len else 0;
+    errdefer if (chunks) |list| list.shrinkRetainingCapacity(saved);
+    var file_hash: FileHash = .{
+        .out = .{ .io = out.io, .file = out.file, .pos = out.pos },
+        .verifier = .{ .allocator = a, .chunks = chunks },
+    };
+    defer file_hash.deinit();
     var pos = out.pos;
     const max_workers = 8;
     var nodes: [max_workers]std.ArrayList(hashing.Node) = @splat(.empty);
     defer for (&nodes) |*list| list.deinit(a);
-    const Completion = union(enum) { done: anyerror!bool };
+    const Completion = union(enum) { done: anyerror!void };
     var slots: [max_workers]Completion = undefined;
     var jobs = std.Io.Select(Completion).init(io, &slots);
     defer jobs.cancelDiscard();
@@ -561,40 +555,28 @@ fn writeIndependent(
             jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
             pos += term.unpacked_length;
         }
-        var aligned = true;
-        for (0..count) |_| {
-            if (!try (try jobs.await()).done) aligned = false;
-        }
-        if (capture) {
-            for (nodes[0..count], terms[start..][0..count]) |list, term|
-                try file_hash.merge(term.unpacked_length, list.items);
-        } else {
-            if (!aligned) return null;
-            for (nodes[0..count]) |list| {
-                for (list.items) |node| try file_hash.add(node);
-            }
-        }
+        for (0..count) |_| try (try jobs.await()).done;
+        for (nodes[0..count], terms[start..][0..count]) |list, term|
+            try file_hash.merge(term.unpacked_length, list.items);
         start += count;
     }
-    if (capture) {
-        try file_hash.verifier.finish(id);
-    } else if (!hashing.eql(try file_hash.fileHash(), id)) return error.HashMismatch;
+    try file_hash.verifier.finish(id);
     out.pos = pos;
     return length;
 }
 
-const Capture = struct {
-    out: *std.Io.File.Writer,
+const FileHash = struct {
+    out: FileRange,
     verifier: verify.Verifier,
     pos: u64 = 0,
     buf: []u8 = &.{},
 
-    fn deinit(c: *Capture) void {
+    fn deinit(c: *FileHash) void {
         c.verifier.allocator.free(c.buf);
         c.verifier.deinit();
     }
 
-    fn merge(c: *Capture, len: u32, nodes: []const hashing.Node) !void {
+    fn merge(c: *FileHash, len: u32, nodes: []const hashing.Node) !void {
         const end = c.pos + len;
         for (nodes) |node| {
             if (node.size > end - c.pos) return error.SizeMismatch;
@@ -608,7 +590,7 @@ const Capture = struct {
         if (c.pos < end) try c.read(end - c.pos);
     }
 
-    fn read(c: *Capture, len: u64) !void {
+    fn read(c: *FileHash, len: u64) !void {
         // Workers leave at most one unfinished chunk per term.
         if (len > constants.max_chunk_size) return error.SizeMismatch;
         if (c.buf.len == 0) c.buf = try c.verifier.allocator.alloc(u8, constants.max_chunk_size);
@@ -648,7 +630,7 @@ fn writeRange(
     nodes: *std.ArrayList(hashing.Node),
     last: bool,
     base: ?FileRange,
-) !bool {
+) !void {
     var verifier = verify.Verifier.initWith(a, null, null);
     defer verifier.deinit();
     verifier.chunks = nodes;
@@ -674,11 +656,11 @@ fn writeRange(
         defer opener.close(source);
         try streamFrames(a, compute, opener, term, loc, source, &sink, &verifier, null);
     }
-    if ((try verifier.chunker.finish(a)).chunk) |tail| {
-        if (!last) return false;
-        try nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
+    // Only EOF can turn a partial chunk into a complete node.
+    if (last) {
+        if ((try verifier.chunker.finish(a)).chunk) |tail|
+            try nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
     }
-    return true;
 }
 
 /// Decodes into the destination when it fits, otherwise alternates two group buffers.
@@ -2888,14 +2870,16 @@ test "shared compressed ranges clip partial replies, check custom chunks and reu
     }
 }
 
-test "positional downloads verify in order, keep the prefix and retry split chunks" {
+test "positional downloads verify split chunks across windows and keep the prefix" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const Source = struct {
         frames: [3][]const u8 = @splat(&.{}),
+        opens: std.atomic.Value(usize) = .init(0),
 
         fn open(raw: *anyopaque, req: stream.Request) !*std.Io.Reader {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.opens.fetchAdd(1, .monotonic);
             const r = try std.testing.allocator.create(std.Io.Reader);
             r.* = .fixed(self.frames[req.url[0] - '0']);
             return r;
@@ -3003,11 +2987,16 @@ test "positional downloads verify in order, keep the prefix and retry split chun
     // Moving the short run of twos before the full run preserves the
     // file but splits a canonical chunk across two worker windows.
     std.mem.swap(recon.Term, &terms[1], &terms[2]);
-    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &out, 1, null, null));
+    try std.testing.expectError(error.HashMismatch, writeIndependent(a, io, io, &plan, opener, &out, 1, null, null));
     try std.testing.expectError(error.HashMismatch, writeIndependent(a, io, io, &plan, opener, &out, 1, null, &captured));
     try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
     try std.testing.expectEqual(6, out.pos);
     plan.file_hash = try hashing.file(a, &nodes);
+    src.opens.store(0, .monotonic);
+    try std.testing.expectEqual(bytes.len, (try writeIndependent(a, io, io, &plan, opener, &out, 1, null, null)).?);
+    try std.testing.expectEqual(terms.len, src.opens.load(.monotonic));
+    try std.testing.expectEqual(6 + bytes.len, out.pos);
+    try out.seekTo(6);
     try std.testing.expectEqual(bytes.len, (try writeIndependent(a, io, io, &plan, opener, &out, 1, null, &captured)).?);
     try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
     try std.testing.expectEqual(6 + bytes.len, out.pos);
@@ -3017,12 +3006,15 @@ test "positional downloads verify in order, keep the prefix and retry split chun
     const wo = try tmp.dir.createFile(io, "write-only", .{});
     defer wo.close(io);
     var write_only = wo.writer(io, &.{});
+    src.opens.store(0, .monotonic);
+    try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &write_only, 1, null, null));
     try std.testing.expectEqual(null, try writeIndependent(a, io, io, &plan, opener, &write_only, 1, null, &captured));
+    try std.testing.expectEqual(0, src.opens.load(.monotonic));
     try std.testing.expectEqual(0, (try wo.stat(io)).size);
     try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
 }
 
-test "capture spans short terms and resynchronizes with worker chunks" {
+test "positional verification spans short terms and resynchronizes with worker chunks" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3034,8 +3026,6 @@ test "capture spans short terms and resynchronizes with worker chunks" {
     defer a.free(data);
     var random = std.Random.DefaultPrng.init(2827);
     random.random().bytes(data);
-    var out = file.writer(io, &.{});
-    try out.seekTo(5);
     const canonical = try chunker.chunkBuffer(a, data);
     defer a.free(canonical);
     var expected: hashing.Aggregator = .{};
@@ -3053,7 +3043,10 @@ test "capture spans short terms and resynchronizes with worker chunks" {
         try file.writePositionalAll(io, data[0..case.readable], 5);
         var chunks: std.ArrayList(hashing.Node) = .empty;
         defer chunks.deinit(a);
-        var c: Capture = .{ .out = &out, .verifier = .{ .allocator = a, .chunks = &chunks } };
+        var c: FileHash = .{
+            .out = .{ .io = io, .file = file, .pos = 5 },
+            .verifier = .{ .allocator = a, .chunks = &chunks },
+        };
         defer c.deinit();
         var start: usize = 0;
         for (case.ends) |end| {
@@ -3079,9 +3072,11 @@ test "capture spans short terms and resynchronizes with worker chunks" {
     }
 }
 
-test "capture rejects inconsistent worker lengths before reading" {
-    var out = std.Io.File.stdout().writer(.failing, &.{});
-    var c: Capture = .{ .out = &out, .verifier = .{ .allocator = std.testing.failing_allocator } };
+test "positional verification rejects inconsistent worker lengths before reading" {
+    var c: FileHash = .{
+        .out = .{ .io = .failing, .file = .stdout(), .pos = 0 },
+        .verifier = .{ .allocator = std.testing.failing_allocator },
+    };
     defer c.deinit();
     try std.testing.expectError(error.SizeMismatch, c.merge(constants.max_chunk_size + 1, &.{}));
     try std.testing.expectError(error.SizeMismatch, c.merge(1, &.{.{ .hash = hashing.zero, .size = 2 }}));

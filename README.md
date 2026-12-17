@@ -172,7 +172,8 @@ of 64 MiB. Cache storage, transport buffers and verification use separate
 memory.
 
 `client.download` accepts a `*std.Io.Writer` or a `*std.Io.File.Writer`.
-Pass a seekable temporary file writer directly to enable positional writes.
+For parallel positional writes, open the temporary file with `.read = true`
+and pass its file writer directly.
 
 ```zig
 var writer = file.writer(io, &buffer);
@@ -182,9 +183,14 @@ try writer.interface.flush();
 
 On large whole files with independent terms, up to eight workers can write
 at separate offsets and verify chunks in parallel. Each worker uses 4 MiB
-of decode buffers. If a chunk crosses a term boundary, the ordered reader
-can fetch the data again. Flush the writer after success and discard the
-temporary file on failure.
+of decode buffers. If a chunk crosses a term boundary, the client reads
+back the affected bytes until chunk boundaries agree again. One 128 KiB
+scratch buffer is allocated on the first split. This works with or without
+`.chunks` and avoids fetching the file again.
+
+Write-only files use the ordered path from the first request.
+Keep the output exclusive to the download. Flush after success and
+discard the temporary file on failure.
 
 A download can reuse the same signed Xorb range at different positions in
 one file, even with no cache attached. This also applies to partial reads

@@ -56,8 +56,7 @@ pub const Client = struct {
         /// cache.
         strategy: ?chunker.Strategy = null,
         /// Appends whole-file chunks in order with the client allocator. Discard new
-        /// entries on error. Incompatible with `range`. For parallel positional
-        /// writes with chunk capture, use a readable output file.
+        /// entries on error. Incompatible with `range`.
         chunks: ?*std.ArrayList(hashing.Node) = null,
         /// Maximum concurrent reconstruction terms. One selects serial processing.
         /// Whole-file prefetch scales down for large terms and fast plan requests.
@@ -216,9 +215,9 @@ pub const Client = struct {
     }
 
     /// Downloads to a *std.Io.Writer or *std.Io.File.Writer and returns the byte count.
-    /// Pass a seekable file writer directly to allow concurrent positional writes.
-    /// Flush after success and discard partial output on error. Only complete files
-    /// are verified. A split canonical chunk may require an ordered retry.
+    /// Pass a readable, seekable file writer directly for concurrent positional
+    /// writes. Split chunks are verified from the output. Only complete files are
+    /// verified. Flush after success and discard partial output on error.
     pub fn download(
         self: *Client,
         id: hashing.Hash,
