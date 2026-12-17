@@ -216,7 +216,7 @@ pub const Client = struct {
     }
 
     /// Downloads to a *std.Io.Writer or *std.Io.File.Writer and returns the byte count.
-    /// Pass a readable, seekable file writer directly for concurrent positional
+    /// A readable, seekable file writer or its interface supports positional
     /// writes. Split chunks are verified from the output. Only complete files are
     /// verified. Flush after success and discard partial output on error.
     pub fn download(
@@ -225,18 +225,18 @@ pub const Client = struct {
         out: anytype,
         opts: DownloadOptions,
     ) !u64 {
-        return switch (@TypeOf(out)) {
-            *std.Io.Writer => self.downloadInto(id, out, null, opts, null),
-            *std.Io.File.Writer => self.downloadInto(id, &out.interface, out, opts, null),
+        const sink = switch (@TypeOf(out)) {
+            *std.Io.Writer => out,
+            *std.Io.File.Writer => &out.interface,
             else => @compileError("expected *std.Io.Writer or *std.Io.File.Writer"),
         };
+        return self.downloadInto(id, sink, opts, null);
     }
 
     fn downloadInto(
         self: *Client,
         id: hashing.Hash,
         sink: *std.Io.Writer,
-        file: ?*std.Io.File.Writer,
         opts: DownloadOptions,
         spare: ?*DownloadBatch.Budget,
     ) !u64 {
@@ -261,7 +261,7 @@ pub const Client = struct {
             defer self.allocator.free(offsets);
             const count = if (opts.chunks) |list| list.items.len else 0;
             const local: concurrent.Local = .{ .file = base.file, .offsets = offsets };
-            return self.downloadPlan(&plan, sink, file, effective, local) catch |err| switch (err) {
+            return self.downloadPlan(&plan, sink, effective, local) catch |err| switch (err) {
                 error.HashMismatch, error.InvalidBase => {
                     try mark.restore(sink);
                     if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
@@ -273,7 +273,7 @@ pub const Client = struct {
         if (start) |t| {
             if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
         }
-        return self.downloadPlan(&plan, sink, file, effective, null);
+        return self.downloadPlan(&plan, sink, effective, null);
     }
 
     fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
@@ -434,7 +434,6 @@ pub const Client = struct {
         self: *Client,
         plan: *const recon.Plan,
         sink: *std.Io.Writer,
-        file: ?*std.Io.File.Writer,
         opts: DownloadOptions,
         local: ?concurrent.Local,
     ) !u64 {
@@ -444,8 +443,8 @@ pub const Client = struct {
             }
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
-        if (file) |out| {
-            if (opts.range == null and opts.strategy == null) {
+        if (opts.range == null and opts.strategy == null) {
+            if (fileWriter(sink)) |out| {
                 const io = self.http_client.io;
                 if (try concurrent.writeFile(
                     self.allocator,
@@ -725,7 +724,7 @@ pub const Client = struct {
     }
 };
 
-// Batch outputs expose only the writer interface, including shared downloads.
+// File.Writer.drain recovers the same parent from the interface.
 fn fileWriter(w: *std.Io.Writer) ?*std.Io.File.Writer {
     if (w.vtable.drain != std.Io.File.Writer.drain) return null;
     return @alignCast(@fieldParentPtr("interface", w));
@@ -865,7 +864,7 @@ pub const DownloadBatch = struct {
     };
 
     fn downloadOne(client: *Client, out: Client.Output, spare: ?*Budget) !void {
-        _ = try client.downloadInto(out.id, out.writer, fileWriter(out.writer), .{
+        _ = try client.downloadInto(out.id, out.writer, .{
             .chunks = out.chunks,
             .base = out.base,
         }, spare);
@@ -1116,7 +1115,7 @@ pub const DownloadBatch = struct {
                     continue;
                 }
             }
-            _ = try client.downloadPlan(plan, f.out.writer, fileWriter(f.out.writer), opts, null);
+            _ = try client.downloadPlan(plan, f.out.writer, opts, null);
             i += 1;
         }
     }
@@ -1144,7 +1143,7 @@ pub const DownloadBatch = struct {
                 .chunks = capture,
             });
         } else {
-            _ = try client.downloadPlan(&first.plan, &sink, null, .{ .chunks = capture, .window = window }, null);
+            _ = try client.downloadPlan(&first.plan, &sink, .{ .chunks = capture, .window = window }, null);
         }
         for (files) |f| {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
@@ -3116,7 +3115,7 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
         target, target, remote, // fan
         target, remote, // a streaming child skips the old plan
     };
-    server.responses = &([_]support.HttpResponse{target} ++ round ++ round);
+    server.responses = &([_]support.HttpResponse{ target, target } ++ round ++ round);
     try server.start();
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
@@ -3126,9 +3125,9 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
     defer a.free(other_data);
     const result = try a.alloc(u8, data.len + 2);
     defer a.free(result);
-    {
-        // The entire file fits in the buffer. A positional batch writes it
-        // directly to disk, even before the caller flushes the writer.
+    for ([_]bool{ false, true }) |batch| {
+        // Both entry points write through the interface directly to disk
+        // even when the file fits in the unflushed buffer.
         try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = data });
         const old = try tmp.dir.openFile(io, "old", .{});
         defer old.close(io);
@@ -3136,7 +3135,11 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
         defer file.close(io);
         var out = file.writer(io, other_data);
         const base: Download.Base = .{ .file = old, .id = id };
-        try client.downloadMany(&.{.{ .id = id, .writer = &out.interface, .base = base }});
+        if (batch) {
+            try client.downloadMany(&.{.{ .id = id, .writer = &out.interface, .base = base }});
+        } else {
+            _ = try client.download(id, &out.interface, .{ .base = base });
+        }
         try std.testing.expectEqual(data.len, try file.readPositionalAll(io, result, 0));
         try std.testing.expectEqualSlices(u8, data, result[0..data.len]);
     }

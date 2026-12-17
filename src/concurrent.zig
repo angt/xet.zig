@@ -459,6 +459,8 @@ pub fn canOverwrite(out: *std.Io.File.Writer) !bool {
     return true;
 }
 
+const positional_workers = 8;
+
 /// Write independent large terms at their final offsets. A null result
 /// selects the ordered reader before any term has been requested.
 pub fn writeFile(
@@ -473,20 +475,28 @@ pub fn writeFile(
     chunks: ?*std.ArrayList(hashing.Node),
 ) !?u64 {
     const terms = plan.terms;
-    // Even two slots can stream large terms directly to their final offsets.
     if (window < 2 or out.mode != .positional or out.interface.end != 0) return null;
     if (local) |base| {
         if (base.offsets.len != terms.len) return error.InvalidOptions;
         if (terms.len < 2) return null;
-    } else {
-        // Small remote terms already have enough concurrency. Only the tail can be short.
-        if (terms.len < 4) return null;
-        for (terms[0 .. terms.len - 1]) |term| {
-            if (term.unpacked_length < constants.max_xorb_size / 2) return null;
-        }
-    }
+    } else if (!preferPositional(terms, window)) return null;
     if (!try canOverwrite(out)) return null;
     return writeIndependent(a, io, compute, plan, opener, out, window, local, chunks);
+}
+
+fn preferPositional(terms: []const recon.Term, window: usize) bool {
+    if (terms.len < 2) return false;
+    const wide = @min(window, terms.len) > positional_workers;
+    for (terms[0 .. terms.len - 1]) |term| {
+        // Keep large plans off the ordered path to bound decoded memory.
+        if (terms.len >= 4 and term.unpacked_length >= constants.max_xorb_size / 2) continue;
+        if (wide or term.unpacked_length < verify.parallel_threshold) return false;
+        // With only maximum-sized chunks and a tail, a split may force
+        // readback to EOF. Prefer verifying those bytes while still in memory.
+        const frames = term.range.end -| term.range.start;
+        if (frames <= @divCeil(term.unpacked_length, constants.max_chunk_size)) return false;
+    }
+    return true;
 }
 
 fn writeIndependent(
@@ -536,12 +546,11 @@ fn writeIndependent(
     };
     defer file_hash.deinit();
     var pos = out.pos;
-    const max_workers = 8;
-    const width = @min(window, max_workers);
-    var parts: [max_workers]Part = @splat(.{});
+    const width = @min(window, positional_workers);
+    var parts: [positional_workers]Part = @splat(.{});
     defer for (&parts) |*part| part.nodes.deinit(a);
     const Completion = union(enum) { done: anyerror!*Part };
-    var slots: [max_workers]Completion = undefined;
+    var slots: [positional_workers]Completion = undefined;
     var jobs = std.Io.Select(Completion).init(io, &slots);
     defer jobs.cancelDiscard();
 
@@ -2883,6 +2892,22 @@ test "shared compressed ranges clip partial replies, check custom chunks and reu
         sink.end = 0;
         try std.testing.expectError(error.SizeMismatch, consumeFile(a, std.testing.io, &plan, op, &sink, .{}));
     }
+}
+
+test "positional downloads cover ordinary Xorbs without narrowing wide prefetch" {
+    const size = constants.target_xorb_size;
+    const term: recon.Term = .{ .hash = hashing.zero, .unpacked_length = size, .range = .{ .start = 0, .end = 128 } };
+    var terms: [16]recon.Term = @splat(term);
+    try std.testing.expect(!preferPositional(terms[0..1], 8));
+    try std.testing.expect(preferPositional(terms[0..2], 8));
+    try std.testing.expect(preferPositional(&terms, 8));
+    try std.testing.expect(!preferPositional(&terms, 16));
+    terms[1].unpacked_length = 1;
+    try std.testing.expect(preferPositional(terms[0..2], 8));
+    try std.testing.expect(!preferPositional(&terms, 8));
+    terms[0].range.end = size / constants.max_chunk_size;
+    terms[0].unpacked_length -= 1;
+    try std.testing.expect(!preferPositional(terms[0..2], 8));
 }
 
 test "positional downloads verify split chunks across windows and keep the prefix" {

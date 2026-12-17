@@ -182,9 +182,9 @@ of 64 MiB. Cache storage, transport buffers and verification use separate
 memory.
 
 `client.download` accepts a `*std.Io.Writer` or a `*std.Io.File.Writer`.
-For parallel positional writes, open the temporary file with `.read = true`
-and pass its file writer directly. With `downloadMany` and
-`downloadManyConcurrent`, use `.writer = &writer.interface` for each file.
+Open the temporary file with `.read = true` for parallel positional writes.
+Both `&writer` and `&writer.interface` work for a single file. In a batch,
+use `.writer = &writer.interface` for each file.
 
 ```zig
 var writer = file.writer(io, &buffer);
@@ -193,9 +193,11 @@ try writer.interface.flush();
 ```
 
 With at least two slots, eligible large whole files can use up to eight
-workers to write at separate offsets. A slot is reused as soon as its
-chunk hashes have been merged in file order. Each remote worker uses
-4 MiB of decode buffers. If a chunk crosses a term boundary, the client reads
+workers to write at separate offsets. This includes files built from
+ordinary 8 MiB Xorbs. Smaller terms can stay on the ordered path to keep
+wider prefetch or avoid reading back long runs of maximum-sized chunks.
+A slot is reused once its hashes have been merged in file order. Each
+remote worker uses 4 MiB of decode buffers. For split chunks, Xet reads
 back the affected bytes until chunk boundaries agree again. One 128 KiB
 scratch buffer is allocated on the first split. This works with or without
 `.chunks` and avoids fetching the file again.
