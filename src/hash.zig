@@ -152,29 +152,37 @@ fn merge(nodes: []const Node) Node {
     return .{ .hash = internal(buffer[0..pos]), .size = total };
 }
 
+fn totalSize(nodes: []const Node) !u64 {
+    var size: u64 = 0;
+    for (nodes) |node| size = std.math.add(u64, size, node.size) catch return error.SizeOverflow;
+    return size;
+}
+
+// The destination can overlap the input when reducing a level in place.
+fn promote(nodes: []const Node, work: []Node) []Node {
+    var rest = nodes;
+    var parents: usize = 0;
+    while (rest.len > 0) {
+        const n = nextCut(rest);
+        work[parents] = merge(rest[0..n]);
+        rest = rest[n..];
+        parents += 1;
+    }
+    return work[0..parents];
+}
+
 /// Aggregates chunk nodes with Xet's content-defined Merkle tree
 pub fn aggregate(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     if (nodes.len == 0) return zero;
     if (nodes.len == 1) return nodes[0].hash;
 
-    var size: u64 = 0;
-    for (nodes) |node| size = std.math.add(u64, size, node.size) catch return error.SizeOverflow;
-    const capacity = (nodes.len - 1) / 3 + 1;
+    _ = try totalSize(nodes);
+    const capacity = @divCeil(nodes.len, 3);
     var local: [16]Node = undefined;
     const work = if (capacity <= local.len) local[0..capacity] else try allocator.alloc(Node, capacity);
     defer if (capacity > local.len) allocator.free(work);
     var level = nodes;
-    while (level.len > 1) {
-        var rest = level;
-        var parents: usize = 0;
-        while (rest.len > 0) {
-            const n = nextCut(rest);
-            work[parents] = merge(rest[0..n]);
-            rest = rest[n..];
-            parents += 1;
-        }
-        level = work[0..parents];
-    }
+    while (level.len > 1) level = promote(level, work);
     return work[0].hash;
 }
 
@@ -266,6 +274,158 @@ pub const Aggregator = struct {
         if (self.leaves == 0) return zero;
         const value = try self.root();
         return keyed(zero, &value);
+    }
+};
+
+/// A contiguous run of complete chunks. Keep the edges of each Merkle level
+/// until the adjacent chunks or the file boundaries are known. With no
+/// stable cuts (e.g. repeated hashes), a partial range can retain every node.
+pub const Subtree = struct {
+    /// Left edges from leaves to root, then right edges from root to leaves.
+    nodes: std.ArrayList(Node) = .empty,
+    /// Number of left and right nodes at each level, starting at the leaves.
+    levels: std.ArrayList([2]usize) = .empty,
+    bounds: Bounds,
+    size: u64,
+
+    pub const Bounds = struct {
+        at_start: bool = false,
+        at_end: bool = false,
+    };
+
+    /// The caller can release the chunks after this call. Set the flags only
+    /// for the first and last ranges of the entire file.
+    pub fn init(a: std.mem.Allocator, chunks: []const Node, bounds: Bounds) !Subtree {
+        return build(a, bounds, try totalSize(chunks), chunks, .{}, .{});
+    }
+
+    pub fn deinit(self: *Subtree, a: std.mem.Allocator) void {
+        self.nodes.deinit(a);
+        self.levels.deinit(a);
+        self.* = undefined;
+    }
+
+    /// Join adjacent ranges in file order without consuming either summary.
+    pub fn concat(self: *const Subtree, a: std.mem.Allocator, next: *const Subtree) !Subtree {
+        if (self.bounds.at_end or next.bounds.at_start) return error.InvalidRange;
+        const size = std.math.add(u64, self.size, next.size) catch return error.SizeOverflow;
+        const bounds = Bounds{ .at_start = self.bounds.at_start, .at_end = next.bounds.at_end };
+        return build(a, bounds, size, &.{}, self.cursor(), next.cursor());
+    }
+
+    /// Replace this range with the joined range. Both inputs survive an error.
+    pub fn append(self: *Subtree, a: std.mem.Allocator, next: *const Subtree) !void {
+        const joined = try self.concat(a, next);
+        self.deinit(a);
+        self.* = joined;
+    }
+
+    /// The unsalted Merkle root is available only for a complete range.
+    pub fn root(self: *const Subtree) ?Hash {
+        if (!self.bounds.at_start or !self.bounds.at_end) return null;
+        if (self.nodes.items.len == 0) return zero;
+        std.debug.assert(self.nodes.items.len == 1);
+        return self.nodes.items[0].hash;
+    }
+
+    pub fn fileHash(self: *const Subtree) ?Hash {
+        const value = self.root() orelse return null;
+        return if (self.nodes.items.len == 0) zero else keyed(zero, &value);
+    }
+
+    fn cursor(self: *const Subtree) Cursor {
+        return .{ .nodes = self.nodes.items, .levels = self.levels.items };
+    }
+
+    const Cursor = struct {
+        nodes: []const Node = &.{},
+        levels: []const [2]usize = &.{},
+
+        fn take(c: *Cursor, a: std.mem.Allocator, work: *std.ArrayList(Node), index: usize) !void {
+            if (c.levels.len == 0) return;
+            const left, const right = c.levels[0];
+            const dest = try work.addManyAt(a, index, left + right);
+            const end = c.nodes.len - right;
+            @memcpy(dest[0..left], c.nodes[0..left]);
+            @memcpy(dest[left..], c.nodes[end..]);
+            c.nodes = c.nodes[left..end];
+            c.levels = c.levels[1..];
+        }
+    };
+
+    fn build(
+        a: std.mem.Allocator,
+        bounds: Bounds,
+        size: u64,
+        chunks: []const Node,
+        first: Cursor,
+        second: Cursor,
+    ) !Subtree {
+        var tree: Subtree = .{ .bounds = bounds, .size = size };
+        errdefer tree.deinit(a);
+        var work: std.ArrayList(Node) = .empty;
+        defer work.deinit(a);
+        var left = first;
+        var right = second;
+        var level = chunks;
+        var middle: usize = 0;
+        while (true) {
+            // At a join, the parents just computed lie between the two ranges.
+            if (left.levels.len != 0 or right.levels.len != 0) {
+                try left.take(a, &work, 0);
+                try right.take(a, &work, work.items.len);
+                level = work.items;
+            }
+            const start, const end = interior(level, .{
+                .at_start = bounds.at_start and middle == 0,
+                .at_end = bounds.at_end and middle == tree.nodes.items.len,
+            });
+            const tail = level.len - end;
+            // A run with no stable cut has to keep all its leaves.
+            if (start == level.len and tree.levels.items.len == 0)
+                try tree.nodes.ensureTotalCapacityPrecise(a, start);
+            const edges = try tree.nodes.addManyAt(a, middle, start + tail);
+            @memcpy(edges[0..start], level[0..start]);
+            @memcpy(edges[start..], level[end..]);
+            middle += start;
+            try tree.levels.append(a, .{ start, tail });
+
+            // Only the first, borrowed level may need more space. Higher
+            // levels collapse in place, always writing behind the read cursor.
+            const stable = level[start..end];
+            try work.ensureTotalCapacityPrecise(a, @divCeil(stable.len, 3));
+            work.items = promote(stable, work.allocatedSlice());
+            if (work.items.len == 0 and left.levels.len == 0 and right.levels.len == 0) break;
+            level = work.items;
+        }
+        return tree;
+    }
+
+    fn interior(nodes: []const Node, bounds: Bounds) [2]usize {
+        const none = [2]usize{ nodes.len, nodes.len };
+        if (nodes.len <= 1) return none;
+        const start = if (bounds.at_start) 0 else stableCut(nodes, false) orelse return none;
+        const end = if (bounds.at_end) nodes.len else start + (stableCut(nodes[start..], true) orelse return none);
+        return .{ start, end };
+    }
+
+    // Three consecutive natural cuts with both gaps in 3...7 make the
+    // middle cut independent of the grouping beyond this edge.
+    fn stableCut(nodes: []const Node, comptime reverse: bool) ?usize {
+        var previous: ?usize = null;
+        var good_gap = false;
+        for (0..nodes.len) |i| {
+            const pos = if (reverse) nodes.len - 1 - i else i;
+            if (!naturalCut(nodes[pos].hash)) continue;
+            if (previous) |prev| {
+                const gap = if (reverse) prev - pos else pos - prev;
+                const good = gap >= 3 and gap <= 7;
+                if (good and good_gap) return prev + 1;
+                good_gap = good;
+            }
+            previous = pos;
+        }
+        return null;
     }
 };
 
@@ -427,4 +587,98 @@ test "finalizing a partial Merkle tree preserves the next content-defined cuts" 
         if (count < 12 or count % 97 == 0 or count == nodes.len)
             try std.testing.expectEqual(try aggregate(std.testing.allocator, nodes[0..count]), try tree.root());
     }
+}
+
+test "subtree joins preserve the file hash at every split" {
+    const a = std.testing.allocator;
+    var nodes: [129]Node = undefined;
+    for (&nodes, 0..) |*node, i| node.* = .{ .hash = data(&.{@intCast(i)}), .size = i + 1 };
+    const expected = try file(a, &nodes);
+    const raw = try aggregate(a, &nodes);
+    for (0..nodes.len + 1) |i| {
+        var l = try Subtree.init(a, nodes[0..i], .{ .at_start = true });
+        defer l.deinit(a);
+        var r = try Subtree.init(a, nodes[i..], .{ .at_end = true });
+        defer r.deinit(a);
+        try std.testing.expect(l.fileHash() == null and r.root() == null);
+        try l.append(a, &r);
+        try std.testing.expectEqual(raw, l.root().?);
+        try std.testing.expectEqual(expected, l.fileHash().?);
+    }
+}
+
+test "subtree composes interior ranges independently of the inputs" {
+    const a = std.testing.allocator;
+    const nodes = try a.alloc(Node, 4096);
+    defer a.free(nodes);
+    for (nodes, 0..) |*node, i| {
+        var id: [8]u8 = undefined;
+        std.mem.writeInt(u64, &id, i, .little);
+        node.* = .{ .hash = data(&id), .size = 65536 };
+    }
+    const expected = try file(a, nodes);
+    var head = try Subtree.init(a, nodes[0..17], .{ .at_start = true });
+    defer head.deinit(a);
+    {
+        var middle = try Subtree.init(a, nodes[17..2048], .{});
+        defer middle.deinit(a);
+        var next = try Subtree.init(a, nodes[2048..4000], .{});
+        defer next.deinit(a);
+        var joined = try middle.concat(a, &next);
+        defer joined.deinit(a);
+        try std.testing.expect(joined.nodes.items.len < 512);
+        try std.testing.expect(joined.root() == null);
+        try std.testing.expectEqual(middle.size + next.size, joined.size);
+        try head.append(a, &joined);
+    }
+    var end = try Subtree.init(a, nodes[4000..], .{ .at_end = true });
+    defer end.deinit(a);
+    @memset(nodes, undefined);
+    try head.append(a, &end);
+    try std.testing.expectEqual(expected, head.fileHash().?);
+}
+
+test "subtree distinguishes an empty file from an empty chunk and preserves invalid joins" {
+    const a = std.testing.allocator;
+    const both = Subtree.Bounds{ .at_start = true, .at_end = true };
+    var empty = try Subtree.init(a, &.{}, both);
+    defer empty.deinit(a);
+    try std.testing.expectEqual(zero, empty.fileHash().?);
+    var single = try Subtree.init(a, &.{.{ .hash = zero, .size = 0 }}, both);
+    defer single.deinit(a);
+    try std.testing.expectEqual(keyed(zero, &zero), single.fileHash().?);
+
+    const big = Node{ .hash = zero, .size = std.math.maxInt(u64) };
+    const one = Node{ .hash = zero, .size = 1 };
+    try std.testing.expectError(error.SizeOverflow, Subtree.init(a, &.{ big, one }, .{}));
+    var l = try Subtree.init(a, &.{big}, .{ .at_start = true });
+    defer l.deinit(a);
+    var r = try Subtree.init(a, &.{one}, .{ .at_end = true });
+    defer r.deinit(a);
+    try std.testing.expectError(error.InvalidRange, l.append(a, &empty));
+    try std.testing.expectError(error.InvalidRange, empty.append(a, &r));
+    try std.testing.expectError(error.SizeOverflow, l.append(a, &r));
+    try std.testing.expectEqualSlices(Node, &.{big}, l.nodes.items);
+    try std.testing.expectEqualSlices(Node, &.{one}, r.nodes.items);
+}
+
+test "subtree keeps both ranges on allocation failure" {
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const node = Node{ .hash = data("repeat"), .size = 6 };
+            const input: [32]Node = @splat(node);
+            var l = try Subtree.init(a, &input, .{ .at_start = true });
+            defer l.deinit(a);
+            var r = try Subtree.init(a, &input, .{ .at_end = true });
+            defer r.deinit(a);
+            l.append(a, &r) catch |err| {
+                try std.testing.expectEqualSlices(Node, &input, l.nodes.items);
+                try std.testing.expectEqualSlices(Node, &input, r.nodes.items);
+                return err;
+            };
+            const full: [64]Node = @splat(node);
+            try std.testing.expectEqual(try file(std.testing.allocator, &full), l.fileHash().?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

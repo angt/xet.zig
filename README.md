@@ -494,6 +494,30 @@ hit uses the supplied hashes without reading the corresponding local bytes.
 Keep the source stable and the input nodes separate from any output
 `.chunks` list. Reusing a stored run skips the optional whole-file SHA-256.
 
+## Combine chunk ranges
+
+Use `xet.hash.Aggregator` for one ordered stream. For independent ranges, keep
+a `Subtree` for each run of complete chunks. Mark only the actual file edges.
+The caller must supply adjacent ranges in file order. Re-chunk across an edit
+until the boundaries match before reusing a suffix.
+
+```zig
+const Subtree = xet.hash.Subtree;
+var left = try Subtree.init(gpa, prefix, .{ .at_start = true });
+defer left.deinit(gpa);
+var right = try Subtree.init(gpa, suffix, .{ .at_end = true });
+defer right.deinit(gpa);
+
+var joined = try left.concat(gpa, &right);
+defer joined.deinit(gpa);
+const id = joined.fileHash().?;
+```
+
+`concat` preserves both summaries. Use `try left.append(gpa, &right)` to
+replace the left one. Both `root()` and `fileHash()` return `null` until both
+file edges are known. With repeated hashes a range can retain all its nodes.
+Build in batches to limit temporary storage for large inputs.
+
 ## Write to a custom store
 
 Implement `xet.Store.put_fn` for Xorbs and shards. The object bytes are
