@@ -401,6 +401,9 @@ test "V2 shard upload shares its retry budget across transport and frame errors"
 }
 
 test "V2 shard upload reports a terminal server error" {
+    const level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = level;
     try expectShardUploadError(support.upload_error_frame, error.ShardUploadFailed);
 }
 
