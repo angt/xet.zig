@@ -11,6 +11,34 @@ pub const parallel_threshold = 4 * 1024 * 1024;
 /// Number of decoded frames verified in one group
 pub const frame_group = 16;
 
+/// A worker records complete chunks. Only the file verifier builds the tree.
+pub const Collector = struct {
+    allocator: std.mem.Allocator,
+    chunks: *std.ArrayList(hashing.Node),
+    chunker: chunker.Chunker = .init(),
+
+    pub fn deinit(self: *Collector) void {
+        self.chunker.deinit(self.allocator);
+    }
+
+    fn addNode(self: *Collector, node: hashing.Node) !void {
+        try self.chunks.append(self.allocator, node);
+    }
+
+    pub fn update(self: *Collector, io: ?std.Io, input: []const u8) !void {
+        if (io) |compute| return feedBatch(self, compute, input);
+        try feed(self, input, false);
+    }
+
+    pub fn updateFrames(self: *Collector, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
+        return feedFrames(self, io, input, ends);
+    }
+
+    pub fn finish(self: *Collector) !void {
+        try feed(self, &.{}, true);
+    }
+};
+
 /// Feed bytes through `update` to hash them, or through the writer to forward them as
 /// well. Call `finish` to compare the resulting ID.
 pub const Verifier = struct {
@@ -86,18 +114,7 @@ pub const Verifier = struct {
 
     /// Adds `input` to the running identity without forwarding it
     pub fn update(self: *Verifier, input: []const u8) anyerror!void {
-        try self.feed(input, false);
-    }
-
-    fn feed(self: *Verifier, input: []const u8, final: bool) !void {
-        var bytes = input;
-        while (bytes.len != 0 or final) {
-            const result = try self.chunker.next(self.allocator, bytes, final);
-            const chunk = result.chunk orelse break;
-            try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
-            if (result.consumed == bytes.len) break;
-            bytes = bytes[result.consumed..];
-        }
+        try feed(self, input, false);
     }
 
     /// Accept a verified chunk at a known canonical boundary.
@@ -105,14 +122,6 @@ pub const Verifier = struct {
         std.debug.assert(self.chunker.pending.items.len == 0 or self.chunker.returned_pending);
         try self.nodes.add(node);
         if (self.chunks) |list| try list.append(self.allocator, node);
-    }
-
-    /// Updates the canonical file ID using the supplied `std.Io` for large fragments.
-    pub fn updateBatch(self: *Verifier, io: std.Io, input: []const u8) anyerror!void {
-        if (!chunker.canBatch(input.len)) return self.update(input);
-        var it = chunker.Iterator{ .input = input, .io = io };
-        while (try it.next(&self.chunker, self.allocator)) |chunk|
-            try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
     }
 
     fn hashFrames(input: []const u8, ends: []const u64, start: usize, nodes: []hashing.Node) void {
@@ -154,22 +163,7 @@ pub const Verifier = struct {
 
     /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
     pub fn updateFrames(self: *Verifier, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
-        if (ends.len > frame_group or self.chunker.strategy != null or !chunker.canBatch(input.len) or
-            (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending))
-        {
-            try validateFrames(input, ends);
-            return self.updateBatch(io, input);
-        }
-        var nodes: [frame_group]hashing.Node = undefined;
-        const frames = nodes[0..ends.len];
-        try prepareFrames(io, input, ends, frames);
-        var pos: usize = 0;
-        for (frames) |node| {
-            if (node.size == 0) break;
-            try self.addNode(node);
-            pos += @intCast(node.size);
-        }
-        if (pos < input.len) try self.updateBatch(io, input[pos..]);
+        return feedFrames(self, io, input, ends);
     }
 
     fn write(self: *Verifier, input: []const u8) !void {
@@ -225,10 +219,48 @@ pub const Verifier = struct {
 
     /// The final buffer stays valid through verification, including its last short chunk.
     pub fn finishWith(self: *Verifier, bytes: []const u8, expected: hashing.Hash) !void {
-        try self.feed(bytes, true);
+        try feed(self, bytes, true);
         if (!hashing.eql(expected, try self.nodes.fileHash())) return error.HashMismatch;
     }
 };
+
+// Both destinations use the same chunk boundaries and differ only in addNode.
+fn feed(dest: anytype, input: []const u8, final: bool) !void {
+    var bytes = input;
+    while (bytes.len != 0 or final) {
+        const result = try dest.chunker.next(dest.allocator, bytes, final);
+        const chunk = result.chunk orelse break;
+        try dest.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+        if (result.consumed == bytes.len) break;
+        bytes = bytes[result.consumed..];
+    }
+}
+
+fn feedBatch(dest: anytype, io: std.Io, input: []const u8) !void {
+    if (!chunker.canBatch(input.len)) return feed(dest, input, false);
+    var it = chunker.Iterator{ .input = input, .io = io };
+    while (try it.next(&dest.chunker, dest.allocator)) |chunk|
+        try dest.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+}
+
+fn feedFrames(dest: anytype, io: std.Io, input: []const u8, ends: []const u64) !void {
+    if (ends.len > frame_group or dest.chunker.strategy != null or !chunker.canBatch(input.len) or
+        (dest.chunker.pending.items.len != 0 and !dest.chunker.returned_pending))
+    {
+        try Verifier.validateFrames(input, ends);
+        return feedBatch(dest, io, input);
+    }
+    var nodes: [frame_group]hashing.Node = undefined;
+    const frames = nodes[0..ends.len];
+    try Verifier.prepareFrames(io, input, ends, frames);
+    var pos: usize = 0;
+    for (frames) |node| {
+        if (node.size == 0) break;
+        try dest.addNode(node);
+        pos += @intCast(node.size);
+    }
+    if (pos < input.len) try feedBatch(dest, io, input[pos..]);
+}
 
 test "verifier writer preserves allocation failures and releases pending input" {
     const support = @import("test_support");
@@ -280,6 +312,28 @@ test "invalid frame offsets leave the verifier unchanged" {
     for ([_][]const u64{ &.{0}, &.{1}, &.{ 2, 1 }, &.{3} }) |ends|
         try std.testing.expectError(error.SizeMismatch, v.updateFrames(std.testing.io, "ab", ends));
     try v.finish(hashing.zero);
+}
+
+test "worker keeps a split chunk pending until file EOF" {
+    const a = std.testing.allocator;
+    const size = @import("constants.zig").max_chunk_size;
+    const input = try a.alloc(u8, 4 * size + 1);
+    defer a.free(input);
+    @memset(input, 0x77);
+    var nodes: std.ArrayList(hashing.Node) = .empty;
+    defer nodes.deinit(a);
+    var worker: Collector = .{ .allocator = a, .chunks = &nodes };
+    defer worker.deinit();
+
+    const ends = [_]u64{ size, 2 * size, 2 * size + 1, 3 * size, 4 * size, input.len };
+    try worker.updateFrames(std.testing.io, input, &ends);
+    try std.testing.expectEqual(4, nodes.items.len);
+    try worker.finish();
+    const expected = try chunker.chunkBuffer(a, input);
+    defer a.free(expected);
+    try std.testing.expectEqual(expected.len, nodes.items.len);
+    for (expected, nodes.items) |chunk, node|
+        try std.testing.expectEqual(hashing.Node{ .hash = chunk.hash, .size = chunk.data.len }, node);
 }
 
 test "cached frames preserve canonical cuts and manifest across a partial chunk" {

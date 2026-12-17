@@ -654,9 +654,8 @@ fn writeRange(
     last: bool,
     base: ?FileRange,
 ) !*Part {
-    var verifier = verify.Verifier.initWith(a, null, null);
-    defer verifier.deinit();
-    verifier.chunks = &slot.nodes;
+    var collector: verify.Collector = .{ .allocator = a, .chunks = &slot.nodes };
+    defer collector.deinit();
     var sink = dest;
     if (base) |src| {
         // Each range already has its own worker. Verify the same bytes we write.
@@ -666,7 +665,7 @@ fn writeRange(
         while (pos < term.unpacked_length) {
             const part = buf[0..@min(buf.len, term.unpacked_length - pos)];
             try readBase(src.file, src.io, part, src.pos + pos);
-            try verifier.update(part);
+            try collector.update(null, part);
             try sink.writeAll(part);
             pos += part.len;
         }
@@ -677,13 +676,10 @@ fn writeRange(
             .byte_range = loc.byte_range,
         });
         defer opener.close(source);
-        try streamFrames(a, compute, opener, term, loc, source, &sink, &verifier, null);
+        try streamFrames(a, compute, opener, term, loc, source, &sink, &collector, null);
     }
     // Only EOF can turn a partial chunk into a complete node.
-    if (last) {
-        if ((try verifier.chunker.finish(a)).chunk) |tail|
-            try slot.nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
-    }
+    if (last) try collector.finish();
     return slot;
 }
 
@@ -755,7 +751,7 @@ pub fn streamFrames(
                 io, out.buffered(), ends[slot][0..count], target[target.len - remaining ..][0..count],
             })
         else
-            io.async(verify.Verifier.updateFrames, .{
+            io.async(@TypeOf(target.*).updateFrames, .{
                 target, io, out.buffered(), ends[slot][0..count],
             });
         if (direct) sink.end += out.end else try sink.writeAll(out.buffered());
@@ -1120,9 +1116,8 @@ fn fetchInner(task: *TermTask) !void {
         var output: std.Io.Writer = .fixed(task.data);
         const ends = if (task.ends.items.len == 0) null else task.ends.items[1..];
         if (term.unpacked_length >= verify.parallel_threshold) {
-            var verifier = verify.Verifier.initWith(context.allocator, null, null);
-            verifier.chunks = &task.nodes;
-            defer verifier.deinit();
+            var collector: verify.Collector = .{ .allocator = context.allocator, .chunks = &task.nodes };
+            defer collector.deinit();
             try streamFrames(
                 context.allocator,
                 context.compute,
@@ -1131,7 +1126,7 @@ fn fetchInner(task: *TermTask) !void {
                 location,
                 source,
                 &output,
-                &verifier,
+                &collector,
                 ends,
             );
             task.aligned = task.isAligned();
@@ -1168,17 +1163,9 @@ fn fetchInner(task: *TermTask) !void {
 
 fn hashDecoded(task: *TermTask) !void {
     const context = task.context;
-    var c = chunker.Chunker.init();
-    defer c.deinit(context.allocator);
-    var it = chunker.Iterator{
-        .io = context.compute,
-        .input = task.data,
-    };
-    while (try it.next(&c, context.allocator)) |chunk|
-        try task.nodes.append(
-            context.allocator,
-            .{ .hash = chunk.hash, .size = chunk.data.len },
-        );
+    var collector: verify.Collector = .{ .allocator = context.allocator, .chunks = &task.nodes };
+    defer collector.deinit();
+    try collector.update(context.compute, task.data);
     task.aligned = task.isAligned();
 }
 
@@ -3114,16 +3101,12 @@ test "positional verification spans short terms and resynchronizes with worker c
         defer c.deinit();
         var start: usize = 0;
         for (case.ends) |end| {
-            var local = verify.Verifier.initWith(a, null, null);
-            defer local.deinit();
             var nodes: std.ArrayList(hashing.Node) = .empty;
             defer nodes.deinit(a);
-            local.chunks = &nodes;
-            try local.update(data[start..end]);
-            if (end == data.len) {
-                const tail = (try local.chunker.finish(a)).chunk.?;
-                try nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
-            }
+            var local: verify.Collector = .{ .allocator = a, .chunks = &nodes };
+            defer local.deinit();
+            try local.update(null, data[start..end]);
+            if (end == data.len) try local.finish();
             try c.merge(@intCast(end - start), nodes.items);
             start = end;
         }
