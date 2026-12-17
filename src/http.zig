@@ -332,7 +332,8 @@ pub const Client = struct {
         return self.source().readRanges(self.allocator, self.http_client.io, ranges, concurrency);
     }
 
-    /// One whole-file download. The caller owns the writer and optional chunk list.
+    /// One whole-file download. A readable, seekable file writer's interface
+    /// allows positional writes. The caller owns the writer and optional chunk list.
     pub const Output = Download.Output;
 
     /// Downloads distinct file IDs into a temporary pack and verifies them before
@@ -723,16 +724,20 @@ pub const Client = struct {
     }
 };
 
-// Speculative bytes must fit in the writer's buffer or be safe to overwrite.
 // Batch outputs expose only the writer interface, including shared downloads.
+fn fileWriter(w: *std.Io.Writer) ?*std.Io.File.Writer {
+    if (w.vtable.drain != std.Io.File.Writer.drain) return null;
+    return @alignCast(@fieldParentPtr("interface", w));
+}
+
+// Speculative bytes must fit in the writer's buffer or be safe to overwrite.
 const Checkpoint = union(enum) {
     buffered: usize,
     file: struct { out: *std.Io.File.Writer, pos: u64 },
     fan: *Fan,
 
     fn save(w: *std.Io.Writer, size: u64) std.Io.File.StatError!?Checkpoint {
-        if (w.vtable.drain == std.Io.File.Writer.drain) {
-            const out: *std.Io.File.Writer = @alignCast(@fieldParentPtr("interface", w));
+        if (fileWriter(w)) |out| {
             if (!try concurrent.canOverwrite(out)) return null;
             return .{ .file = .{ .out = out, .pos = out.logicalPos() } };
         }
@@ -859,7 +864,10 @@ pub const DownloadBatch = struct {
     };
 
     fn downloadOne(client: *Client, out: Client.Output, spare: ?*Budget) !void {
-        _ = try client.downloadInto(out.id, out.writer, null, .{ .chunks = out.chunks, .base = out.base }, spare);
+        _ = try client.downloadInto(out.id, out.writer, fileWriter(out.writer), .{
+            .chunks = out.chunks,
+            .base = out.base,
+        }, spare);
     }
 
     fn worker(client: *Client, outputs: []const Client.Output, next: *Counter, spare: *Budget) !void {
@@ -1107,7 +1115,7 @@ pub const DownloadBatch = struct {
                     continue;
                 }
             }
-            _ = try client.downloadPlan(plan, f.out.writer, null, opts, null);
+            _ = try client.downloadPlan(plan, f.out.writer, fileWriter(f.out.writer), opts, null);
             i += 1;
         }
     }
@@ -3089,7 +3097,7 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
         target, target, remote, // fan
         target, remote, // a streaming child skips the old plan
     };
-    server.responses = &(round ++ round);
+    server.responses = &([_]support.HttpResponse{target} ++ round ++ round);
     try server.start();
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
@@ -3099,6 +3107,20 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
     defer a.free(other_data);
     const result = try a.alloc(u8, data.len + 2);
     defer a.free(result);
+    {
+        // The entire file fits in the buffer. A positional batch writes it
+        // directly to disk, even before the caller flushes the writer.
+        try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = data });
+        const old = try tmp.dir.openFile(io, "old", .{});
+        defer old.close(io);
+        const file = try tmp.dir.createFile(io, "dst", .{ .read = true });
+        defer file.close(io);
+        var out = file.writer(io, other_data);
+        const base: Download.Base = .{ .file = old, .id = id };
+        try client.downloadMany(&.{.{ .id = id, .writer = &out.interface, .base = base }});
+        try std.testing.expectEqual(data.len, try file.readPositionalAll(io, result, 0));
+        try std.testing.expectEqualSlices(u8, data, result[0..data.len]);
+    }
     for ([_]usize{ data.len, data.len - 1 }) |len| {
         if (len == data.len) data[0] = 'x';
         try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = data[0..len] });

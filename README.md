@@ -173,7 +173,8 @@ memory.
 
 `client.download` accepts a `*std.Io.Writer` or a `*std.Io.File.Writer`.
 For parallel positional writes, open the temporary file with `.read = true`
-and pass its file writer directly.
+and pass its file writer directly. With `downloadMany` and
+`downloadManyConcurrent`, use `.writer = &writer.interface` for each file.
 
 ```zig
 var writer = file.writer(io, &buffer);
