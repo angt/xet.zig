@@ -209,9 +209,10 @@ pub const Client = struct {
     ) !storage.PublishResult {
         var session = try self.uploadSession(self.allocator, opts);
         defer session.deinit();
-        _ = try session.addFile(reader);
+        session.retain_results = false;
+        const result = try session.addFile(reader);
         try session.finish();
-        return session.results()[0];
+        return result;
     }
 
     /// Downloads to a *std.Io.Writer or *std.Io.File.Writer and returns the byte count.
@@ -1329,16 +1330,15 @@ pub const UploadSession = struct {
     global: GlobalDedup,
     /// Shared Xorb and metadata batch
     packing: storage.Packing,
-    /// Results of the files finished so far
+    /// Disable before the first file if the caller consumes each result directly.
+    retain_results: bool = true,
     results_list: std.ArrayList(storage.PublishResult) = .empty,
-    /// Results ready to read after `finish`
-    published: []storage.PublishResult = &.{},
     /// File that currently owns the session
     active: ?u64 = null,
     /// Identifier for the next file
     next_file_id: u64 = 0,
-    /// Blocks new files during publication and once the session has finished.
-    finished: bool = false,
+    /// A failed publication leaves the session closed and results unavailable.
+    state: enum { open, publishing, published } = .open,
     /// Queue of Xorbs still being sent
     pending: ?concurrent.UploadStore = null,
 
@@ -1358,7 +1358,7 @@ pub const UploadSession = struct {
         if (self.pending == null) {
             // Compression can shrink a full Xorb below the threshold for concurrent uploads.
             const small = @max(item.raw_size, item.data.len) < 4 * 1024 * 1024;
-            if (self.finished or self.upload_window == 1 or small) {
+            if (self.state != .open or self.upload_window == 1 or small) {
                 try self.client.store().put(item);
                 if (owner) |a| a.free(item.data);
                 return;
@@ -1371,7 +1371,7 @@ pub const UploadSession = struct {
             );
         }
         // The packing writer and queue share the session allocator.
-        if (owner != null and !self.finished) {
+        if (owner != null and self.state == .open) {
             return self.pending.?.enqueueXorb(item, &self.packing.writer.serializer.output);
         }
         try self.pending.?.enqueue(item, owner);
@@ -1384,7 +1384,6 @@ pub const UploadSession = struct {
         if (self.pending_base) |*plan| plan.deinit(self.client.allocator);
         self.allocator.free(self.read_buffer);
         self.results_list.deinit(self.allocator);
-        self.allocator.free(self.published);
         self.packing.deinit();
         self.global.deinit();
         self.* = undefined;
@@ -1403,7 +1402,7 @@ pub const UploadSession = struct {
     /// Call between files with a thread-safe client allocator. Replaces unused probes.
     /// Normal deduplication still decides whether to read each response.
     pub fn prefetchChunks(self: *UploadSession, hashes: []const hashing.Hash) !void {
-        if (self.finished) return error.AlreadyFinished;
+        if (self.state != .open) return error.AlreadyFinished;
         if (self.active != null) return error.ActiveFile;
         const global = &self.global;
         global.cancelProbes();
@@ -1424,7 +1423,7 @@ pub const UploadSession = struct {
     /// Initializes `file` in place. Only one file can be active. Call `file.deinit()`
     /// even if writing or finishing fails.
     pub fn beginFile(self: *UploadSession, file: *UploadFile) !void {
-        if (self.finished) return error.AlreadyFinished;
+        if (self.state != .open) return error.AlreadyFinished;
         if (self.packing.writer.lost) return error.OperationFailed;
         if (self.active != null) return error.ActiveFile;
         const id = self.next_file_id;
@@ -1458,10 +1457,10 @@ pub const UploadSession = struct {
 
     fn finishFile(self: *UploadSession, publisher: *storage.Publisher) !storage.PublishResult {
         errdefer publisher.discardBuffered();
-        try self.results_list.ensureUnusedCapacity(self.allocator, 1);
+        if (self.retain_results) try self.results_list.ensureUnusedCapacity(self.allocator, 1);
         const result = try self.packing.endFile(publisher);
         self.global.commit();
-        self.results_list.appendAssumeCapacity(result);
+        if (self.retain_results) self.results_list.appendAssumeCapacity(result);
         self.active = null;
         return result;
     }
@@ -1544,9 +1543,22 @@ pub const UploadSession = struct {
     /// the client verify and reuse complete Xorbs from its reconstruction.
     /// The nodes follow the same contract as File.writeIndexed.
     pub fn addIndexed(self: *UploadSession, source: std.Io.File, nodes: []const hashing.Node, base: ?hashing.Hash) !storage.PublishResult {
+        return self.addIndexedWithBuffer(source, nodes, base, &.{});
+    }
+
+    /// Like addIndexed, borrowing scratch for missing ranges until this call returns.
+    /// Larger reads use the session buffer. Keep scratch disjoint from nodes.
+    pub fn addIndexedWithBuffer(
+        self: *UploadSession,
+        source: std.Io.File,
+        nodes: []const hashing.Node,
+        base: ?hashing.Hash,
+        scratch: []u8,
+    ) !storage.PublishResult {
         var file: UploadFile = undefined;
         try self.beginFile(&file);
         defer file.deinit();
+        file.scratch = scratch;
         const io = self.client.http_client.io;
         const id = base orelse hashing.zero;
         if (hashing.eql(id, hashing.zero)) {
@@ -1595,20 +1607,32 @@ pub const UploadSession = struct {
 
     /// Reads a complete file and queues its metadata for `flushBatch` or `finish`.
     pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !storage.PublishResult {
+        return self.addPrefixed(source, &.{}, &.{});
+    }
+
+    /// The caller already read a prefix. Pass its complete trusted chunks, the
+    /// unfinished bytes after them, and a reader positioned just after those bytes.
+    /// The chunks follow the same contract as addChunks. All slices are borrowed.
+    pub fn addPrefixed(
+        self: *UploadSession,
+        source: *std.Io.Reader,
+        chunks: []const chunker.Chunk,
+        tail: []const u8,
+    ) !storage.PublishResult {
         var file: UploadFile = undefined;
         try self.beginFile(&file);
         defer file.deinit();
+        if (chunks.len != 0) try file.publisher.writePrepared(chunks);
+        if (tail.len != 0) try file.write(tail);
         return uploading.finishReader(&file, source);
     }
 
-    fn beginPublication(self: *UploadSession) !void {
-        if (self.finished) return error.AlreadyFinished;
+    fn publishBatch(self: *UploadSession, final: bool) !void {
+        if (self.state != .open) return error.AlreadyFinished;
         if (self.packing.writer.lost) return error.OperationFailed;
         if (self.active != null) return error.ActiveFile;
-        self.finished = true;
-    }
-
-    fn publishBatch(self: *UploadSession) !void {
+        self.state = .publishing;
+        if (final) self.global.cancelProbes();
         if (self.global.recheck != 0) {
             self.packing.reuseBuffered(&self.global.index.global, self.global.recheck);
             self.global.recheck = 0;
@@ -1621,26 +1645,21 @@ pub const UploadSession = struct {
     /// Publishes completed files, releases batch plans and keeps the index and
     /// results. A successful flush survives failures in later batches.
     pub fn flushBatch(self: *UploadSession) !void {
-        try self.beginPublication();
-        try self.publishBatch();
+        try self.publishBatch(false);
         self.packing.nextBatch();
-        self.finished = false;
+        self.state = .open;
     }
 
     /// Waits for pending uploads and publishes remaining shards. Ends the session.
     pub fn finish(self: *UploadSession) !void {
-        try self.beginPublication();
-        self.global.cancelProbes();
-        const owned = try self.results_list.toOwnedSlice(self.allocator);
-        errdefer self.allocator.free(owned);
-        try self.publishBatch();
-        self.published = owned;
+        try self.publishBatch(true);
+        self.state = .published;
     }
 
-    /// Borrows all results in input order after a successful `finish`, including
-    /// earlier batches. Empty before `finish`. Valid until `deinit`.
+    /// Borrows retained results in input order until `deinit`. Empty before
+    /// successful publication or when `retain_results` was disabled.
     pub fn results(self: *const UploadSession) []const storage.PublishResult {
-        return self.published;
+        return if (self.state == .published) self.results_list.items else &.{};
     }
 };
 
@@ -3523,4 +3542,94 @@ fn sampledRewrite(hit: bool) !void {
     data[0] = 1;
     try std.testing.expectEqualSlices(u8, data[0..n], sent[0].bytes);
     try std.testing.expectEqual(size, result.size);
+}
+
+test "a prepared prefix resumes at its unfinished chunk and can discard result history" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var captured: std.ArrayList(hashing.Node) = .empty;
+    defer captured.deinit(a);
+    var session = try client.uploadSession(a, .{ .chunks = &captured, .compression = .none });
+    defer session.deinit();
+    session.retain_results = false;
+    const data = try a.alloc(u8, 3 * constants.max_chunk_size + 47);
+    defer a.free(data);
+    var rng = std.Random.DefaultPrng.init(19);
+    rng.random().bytes(data);
+    const all = try chunker.chunkBuffer(a, data);
+    defer a.free(all);
+    const cut = all[0].data.len;
+    const boundary = cut + 11;
+    var rest = std.Io.Reader.fixed(data[boundary..]);
+    try std.testing.expectError(error.InvalidChunkSize, session.addPrefixed(&rest, &.{
+        .{ .data = "", .hash = hashing.zero },
+    }, &.{}));
+    try std.testing.expect(session.active == null);
+    const result = try session.addPrefixed(&rest, all[0..1], data[cut..boundary]);
+    try std.testing.expectEqual(data.len, result.size);
+    try std.testing.expectEqual(all.len, captured.items.len);
+    for (all, captured.items) |chunk, node| {
+        try std.testing.expectEqual(chunk.data.len, node.size);
+        try std.testing.expectEqual(chunk.hash, node.hash);
+    }
+    try std.testing.expectEqual(try hashing.file(a, captured.items), result.file_hash);
+    try session.finish();
+    try server.finish();
+    try std.testing.expectEqual(0, session.results().len);
+    try std.testing.expectEqual(0, session.results_list.capacity);
+    const requests = server.exchanges.items;
+    const reader = try shard.Reader.init(requests[requests.len - 1].body);
+    const info = (try reader.findFile(result.file_hash)).?;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    try std.testing.expectEqual(hashing.fromStandard(digest), (try info.sha256()).?);
+}
+
+test "indexed scratch is borrowed for one file and never replaces session storage" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{});
+    defer session.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    const nodes = [_]hashing.Node{.{ .hash = hashing.data("abc"), .size = 3 }};
+    var scratch: [3]u8 = undefined;
+    try file.writePositionalAll(io, "xyz", 0);
+    try std.testing.expectError(error.HashMismatch, session.addIndexedWithBuffer(file, &nodes, null, &scratch));
+    try std.testing.expectEqualStrings("xyz", &scratch);
+    try std.testing.expect(session.active == null);
+    try file.writePositionalAll(io, "abc", 0);
+    const result = try session.addIndexedWithBuffer(file, &nodes, null, &scratch);
+    try std.testing.expectEqualStrings("abc", &scratch);
+    try std.testing.expectEqual(0, session.read_buffer.len);
+    @memset(&scratch, 0);
+    const other = [_]hashing.Node{.{ .hash = hashing.data("xyz"), .size = 3 }};
+    try file.writePositionalAll(io, "xyz", 0);
+    _ = try session.addIndexedWithBuffer(file, &other, null, scratch[0..1]);
+    try std.testing.expect(session.read_buffer.len >= 3);
+    const owned = session.read_buffer;
+    try file.writePositionalAll(io, "uvw", 0);
+    const last = [_]hashing.Node{.{ .hash = hashing.data("uvw"), .size = 3 }};
+    _ = try session.addIndexedWithBuffer(file, &last, null, &scratch);
+    try std.testing.expectEqualStrings("uvw", &scratch);
+    try std.testing.expectEqual(owned.ptr, session.read_buffer.ptr);
+    try std.testing.expectEqual(0, session.results().len);
+    try session.finish();
+    try server.finish();
+    try std.testing.expectEqual(3, session.results().len);
+    try std.testing.expectEqual(result, session.results()[0]);
 }

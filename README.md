@@ -120,6 +120,11 @@ for (session.results()) |file|
 
 - `addFile` reads a stream. `addBytes` accepts a complete slice. `addChunks`
   accepts trusted chunks with matching hashes and boundaries.
+- If you already scanned a prefix, call
+  `session.addPrefixed(reader, chunks, tail)`. Pass the complete chunks and
+  the unfinished bytes that follow them. Position the reader after both.
+  The session joins the tail to the rest of the stream and borrows the
+  prefix only until the call returns.
 - For incremental writes, call `session.beginFile(&file)` with a
   `xet.Client.UploadSession.File`. Use `file.write` or `&file.interface`.
   Inspect `file.err` on `error.WriteFailed`. Call `file.finish()` to queue its
@@ -129,6 +134,11 @@ for (session.results()) |file|
   undo a successful flush.
 - `finish` waits for outstanding Xorbs and publishes the remaining shards.
   `results()` borrows the ordered results until `session.deinit()`.
+
+If you use each file ID as soon as the add call returns, set
+`session.retain_results = false` before the first file. This keeps the
+deduplication index across flushes and leaves `results()` empty. Wait for
+a successful flush or finish before publishing the IDs.
 
 Set `session.upload_window` before the first file to cap outstanding
 Xorb uploads. The default is two. A value of one sends them synchronously.
@@ -182,9 +192,10 @@ _ = try client.download(id, &writer, .{});
 try writer.interface.flush();
 ```
 
-On large whole files with independent terms, up to eight workers can write
-at separate offsets and verify chunks in parallel. Each worker uses 4 MiB
-of decode buffers. If a chunk crosses a term boundary, the client reads
+With at least two slots, eligible large whole files can use up to eight
+workers to write at separate offsets. A slot is reused as soon as its
+chunk hashes have been merged in file order. Each remote worker uses
+4 MiB of decode buffers. If a chunk crosses a term boundary, the client reads
 back the affected bytes until chunk boundaries agree again. One 128 KiB
 scratch buffer is allocated on the first split. This works with or without
 `.chunks` and avoids fetching the file again.
@@ -449,6 +460,11 @@ The last argument is the previous file ID at this destination, or `null`.
 ```zig
 const result = try session.addIndexed(source_file, nodes, previous_id);
 ```
+
+To reuse a scan buffer, call
+`session.addIndexedWithBuffer(source_file, nodes, previous_id, scratch)`.
+Keep the mutable scratch slice separate from the nodes. Reads that fit
+use it until the call returns. Larger reads use the session's own buffer.
 
 If the first chunk lookup misses, the client can ask the CAS for the
 previous reconstruction. It compares complete Xorbs against local chunks

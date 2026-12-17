@@ -495,6 +495,8 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
         session: *Owner,
         /// Identifies the file inside the session
         id: u64,
+        /// Scratch borrowed only by this file for indexed reads.
+        scratch: []u8 = &.{},
         /// Packs the file bytes
         publisher: storage.Publisher = undefined,
         /// Standard writer that forwards to `write` and keeps the first error
@@ -599,7 +601,7 @@ pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finish
         }
 
         fn readMisses(self: *Self, io: std.Io, file: std.Io.File, at: u64, nodes: []const hashing.Node, len: usize) !void {
-            const buf = try readBuffer(self.session);
+            const buf = if (len <= self.scratch.len) self.scratch else try readBuffer(self.session);
             if (len > buf.len) return error.InvalidChunkSize;
             const compute = self.publisher.opts.io orelse io;
             var batch: [storage.dedup_window]chunker.Chunk = undefined;

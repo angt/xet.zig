@@ -473,7 +473,8 @@ pub fn writeFile(
     chunks: ?*std.ArrayList(hashing.Node),
 ) !?u64 {
     const terms = plan.terms;
-    if (window < 4 or out.mode != .positional or out.interface.end != 0) return null;
+    // Even two slots can stream large terms directly to their final offsets.
+    if (window < 2 or out.mode != .positional or out.interface.end != 0) return null;
     if (local) |base| {
         if (base.offsets.len != terms.len) return error.InvalidOptions;
         if (terms.len < 2) return null;
@@ -536,29 +537,37 @@ fn writeIndependent(
     defer file_hash.deinit();
     var pos = out.pos;
     const max_workers = 8;
-    var nodes: [max_workers]std.ArrayList(hashing.Node) = @splat(.empty);
-    defer for (&nodes) |*list| list.deinit(a);
-    const Completion = union(enum) { done: anyerror!void };
+    const width = @min(window, max_workers);
+    var parts: [max_workers]Part = @splat(.{});
+    defer for (&parts) |*part| part.nodes.deinit(a);
+    const Completion = union(enum) { done: anyerror!*Part };
     var slots: [max_workers]Completion = undefined;
     var jobs = std.Io.Select(Completion).init(io, &slots);
     defer jobs.cancelDiscard();
 
-    var start: usize = 0;
-    while (start < terms.len) {
-        const count = @min(terms.len - start, window, max_workers);
-        for (terms[start..][0..count], nodes[0..count], start..) |term, *list, i| {
+    // Refill each slot as soon as its hashes have been merged in file order.
+    // A slow term holds at most one window of hashes, never its decoded bytes.
+    var next: usize = 0;
+    var merged: usize = 0;
+    while (merged < terms.len) {
+        while (next < terms.len and next - merged < width) : (next += 1) {
+            const term = terms[next];
             const loc = try locator.select(term) orelse return error.MissingLocation;
-            list.clearRetainingCapacity();
             const dest = FileRange{ .io = out.io, .file = out.file, .pos = pos };
-            const base = if (local) |src| src.range(io, i) else null;
-            const args = .{ a, compute, opener, term, loc.*, dest, list, i + 1 == terms.len, base };
+            const base = if (local) |src| src.range(io, next) else null;
+            const args = .{ a, compute, opener, term, loc.*, dest, &parts[next % width], next + 1 == terms.len, base };
             jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
             pos += term.unpacked_length;
         }
-        for (0..count) |_| try (try jobs.await()).done;
-        for (nodes[0..count], terms[start..][0..count]) |list, term|
-            try file_hash.merge(term.unpacked_length, list.items);
-        start += count;
+        const done = try (try jobs.await()).done;
+        done.ready = true;
+        while (merged < next) : (merged += 1) {
+            const part = &parts[merged % width];
+            if (!part.ready) break;
+            try file_hash.merge(terms[merged].unpacked_length, part.nodes.items);
+            part.nodes.clearRetainingCapacity();
+            part.ready = false;
+        }
     }
     try file_hash.verifier.finish(id);
     out.pos = pos;
@@ -620,6 +629,11 @@ const FileRange = struct {
     }
 };
 
+const Part = struct {
+    nodes: std.ArrayList(hashing.Node) = .empty,
+    ready: bool = false,
+};
+
 fn writeRange(
     a: std.mem.Allocator,
     compute: std.Io,
@@ -627,13 +641,13 @@ fn writeRange(
     term: recon.Term,
     loc: recon.Location,
     dest: FileRange,
-    nodes: *std.ArrayList(hashing.Node),
+    slot: *Part,
     last: bool,
     base: ?FileRange,
-) !void {
+) !*Part {
     var verifier = verify.Verifier.initWith(a, null, null);
     defer verifier.deinit();
-    verifier.chunks = nodes;
+    verifier.chunks = &slot.nodes;
     var sink = dest;
     if (base) |src| {
         // Each range already has its own worker. Verify the same bytes we write.
@@ -659,8 +673,9 @@ fn writeRange(
     // Only EOF can turn a partial chunk into a complete node.
     if (last) {
         if ((try verifier.chunker.finish(a)).chunk) |tail|
-            try nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
+            try slot.nodes.append(a, .{ .hash = tail.hash, .size = tail.data.len });
     }
+    return slot;
 }
 
 /// Decodes into the destination when it fits, otherwise alternates two group buffers.
@@ -2876,12 +2891,25 @@ test "positional downloads verify split chunks across windows and keep the prefi
     const Source = struct {
         frames: [3][]const u8 = @splat(&.{}),
         opens: std.atomic.Value(usize) = .init(0),
+        third: std.Io.Event = .unset,
+        fail: bool = false,
 
         fn open(raw: *anyopaque, req: stream.Request) !*std.Io.Reader {
             const self: *@This() = @ptrCast(@alignCast(raw));
             _ = self.opens.fetchAdd(1, .monotonic);
+            // With two slots, term 2 must start while term 1 is still waiting.
+            const i = req.url[0] - '0';
+            if (i == 2 and self.fail) return error.InjectedFailure;
+            if (!@import("builtin").single_threaded) switch (i) {
+                1 => try self.third.waitTimeout(std.testing.io, .{ .duration = .{
+                    .raw = .fromSeconds(5),
+                    .clock = .awake,
+                } }),
+                2 => self.third.set(std.testing.io),
+                else => {},
+            };
             const r = try std.testing.allocator.create(std.Io.Reader);
-            r.* = .fixed(self.frames[req.url[0] - '0']);
+            r.* = .fixed(self.frames[i]);
             return r;
         }
 
@@ -2949,6 +2977,16 @@ test "positional downloads verify split chunks across windows and keep the prefi
     try std.testing.expectEqualStrings("prefix", result[0..6]);
     try std.testing.expectEqualSlices(u8, bytes, result[6..]);
 
+    // Fail after merging the first slot, with the second still waiting.
+    try out.seekTo(6);
+    src.third.reset();
+    src.fail = true;
+    try std.testing.expectError(error.InjectedFailure, writeIndependent(a, io, io, &plan, opener, &out, 2, null, &captured));
+    try std.testing.expectEqual(6, out.pos);
+    try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
+    src.fail = false;
+    src.third.set(io);
+
     // The local term starts at a nonzero offset and has no usable remote data.
     try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = bytes });
     const old = try tmp.dir.openFile(io, "old", .{ .mode = .read_write });
@@ -2956,7 +2994,8 @@ test "positional downloads verify split chunks across windows and keep the prefi
     const base: Local = .{ .file = old, .offsets = &.{ null, size, null } };
     locs[1].url = "0";
     try out.seekTo(6);
-    try std.testing.expectEqual(bytes.len, (try writeFile(a, io, io, &plan, opener, &out, 4, base, &captured)).?);
+    try std.testing.expectEqual(null, try writeFile(a, io, io, &plan, opener, &out, 1, base, &captured));
+    try std.testing.expectEqual(bytes.len, (try writeFile(a, io, io, &plan, opener, &out, 2, base, &captured)).?);
     try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
     captured.shrinkRetainingCapacity(1);
     if (@import("builtin").os.tag == .linux) {
