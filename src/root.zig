@@ -6,6 +6,8 @@
 pub const Client = @import("http.zig").Client;
 /// Bounded cache of decoded Xorb ranges. Borrowed bytes stay pinned until release.
 pub const Cache = @import("cache.zig");
+/// Reusable scratch for hashing local files and preparing uploads.
+pub const Scan = @import("scan.zig");
 /// Packs files into Xorbs and publishes shards through a caller-provided store.
 pub const Upload = @import("upload.zig").Session;
 /// Schedules byte ranges and shares overlapping reads while they are in flight.

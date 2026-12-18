@@ -3669,7 +3669,11 @@ test "a prepared prefix resumes at its unfinished chunk and can discard result h
         .{ .data = "", .hash = hashing.zero },
     }, &.{}));
     try std.testing.expect(session.active == null);
-    const result = try session.addPrefixed(&rest, all[0..1], data[cut..boundary]);
+    const prefix = try @import("scan.zig").prefix(a, io, data[0..boundary], false);
+    defer a.free(prefix.chunks);
+    try std.testing.expectEqual(1, prefix.chunks.len);
+    try std.testing.expectEqualSlices(u8, data[cut..boundary], prefix.tail);
+    const result = try session.addPrefixed(&rest, prefix.chunks, prefix.tail);
     try std.testing.expectEqual(data.len, result.size);
     try std.testing.expectEqual(all.len, captured.items.len);
     for (all, captured.items) |chunk, node| {

@@ -49,6 +49,7 @@ pub const Verifier = struct {
     /// Merkle root of the chunks seen so far
     nodes: hashing.Aggregator = .{},
     chunks: ?*std.ArrayList(hashing.Node) = null,
+    chunk_limit: usize = std.math.maxInt(usize),
     /// Optional writer that receives every forwarded byte
     output: ?*std.Io.Writer = null,
     interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
@@ -121,7 +122,9 @@ pub const Verifier = struct {
     pub fn addNode(self: *Verifier, node: hashing.Node) !void {
         std.debug.assert(self.chunker.pending.items.len == 0 or self.chunker.returned_pending);
         try self.nodes.add(node);
-        if (self.chunks) |list| try list.append(self.allocator, node);
+        if (self.chunks) |list| {
+            if (list.items.len < self.chunk_limit) try list.append(self.allocator, node);
+        }
     }
 
     fn hashFrames(input: []const u8, ends: []const u64, start: usize, nodes: []hashing.Node) void {

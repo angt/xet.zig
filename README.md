@@ -102,6 +102,49 @@ Xet splits files into chunks and stores groups of chunks in objects called
 Xorbs. A shard records the Xorb ranges needed to reconstruct each file.
 A local pack holds complete, decoded files and can serve reads offline.
 
+## Scan a local file
+
+Use `Scan` to decide whether to transfer a file before opening a CAS session.
+The caller supplies scratch space and the size to read from offset zero.
+The scanner leaves the file position alone. It overlaps hashing with one
+read into the other half of the buffer when the file does not fit.
+
+```zig
+var scan: xet.Scan = .{ .allocator = gpa };
+defer scan.deinit();
+
+const result = try scan.file(io, file, size, buffer, .{
+    .retain = if (size <= buffer.len) .chunks else .{ .nodes = 128 * 1024 },
+});
+if (xet.hash.eql(result.id, previous_id)) return;
+
+switch (result.data) {
+    .chunks => |chunks| _ = try session.addChunks(chunks),
+    .nodes => |nodes| _ = try session.addIndexedWithBuffer(file, nodes, previous_id, buffer),
+    .none => {
+        var reader = file.reader(io, &.{});
+        _ = try session.addFile(&reader.interface);
+    },
+}
+```
+
+With `.{}` options, only the file ID is computed. A node limit caps
+the number retained. Exceeding it still returns the complete ID and
+`.none`, so a partial index can never be mistaken for a full one.
+Reuse the scanner across files. The lists are valid until its next scan
+or deinit. Borrowed chunks also require the original buffer to stay intact.
+Keep the source stable while using a result. The application handles
+metadata checks on mutable files.
+
+Set `.writer` to copy the bytes as they are hashed. The writer may run on
+the read-ahead task. Keep it exclusive and use a thread-safe allocator if
+shared with the scanner. Flush on success and discard partial output on
+failure. An optional `.progress` counter accumulates scanned bytes.
+
+For an in-memory prefix, `Scan.prefix(gpa, io, bytes, final)` returns
+complete canonical chunks and a borrowed tail suitable for `addPrefixed`.
+Set `final` only at EOF. Free the descriptors with `gpa.free(prefix.chunks)`.
+
 ## Upload a directory
 
 Use one session to share Xorbs and deduplication metadata across files.

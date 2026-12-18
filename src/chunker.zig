@@ -325,10 +325,13 @@ const Candidates = struct {
                 }
             }
             const group_end = @min(i + 128, end);
-            while (group_end - i >= 4) : (i += 4) {
-                inline for (0..4) |j| {
+            while (group_end - i >= 8) : (i += 8) {
+                inline for (0..8) |j| {
                     hash = hash *% 2 +% constants.gear_table[input[i + j]];
-                    if (hash & constants.gear_mask == 0 and !self.hit(i + j + 1)) return;
+                    if (hash & constants.gear_mask == 0) {
+                        @branchHint(.unlikely);
+                        if (!self.hit(i + j + 1)) return;
+                    }
                 }
             }
             while (i < group_end) : (i += 1) {
@@ -476,32 +479,44 @@ pub const Iterator = struct {
         c: *Chunker,
         allocator: std.mem.Allocator,
     ) !?Chunk {
-        while (self.input.len != 0) {
+        if (self.input.len == 0) return null;
+        if (c.strategy == null and (c.pending.items.len == 0 or c.returned_pending)) {
+            if (self.nextBatch()) |chunk| return chunk;
+        }
+        const result = try c.next(allocator, self.input, self.final);
+        self.input = self.input[result.consumed..];
+        if (result.chunk != null) self.from_input = !c.returned_pending;
+        return result.chunk;
+    }
+
+    /// Walk a contiguous canonical prefix. The unfinished tail stays in input
+    /// instead of being copied to a streaming chunker.
+    pub fn nextBorrowed(self: *Iterator) ?Chunk {
+        if (self.input.len == 0) return null;
+        if (self.nextBatch()) |chunk| return chunk;
+        var c = Chunker.init();
+        const n = c.findDefault(self.input) orelse if (self.final) self.input.len else return null;
+        const data = self.input[0..n];
+        self.input = self.input[n..];
+        self.from_input = true;
+        return .{ .data = data, .hash = hashing.data(data) };
+    }
+
+    inline fn nextBatch(self: *Iterator) ?Chunk {
+        if (self.ready.len == 0) {
+            const io = self.io orelse return null;
+            if (!canBatch(self.input.len)) return null;
+            self.ready = self.batch.collectMore(io, self.input);
             if (self.ready.len == 0) {
-                if (self.io) |io| {
-                    if (canBatch(self.input.len) and c.strategy == null and
-                        (c.pending.items.len == 0 or c.returned_pending))
-                    {
-                        self.ready = self.batch.collectMore(io, self.input);
-                        if (self.ready.len == 0) self.io = null;
-                    }
-                }
-            }
-            if (self.ready.len != 0) {
-                self.from_input = true;
-                const result = self.ready[0];
-                self.ready = self.ready[1..];
-                self.input = self.input[result.data.len..];
-                return result;
-            }
-            const result = try c.next(allocator, self.input, self.final);
-            self.input = self.input[result.consumed..];
-            if (result.chunk) |chunk| {
-                self.from_input = !c.returned_pending;
-                return chunk;
+                self.io = null;
+                return null;
             }
         }
-        return null;
+        const result = self.ready[0];
+        self.ready = self.ready[1..];
+        self.input = self.input[result.data.len..];
+        self.from_input = true;
+        return result;
     }
 };
 
