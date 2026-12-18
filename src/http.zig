@@ -63,11 +63,11 @@ pub const Client = struct {
         /// Zero is invalid.
         window: usize = 8,
 
-        fn fileWindow(opts: DownloadOptions, terms: []const recon.Term) usize {
+        fn fileWindow(opts: DownloadOptions, terms: []const recon.Term, bytes: usize) usize {
             if (terms.len <= 1) return 1;
             var largest: usize = 1;
             for (terms) |term| largest = @max(largest, term.unpacked_length);
-            return @min(opts.window, terms.len, @max(2, 2 * constants.max_xorb_size / largest));
+            return @min(opts.window, terms.len, @max(1, bytes / largest));
         }
 
         fn cacheOptions(opts: DownloadOptions, client: *const Client) Cache.ReadOptions {
@@ -94,6 +94,9 @@ pub const Client = struct {
     cache: ?*Cache = null,
     /// Runtime for parallel chunking and verification. Null uses the HTTP runtime.
     compute: ?std.Io = null,
+    /// Per-file target for decoded read-ahead outside the cache. Zero streams
+    /// one term at a time. Reuse, transport and verification use separate memory.
+    prefetch_bytes: usize = 2 * constants.max_xorb_size,
     /// The HTTP connection pool
     http_client: std.http.Client,
     /// HTTP timeouts shared by all requests made by this client.
@@ -337,6 +340,10 @@ pub const Client = struct {
     /// allows positional writes. The caller owns the writer and optional chunk list.
     pub const Output = Download.Output;
 
+    fn fileOptions(out: Output) DownloadOptions {
+        return .{ .base = out.base, .strategy = out.strategy, .chunks = out.chunks };
+    }
+
     /// Downloads distinct file IDs into a temporary pack and verifies them before
     /// replacing `name`. Use one job for serial fills or a thread-safe allocator for
     /// parallel fills.
@@ -347,59 +354,81 @@ pub const Client = struct {
     /// Downloads whole files in order. Neighboring ranges can share one request.
     /// The caller flushes each writer. An error can leave partial output.
     pub fn downloadMany(self: *Client, outputs: []const Output) !void {
-        return DownloadBatch.runBatches(self, outputs, null);
+        var budget: DownloadBatch.Budget = .{ .ordered = true };
+        return DownloadBatch.runBatches(self, outputs, &budget);
     }
 
-    /// Shares `max_batches` slots across batches and their range reads.
-    /// One delegates to `downloadMany`.
+    /// Shares one request limit across files and their range reads for this call.
+    /// One keeps output order and fetches one range at a time. Zero is invalid.
     /// With more than one, each window of up to 4096 outputs shares a verified stream
-    /// per distinct ID. Workers may reorder files and help with unfinished batches.
+    /// per distinct canonical ID. Custom strategies are checked independently.
     /// Supply independent writers and chunk lists and a thread-safe allocator.
-    pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_batches: usize) !void {
-        if (max_batches == 0) return error.InvalidConcurrency;
-        if (outputs.len == 0 or max_batches == 1) return self.downloadMany(outputs);
+    pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_requests: usize) !void {
+        if (max_requests == 0) return error.InvalidConcurrency;
+        if (outputs.len == 1) {
+            const out = outputs[0];
+            var opts = fileOptions(out);
+            opts.window = max_requests;
+            _ = try self.download(out.id, out.writer, opts);
+            return;
+        }
+        if (max_requests == 1) {
+            var budget: DownloadBatch.Budget = .{ .ordered = true, .window = 1 };
+            return DownloadBatch.runBatches(self, outputs, &budget);
+        }
         var rest = outputs;
         while (rest.len != 0) {
             const n = @min(rest.len, 4096);
-            try self.downloadGroup(rest[0..n], max_batches);
+            try self.downloadGroup(rest[0..n], max_requests);
             rest = rest[n..];
         }
     }
 
-    fn downloadGroup(self: *Client, outputs: []const Output, max_batches: usize) !void {
+    fn downloadGroup(self: *Client, outputs: []const Output, max_requests: usize) !void {
         if (outputs.len <= 16) {
             var tags: u64 = 0;
             for (outputs) |out| {
                 const bit = @as(u64, 1) << @as(u6, @truncate(out.id[0]));
                 if (tags & bit != 0) break;
                 tags |= bit;
-            } else return self.downloadUnique(outputs, max_batches);
+            } else return self.downloadUnique(outputs, max_requests);
         }
         var ids: hashing.Map(usize) = .empty;
         defer ids.deinit(self.allocator);
+        var custom: usize = 0;
         for (outputs) |out| {
+            if (out.strategy != null) {
+                custom += 1;
+                continue;
+            }
             const slot = try ids.getOrPut(self.allocator, out.id);
             if (!slot.found_existing) slot.value_ptr.* = ids.count() - 1;
         }
-        if (ids.count() == outputs.len) return self.downloadUnique(outputs, max_batches);
+        if (ids.count() + custom == outputs.len) return self.downloadUnique(outputs, max_requests);
 
         const groups = try self.allocator.alloc(Fan, ids.count());
         defer self.allocator.free(groups);
         const links = try self.allocator.alloc(Fan.Link, outputs.len);
         defer self.allocator.free(links);
-        const unique = try self.allocator.alloc(Output, groups.len);
+        const unique = try self.allocator.alloc(Output, groups.len + custom);
         defer self.allocator.free(unique);
         for (groups) |*g| g.* = .{ .outs = outputs, .links = links, .head = outputs.len };
         var i = outputs.len;
         while (i != 0) {
             i -= 1;
+            // Equal IDs can still require different boundary checks.
+            if (outputs[i].strategy != null) {
+                custom -= 1;
+                unique[groups.len + custom] = outputs[i];
+                continue;
+            }
             const g = &groups[ids.get(outputs[i].id).?];
             links[i].next = g.head;
             g.head = i;
             if (outputs[i].base) |base| g.base = base;
             if (outputs[i].chunks) |list| g.manifest = list;
         }
-        for (groups, unique) |*g, *out| {
+        for (groups, unique[0..groups.len]) |*g, *out| {
             out.* = outputs[g.head];
             if (links[g.head].next == outputs.len) continue;
             out.writer = &g.writer;
@@ -407,22 +436,22 @@ pub const Client = struct {
             out.chunks = g.manifest;
             if (g.manifest) |list| g.start = list.items.len;
         }
-        try self.downloadUnique(unique, max_batches);
+        try self.downloadUnique(unique, max_requests);
         for (groups) |*g| try g.finish(self.allocator);
     }
 
-    fn downloadUnique(self: *Client, outputs: []const Output, max_batches: usize) !void {
+    fn downloadUnique(self: *Client, outputs: []const Output, max_requests: usize) !void {
         var remaining = outputs;
         var count: usize = 0;
         // Limit competing verification tasks for files that fit in one Xorb.
         // For larger files prefer independent reads across files.
         const workers = for (outputs) |out| {
-            if ((out.size orelse 0) > constants.target_xorb_size) break max_batches;
-        } else @max(2, @divCeil(max_batches, 2));
+            if ((out.size orelse 0) > constants.target_xorb_size) break max_requests;
+        } else @max(2, @divCeil(max_requests, 2));
         while (remaining.len != 0 and count < workers) : (count += 1) {
             remaining = remaining[DownloadBatch.nextBatchSize(remaining, true)..];
         }
-        var spare = DownloadBatch.Budget.init(max_batches, count);
+        var spare = DownloadBatch.Budget.init(max_requests, count);
         if (count == 1) return DownloadBatch.run(self, outputs, &spare);
         var next: DownloadBatch.Counter = .init(0);
         try concurrent.runWorkers(self.allocator, self.http_client.io, count, DownloadBatch.worker, .{
@@ -443,6 +472,7 @@ pub const Client = struct {
             }
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
+        const streams = @min(opts.window, @max(1, self.prefetch_bytes / concurrent.frame_buffer_size));
         if (opts.range == null and opts.strategy == null) {
             if (fileWriter(sink)) |out| {
                 const io = self.http_client.io;
@@ -453,13 +483,16 @@ pub const Client = struct {
                     plan,
                     opener_,
                     out,
-                    opts.window,
+                    streams,
                     local,
                     opts.chunks,
                 )) |n| return n;
             }
         }
-        const window = if (local == null and plan.terms.len == 1) opts.window else opts.fileWindow(plan.terms);
+        const window = if (local == null and plan.terms.len == 1)
+            streams
+        else
+            opts.fileWindow(plan.terms, self.prefetch_bytes);
         return concurrent.consumeFile(self.allocator, self.http_client.io, plan, opener_, sink, .{
             .compute = self.compute,
             .local = local,
@@ -821,7 +854,7 @@ pub const DownloadBatch = struct {
         return runBatches(self.client, outputs, &spare);
     }
 
-    fn runBatches(client: *Client, outputs: []const Client.Output, spare: ?*Budget) !void {
+    fn runBatches(client: *Client, outputs: []const Client.Output, spare: *Budget) !void {
         var remaining = outputs;
         while (remaining.len != 0) {
             const count = nextBatchSize(remaining, false);
@@ -833,6 +866,7 @@ pub const DownloadBatch = struct {
     const Counter = std.atomic.Value(usize);
 
     const Budget = struct {
+        ordered: bool = false,
         idle: Counter = .init(0),
         window: ?usize = null,
 
@@ -863,11 +897,8 @@ pub const DownloadBatch = struct {
         }
     };
 
-    fn downloadOne(client: *Client, out: Client.Output, spare: ?*Budget) !void {
-        _ = try client.downloadInto(out.id, out.writer, .{
-            .chunks = out.chunks,
-            .base = out.base,
-        }, spare);
+    fn downloadOne(client: *Client, out: Client.Output, spare: *Budget) !void {
+        _ = try client.downloadInto(out.id, out.writer, Client.fileOptions(out), spare);
     }
 
     fn worker(client: *Client, outputs: []const Client.Output, next: *Counter, spare: *Budget) !void {
@@ -887,11 +918,12 @@ pub const DownloadBatch = struct {
     fn nextBatchSize(outputs: []const Client.Output, concurrent_files: bool) usize {
         const batch = outputs[0..@min(outputs.len, limit)];
         for (batch, 0..) |output, i| {
-            if (output.base != null) return @max(i, 1);
+            if (output.base != null or output.strategy != null) return @max(i, 1);
             if (concurrent_files and (output.size orelse 0) >= verify.parallel_threshold) {
                 if (i != 0) return i;
                 var n: usize = 1;
-                while (n < batch.len and batch[n].base == null and hashing.eql(output.id, batch[n].id)) n += 1;
+                while (n < batch.len and batch[n].base == null and batch[n].strategy == null and
+                    hashing.eql(output.id, batch[n].id)) n += 1;
                 return n;
             }
         }
@@ -978,13 +1010,13 @@ pub const DownloadBatch = struct {
         return views.len;
     }
 
-    fn run(client: *Client, batch: []const Client.Output, spare: ?*Budget) anyerror!void {
+    fn run(client: *Client, batch: []const Client.Output, spare: *Budget) anyerror!void {
         var outputs = batch;
         if (batch.len > 1) {
             if (client.cache) |cache| {
                 outputs = outputs[try writeCached(cache, outputs, false)..];
                 if (outputs.len == 0) return;
-                if (spare != null and outputs.len > 1) {
+                if (!spare.ordered and outputs.len > 1) {
                     const tail = try writeCached(cache, outputs[1..], true);
                     outputs = outputs[0 .. outputs.len - tail];
                 }
@@ -1050,9 +1082,9 @@ pub const DownloadBatch = struct {
                 if (loc.byte_range != null) f.loc = loc;
             }
         }
-        const available = spare orelse return readFiles(client, files, null);
+        if (spare.ordered) return readFiles(client, files, spare);
         std.mem.sort(File, files, {}, File.less);
-        try readIndependent(client, files, available);
+        try readIndependent(client, files, spare);
     }
 
     fn readIndependent(client: *Client, files: []const File, spare: *Budget) !void {
@@ -1091,7 +1123,7 @@ pub const DownloadBatch = struct {
         return hashing.eql(x.hash, y.hash) and std.mem.eql(u8, x.url, y.url);
     }
 
-    fn readFiles(client: *Client, files: []const File, spare: ?*Budget) anyerror!void {
+    fn readFiles(client: *Client, files: []const File, spare: *Budget) anyerror!void {
         var i: usize = 0;
         while (i < files.len) {
             const count = try readRangeRun(client, files[i..]);
@@ -1102,8 +1134,8 @@ pub const DownloadBatch = struct {
             const f = files[i];
             const plan = &f.plan;
             var opts: Client.DownloadOptions = .{ .chunks = f.out.chunks };
-            const extra = if (spare) |b| b.borrow(plan.terms.len, &opts) else 0;
-            defer if (spare) |b| b.release(extra);
+            const extra = spare.borrow(plan.terms.len, &opts);
+            defer spare.release(extra);
             var end = i + 1;
             while (end < files.len and hashing.eql(f.out.id, files[end].out.id)) end += 1;
             if (end > i + 1) {
@@ -2320,17 +2352,21 @@ fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Obj
 
 test "whole-file prefetch fits two maximum-size Xorbs and respects smaller windows" {
     const wide = Client.DownloadOptions{ .window = 16 };
+    const bytes = 2 * constants.max_xorb_size;
     var terms: [32]recon.Term = @splat(.{
         .hash = hashing.zero,
         .range = .{ .start = 0, .end = 1 },
         .unpacked_length = 8 << 20,
     });
-    try std.testing.expectEqual(1, wide.fileWindow(&.{}));
-    try std.testing.expectEqual(5, wide.fileWindow(terms[0..5]));
-    try std.testing.expectEqual(16, wide.fileWindow(&terms));
+    try std.testing.expectEqual(1, wide.fileWindow(&.{}, bytes));
+    try std.testing.expectEqual(5, wide.fileWindow(terms[0..5], bytes));
+    try std.testing.expectEqual(16, wide.fileWindow(&terms, bytes));
+    try std.testing.expectEqual(3, wide.fileWindow(&terms, 24 << 20));
+    try std.testing.expectEqual(1, wide.fileWindow(&terms, 0));
     terms[31].unpacked_length = 64 << 20;
-    try std.testing.expectEqual(2, wide.fileWindow(&terms));
-    try std.testing.expectEqual(1, (Client.DownloadOptions{ .window = 1 }).fileWindow(&terms));
+    try std.testing.expectEqual(1, wide.fileWindow(&terms, 32 << 20));
+    try std.testing.expectEqual(2, wide.fileWindow(&terms, bytes));
+    try std.testing.expectEqual(1, (Client.DownloadOptions{ .window = 1 }).fileWindow(&terms, bytes));
 }
 
 test "parsePlan releases terms locations and URLs after final validation failure" {
@@ -2844,6 +2880,16 @@ test "size hints keep small outputs batched and duplicate large files together" 
     try std.testing.expectEqual(2, DownloadBatch.nextBatchSize(&.{ a, b, local }, false));
     const many: [DownloadBatch.limit + 1]Client.Output = @splat(small);
     try std.testing.expectEqual(DownloadBatch.limit, DownloadBatch.nextBatchSize(&many, true));
+}
+
+test "ordered downloads can disable parallel range reads" {
+    var opts: Client.DownloadOptions = .{};
+    var ordered: DownloadBatch.Budget = .{ .ordered = true };
+    try std.testing.expectEqual(0, ordered.borrow(8, &opts));
+    try std.testing.expectEqual((Client.DownloadOptions{}).window, opts.window);
+    var serial: DownloadBatch.Budget = .{ .ordered = true, .window = 1 };
+    try std.testing.expectEqual(0, serial.borrow(8, &opts));
+    try std.testing.expectEqual(1, opts.window);
 }
 
 test "range windows share spare slots without waiting" {

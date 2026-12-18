@@ -459,6 +459,9 @@ pub fn canOverwrite(out: *std.Io.File.Writer) !bool {
     return true;
 }
 
+/// Two alternating groups of decoded frames per streaming worker.
+pub const frame_buffer_size = 2 * verify.frame_group * constants.max_chunk_size;
+
 const positional_workers = 8;
 
 /// Write independent large terms at their final offsets. A null result
@@ -703,7 +706,7 @@ pub fn streamFrames(
         &buffer,
     );
     const group = verify.frame_group;
-    const capacity = group * constants.max_chunk_size;
+    const capacity = frame_buffer_size / 2;
     var ends: [2][group]u64 = undefined;
     const direct = @TypeOf(sink) == *std.Io.Writer and
         sink.buffer.len - sink.end >= term.unpacked_length;

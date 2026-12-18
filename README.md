@@ -22,7 +22,18 @@ const xet = b.dependency("xet", .{ .target = target, .optimize = optimize });
 exe.root_module.addImport("xet", xet.module("xet"));
 ```
 
-This example uploads a stream and downloads it by its Xet file ID.
+Given a CAS endpoint, token, Xet file ID and a `*std.Io.Writer`, download
+and verify a file in four lines. For parallel file writes, pass the interface
+of a temporary file writer opened with `.read = true`.
+
+```zig
+var client = try xet.Client.init(gpa, io, endpoint, token);
+defer client.deinit();
+_ = try client.download(id, writer, .{});
+try writer.flush();
+```
+
+You can also upload a stream and download it by its Xet file ID.
 
 ```zig
 const std = @import("std");
@@ -167,19 +178,25 @@ try client.downloadManyConcurrent(&.{
 }, 4);
 ```
 
-A value of one uses the ordered path. Larger values share a single limit
-across batches and range reads. Each worker has one slot and can borrow
-idle slots for extra ranges. Duplicate IDs within each concurrent window
-of 4,096 outputs share a verified stream. `size` is an optional scheduling
-hint. The caller owns and flushes the writers.
+The limit applies to this call, including a batch containing just one file.
+With a limit of one, files stay in order and requests run serially.
+`downloadMany` also preserves order, but can prefetch ranges of the current
+file. With a higher limit, workers can borrow idle slots. Canonical files
+with equal IDs share one verified stream within each window of 4,096 outputs.
+`size` is an optional scheduling hint. The caller owns and flushes the writers.
 
 For a single download, `.window` limits concurrent terms and defaults to
-eight. The streaming whole-file path sizes its prefetch window from the
-largest decoded term, targeting up to 128 MiB of term data per file.
-A plan fetch under 16 ms caps the window at eight to limit contention.
+eight. A plan fetch under 16 ms caps the window at eight to limit contention.
 On slower connections, `.window = 16` allows 16 reads of 8 MiB or two reads
-of 64 MiB. Cache storage, transport buffers and verification use separate
-memory.
+of 64 MiB with the default prefetch target.
+
+Set `client.prefetch_bytes` before sharing the client. This per-file target
+defaults to 128 MiB outside the cache. Ordered downloads divide it by the
+largest decoded term. Positional writes budget 4 MiB per worker. Zero turns
+off read-ahead on these paths. A single term can always make progress.
+Cache storage, repeated ranges, transport buffers and verification use
+separate memory. For a strict allocation budget, supply a bounded allocator
+and handle `error.OutOfMemory`.
 
 `client.download` accepts a `*std.Io.Writer` or a `*std.Io.File.Writer`.
 Open the temporary file with `.read = true` for parallel positional writes.
@@ -615,6 +632,39 @@ for missing runs. Returning null selects the plan location. A resolved URL
 must remain valid through the fetch. `Download.File.Frames.range` converts a
 half-open chunk range into an inclusive byte range in the encoded object.
 
+## Choose chunk boundaries
+
+Use the default boundaries for Hub files. Changing chunk boundaries can
+change the Xet ID of the same bytes. If you control both ends, pass the
+same strategy on upload and verification. For fixed boundaries use
+`var fixed = try xet.chunker.Fixed.init(16 << 10);` and `fixed.strategy()`.
+
+A custom detector only needs a public `next` method. This one cuts at newlines.
+
+```zig
+const Lines = struct {
+    delimiter: u8 = '\n',
+
+    pub fn next(self: *@This(), _: []const u8, input: []const u8) !?usize {
+        const i = std.mem.findScalar(u8, input, self.delimiter) orelse return null;
+        return i + 1;
+    }
+};
+
+var lines: Lines = .{};
+const strategy = xet.chunker.Strategy.init(&lines);
+const file = try client.upload(reader, .{ .strategy = strategy });
+_ = try client.download(file.file_hash, writer, .{ .strategy = strategy });
+try writer.flush();
+```
+
+The first slice holds earlier bytes of the current chunk. Return a positive
+offset in the new input or `null` to continue. Xet cuts at 128 KiB and calls
+an optional public `reset()` before a file and after every chunk. Keep the
+detector alive and at a stable address. In a batch, set `.strategy` on each
+custom output and give each active file its own detector. These files skip
+the canonical cache and local base reuse and are verified independently.
+
 ## Choose where work runs
 
 The application owns the allocator and I/O runtime. Use thread-safe allocators
@@ -623,17 +673,25 @@ starting workers. Keep borrowed objects at stable addresses until all users
 finish, then release them in reverse order.
 
 By default, the client's transport runtime also schedules parallel hashing.
-To use a separate compute pool, set `compute` before the first transfer.
+To tune compute separately from network concurrency, supply a runtime for
+parallel hashing and verification. This example allows four background
+compute tasks, up to 16 concurrent requests and 32 MiB of read-ahead per file.
 
 ```zig
-var cpu: std.Io.Threaded = .init(gpa, .{ .async_limit = .limited(4) });
+var cpu: std.Io.Threaded = .init(gpa, .{
+    .async_limit = .limited(4),
+    .concurrent_limit = .limited(4),
+});
 defer cpu.deinit();
 client.compute = cpu.io();
 defer client.compute = null;
-
-_ = try client.download(id, writer, .{});
-try writer.flush();
+client.prefetch_bytes = 32 << 20;
+try client.downloadManyConcurrent(outputs, 16);
+for (outputs) |out| try out.writer.flush();
 ```
+
+The runtime limits background workers. Transfer tasks and the caller also
+do work inline. Use OS affinity if you need to restrict physical cores.
 
 For a custom store, set `upload.compute` after `Upload.initConcurrent` or pass
 `.compute` to `Upload.init`. This leaves storage scheduling with its original

@@ -32,8 +32,30 @@ pub const Strategy = struct {
         previous: []const u8,
         input: []const u8,
     ) anyerror!?usize,
-    /// Clears state before a new file
+    /// Clears state before a new file and after each chunk
     reset_fn: ?*const fn (context: *anyopaque) void = null,
+
+    /// Borrow a detector with a public next(previous, input) method returning
+    /// !?usize. Its optional public reset() runs before a file and after each chunk.
+    pub fn init(detector: anytype) Strategy {
+        const T = @TypeOf(detector.*);
+        const Adapter = struct {
+            fn nextChunk(raw: *anyopaque, previous: []const u8, input: []const u8) anyerror!?usize {
+                const self: *T = @ptrCast(@alignCast(raw));
+                return self.next(previous, input);
+            }
+
+            fn resetChunk(raw: *anyopaque) void {
+                const self: *T = @ptrCast(@alignCast(raw));
+                self.reset();
+            }
+        };
+        return .{
+            .context = detector,
+            .next_fn = Adapter.nextChunk,
+            .reset_fn = if (@hasDecl(T, "reset")) Adapter.resetChunk else null,
+        };
+    }
 
     /// Returns a nonzero offset in `input` or null to continue. `previous` contains
     /// earlier bytes of the same chunk. Out-of-range offsets return
@@ -44,7 +66,7 @@ pub const Strategy = struct {
         return boundary;
     }
 
-    /// Resets the borrowed context before a new file
+    /// Resets the borrowed context for a new file or chunk.
     pub fn reset(self: Strategy) void {
         if (self.reset_fn) |reset_fn| reset_fn(self.context);
     }
@@ -64,11 +86,10 @@ pub const Fixed = struct {
 
     /// Returns a strategy that borrows this value at its current address.
     pub fn strategy(self: *Fixed) Strategy {
-        return .{ .context = self, .next_fn = next };
+        return .init(self);
     }
 
-    fn next(raw: *anyopaque, previous: []const u8, input: []const u8) !?usize {
-        const self: *Fixed = @ptrCast(@alignCast(raw));
+    pub fn next(self: *Fixed, previous: []const u8, input: []const u8) !?usize {
         const remaining = self.size -| previous.len;
         if (remaining == 0) return error.InvalidChunkBoundary;
         if (input.len < remaining) return null;
@@ -686,16 +707,14 @@ const RollingHash = struct {
     processed: usize = 0,
 
     fn strategy(self: *RollingHash) Strategy {
-        return .{ .context = self, .next_fn = next, .reset_fn = reset };
+        return .init(self);
     }
 
-    fn reset(raw: *anyopaque) void {
-        const self: *RollingHash = @ptrCast(@alignCast(raw));
+    pub fn reset(self: *RollingHash) void {
         self.* = .{};
     }
 
-    fn next(raw: *anyopaque, previous: []const u8, input: []const u8) !?usize {
-        const self: *RollingHash = @ptrCast(@alignCast(raw));
+    pub fn next(self: *RollingHash, previous: []const u8, input: []const u8) !?usize {
         try std.testing.expectEqual(previous.len, self.processed);
         for (input, 0..) |byte, index| {
             self.hash = self.hash *% 31 +% byte;
@@ -759,16 +778,14 @@ const NeverCuts = struct {
     awaiting_reset: bool = true,
 
     fn strategy(self: *NeverCuts) Strategy {
-        return .{ .context = self, .next_fn = next, .reset_fn = reset };
+        return .init(self);
     }
 
-    fn reset(raw: *anyopaque) void {
-        const self: *NeverCuts = @ptrCast(@alignCast(raw));
+    pub fn reset(self: *NeverCuts) void {
         self.awaiting_reset = true;
     }
 
-    fn next(raw: *anyopaque, previous: []const u8, input: []const u8) !?usize {
-        const self: *NeverCuts = @ptrCast(@alignCast(raw));
+    pub fn next(self: *NeverCuts, previous: []const u8, input: []const u8) !?usize {
         _ = input;
         if (self.awaiting_reset) {
             if (previous.len != 0) self.stale_starts += 1;

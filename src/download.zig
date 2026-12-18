@@ -34,6 +34,9 @@ pub const Output = struct {
     size: ?u64 = null,
     /// Optional local source for a whole-file update.
     base: ?Base = null,
+    /// Custom verification boundaries. Use a separate detector per active file.
+    /// Incompatible with base. Custom outputs are verified independently.
+    strategy: ?@import("chunker.zig").Strategy = null,
 };
 
 /// Limits shared by all readers in one session. Both values must be positive.

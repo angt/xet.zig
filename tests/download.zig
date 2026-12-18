@@ -107,6 +107,10 @@ test "HTTP upload and download support fixed chunk boundaries" {
         .{},
         .{},
         .{},
+        .{},
+        .{},
+        .{},
+        .{},
     };
     var server = try support.Loopback.init(allocator, io, &responses);
     defer server.deinit();
@@ -144,6 +148,10 @@ test "HTTP upload and download support fixed chunk boundaries" {
     responses[5].body = object.bytes;
     responses[6].body = body;
     responses[7].body = object.bytes;
+    responses[8].body = body;
+    responses[9].body = object.bytes;
+    responses[10].body = body;
+    responses[11].body = object.bytes;
     try server.start();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
@@ -185,6 +193,17 @@ test "HTTP upload and download support fixed chunk boundaries" {
     _ = try client.download(published.file_hash, &output.writer, .{ .strategy = fixed.strategy(), .chunks = &recorded });
     try std.testing.expectEqualSlices(xet.hash.Node, nodes, recorded.items[nodes.len..]);
     try std.testing.expectEqualSlices(u8, data, output.written());
+
+    // One writer can be shared in ordered mode. Each file resets its detector.
+    output.clearRetainingCapacity();
+    const out: xet.Client.Output = .{
+        .id = published.file_hash,
+        .writer = &output.writer,
+        .strategy = fixed.strategy(),
+    };
+    try client.downloadManyConcurrent(&.{ out, out }, 1);
+    try std.testing.expectEqualSlices(u8, data, output.written()[0..data.len]);
+    try std.testing.expectEqualSlices(u8, data, output.written()[data.len..]);
     try server.finish();
     const metadata = try xet.shard.Reader.init(server.exchanges.items[3].body);
     try std.testing.expect((try (try metadata.findFile(published.file_hash)).?.sha256()) == null);
@@ -1451,14 +1470,16 @@ test "mixed batches send only the missing middle file and preserve ordered write
     const missing = try xet.hash.file(a, object.nodes);
 
     for ([_]bool{ false, true }) |independent| {
-        var replies = [_]support.HttpResponse{ .{}, .{ .body = object.bytes } };
-        var server = try support.Loopback.init(a, io, &replies);
+        var replies = [_]support.HttpResponse{ .{}, .{ .body = object.bytes }, .{}, .{ .body = object.bytes } };
+        const count: usize = if (independent) 4 else 2;
+        var server = try support.Loopback.init(a, io, replies[0..count]);
         defer server.deinit();
         const url = try server.objectUrl(a);
         defer a.free(url);
         const plan = try makeReconJson(a, url, &object, 3, 0);
         defer a.free(plan);
         replies[0].body = plan;
+        replies[2].body = plan;
         try server.start();
         var cache = try xet.Cache.init(a, io, .{ .max_entries = 3 });
         defer cache.deinit();
@@ -1492,6 +1513,18 @@ test "mixed batches send only the missing middle file and preserve ordered write
                 .{ .id = ids[1], .writer = &right },
             }, 2);
             try std.testing.expectEqualStrings("AAACCCBBB", &buf);
+
+            // The canonical ID is now cached. Neither that hit nor duplicate
+            // writers may suppress a different boundary check on the same ID.
+            var fixed = try xet.chunker.Fixed.init(2);
+            left.end = 0;
+            middle.end = 0;
+            right.end = 0;
+            try std.testing.expectError(error.HashMismatch, client.downloadManyConcurrent(&.{
+                .{ .id = missing, .writer = &left },
+                .{ .id = missing, .writer = &middle, .strategy = fixed.strategy() },
+                .{ .id = missing, .writer = &right },
+            }, 2));
         } else {
             var writer = std.Io.Writer.fixed(&buf);
             try client.downloadMany(&.{
@@ -1502,7 +1535,7 @@ test "mixed batches send only the missing middle file and preserve ordered write
             try std.testing.expectEqualStrings("AAABBBCCC", &buf);
         }
         try server.finish();
-        try std.testing.expectEqual(2, server.exchanges.items.len);
+        try std.testing.expectEqual(count, server.exchanges.items.len);
         try std.testing.expect(std.mem.endsWith(u8, server.exchanges.items[0].target, &xet.hash.toHex(missing)));
         try std.testing.expectEqual(missing, try xet.hash.file(a, nodes.items));
     }
