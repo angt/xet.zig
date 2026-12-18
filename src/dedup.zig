@@ -292,12 +292,6 @@ pub const SessionIndex = struct {
     pub const Checkpoint = struct {
         /// Number of Xorbs when the checkpoint was taken
         xorb_count: usize,
-
-        /// Releases the checkpoint, which owns nothing
-        pub fn deinit(self: *Checkpoint, allocator: std.mem.Allocator) void {
-            _ = allocator;
-            self.* = undefined;
-        }
     };
 
     /// Returns a checkpoint at the current position
@@ -307,9 +301,7 @@ pub const SessionIndex = struct {
 
     /// Removes Xorbs added after the checkpoint and restores any older placements they
     /// shadowed.
-    pub fn rollback(self: *SessionIndex, checkpoint_point: *?Checkpoint) void {
-        const point = checkpoint_point.* orelse return;
-        checkpoint_point.* = null;
+    pub fn rollback(self: *SessionIndex, point: Checkpoint) void {
         while (self.xorbs.items.len > point.xorb_count) {
             const object = self.xorbs.pop().?;
             var it = std.mem.reverseIterator(object.chunks);
@@ -582,7 +574,7 @@ test "session picks the longest occurrence within and across Xorbs and cached sh
     var session = SessionIndex.init(a);
     defer session.deinit();
     try session.addXorb(longer);
-    var point: ?SessionIndex.Checkpoint = session.checkpoint();
+    const point = session.checkpoint();
     try session.addXorb(shorter);
     {
         var match = (try session.source().query(a, hashes[0..3])).?;
@@ -592,7 +584,7 @@ test "session picks the longest occurrence within and across Xorbs and cached sh
         try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
     }
     try expectSessionChunk(&session, hashes[0], "A", 1);
-    session.rollback(&point);
+    session.rollback(point);
     {
         var match = (try session.source().query(a, &.{ hashes[0], hashes[3] })).?;
         defer match.deinit(a);
@@ -621,7 +613,7 @@ test "session rollback restores shadowed mappings and removes new chunks" {
         .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 1 },
         .{ .hash = stable, .byte_range_start = 1, .unpacked_segment_bytes = 2 },
     });
-    var point: ?SessionIndex.Checkpoint = session.checkpoint();
+    const point = session.checkpoint();
     try addSessionXorb(&session, "new", &.{
         .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 3 },
         .{ .hash = added, .byte_range_start = 1, .unpacked_segment_bytes = 4 },
@@ -633,8 +625,7 @@ test "session rollback restores shadowed mappings and removes new chunks" {
     try expectSessionChunk(&session, shared, "newest", 5);
     try expectSessionChunk(&session, added, "newest", 6);
 
-    session.rollback(&point);
-    try std.testing.expect(point == null);
+    session.rollback(point);
     try std.testing.expectEqual(@as(usize, 1), session.xorbs.items.len);
     try expectSessionChunk(&session, shared, "old", 1);
     try expectSessionChunk(&session, stable, "old", 2);
@@ -654,7 +645,7 @@ test "session rollback after insertion allocation failure restores prior mapping
         try addSessionXorb(&session, "old", &.{
             .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 1 },
         });
-        var point: ?SessionIndex.Checkpoint = session.checkpoint();
+        const point = session.checkpoint();
         try addSessionXorb(&session, "new", &.{
             .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 2 },
             .{ .hash = added, .byte_range_start = 1, .unpacked_segment_bytes = 3 },
@@ -665,7 +656,7 @@ test "session rollback after insertion allocation failure restores prior mapping
         }));
         tracker.fail_at = null;
 
-        session.rollback(&point);
+        session.rollback(point);
         try expectSessionChunk(&session, shared, "old", 1);
         try std.testing.expect((try session.source().query(allocator, &.{added})) == null);
     }

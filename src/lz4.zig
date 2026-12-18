@@ -312,6 +312,12 @@ pub fn compressIfSmaller(
     return appendFrame(allocator, input, output, scratch, true);
 }
 
+/// Maximum room used while encoding one frame, including raw blocks.
+pub fn frameBound(size: usize) usize {
+    const blocks = (size + block_size - 1) / block_size;
+    return 15 + size + blocks * 4 + 8;
+}
+
 fn appendFrame(
     allocator: std.mem.Allocator,
     input: []const u8,
@@ -322,8 +328,7 @@ fn appendFrame(
     const frame_start = output.items.len;
     errdefer output.shrinkRetainingCapacity(frame_start);
     if (smaller_only and input.len <= overhead) return false;
-    const block_count = (input.len + block_size - 1) / block_size;
-    try output.ensureUnusedCapacity(allocator, 15 + input.len + block_count * 4 + 8);
+    try output.ensureUnusedCapacity(allocator, frameBound(input.len));
 
     var header: [15]u8 = undefined;
     std.mem.writeInt(u32, header[0..4], magic, .little);

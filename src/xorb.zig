@@ -177,6 +177,17 @@ pub const Serializer = struct {
         self.* = undefined;
     }
 
+    /// Avoid growing a nearly full recycled buffer past the largest
+    /// possible object. Every frame falls back to raw bytes if larger.
+    pub fn reserveFrame(self: *Serializer, allocator: std.mem.Allocator, size: usize, max_bytes: u64, max_chunks: u32) !void {
+        const frame = if (self.compression == .none or size <= lz4.overhead) size else lz4.frameBound(size);
+        const needed = self.output.items.len + 8 + frame;
+        if (needed <= self.output.capacity) return;
+        const limit: usize = @intCast(max_bytes + 8 * max_chunks + footerLength(max_chunks) + 4);
+        if (std.ArrayList(u8).growCapacity(needed) > limit)
+            try self.output.ensureTotalCapacityPrecise(allocator, @max(needed, limit));
+    }
+
     /// Encodes one nonempty chunk using the supplied hash. Returns
     /// `error.InvalidChunkSize` for a size violation or `error.InvalidRange` for too
     /// many chunks.
@@ -228,7 +239,7 @@ pub const Serializer = struct {
         errdefer self.output.shrinkRetainingCapacity(body_length);
         const info_length = footerLength(chunk_count);
         const out = &self.output;
-        try out.ensureUnusedCapacity(allocator, info_length + 4);
+        try out.ensureTotalCapacityPrecise(allocator, body_length + info_length + 4);
         out.appendSliceAssumeCapacity("XETBLOB\x01");
         out.appendSliceAssumeCapacity(&object_hash);
         out.appendSliceAssumeCapacity("XBLBHSH\x00");

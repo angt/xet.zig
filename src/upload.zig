@@ -65,7 +65,7 @@ pub const Operation = struct {
     }
 
     fn release(self: *Operation, failed: bool) void {
-        self.work.deinit(self.session.allocator);
+        self.work.deinit(self.session.core.allocator);
         self.session.completeOperation(failed);
         self.* = undefined;
     }
@@ -85,6 +85,104 @@ const test_hook = if (builtin.is_test) struct {
 
     var finish: ?Hook = null;
 } else struct {};
+
+/// State shared by HTTP and caller-managed uploads. The adapter supplies the
+/// destination and lookup strategy. No HTTP types are needed here.
+pub const Core = struct {
+    // Only one file can own the writer. Queued work can be withdrawn
+    // on rollback. Direct stores can optionally retain file results.
+    const State = union(enum) {
+        open,
+        queued: *Session,
+        direct: ?*std.ArrayList(storage.PublishResult),
+        closed,
+        publishing,
+        published,
+    };
+
+    allocator: std.mem.Allocator,
+    packing: storage.Packing,
+    index: dedup.SessionIndex,
+    read_buffer: []u8 = &.{},
+    writes: ?concurrent.UploadStore = null,
+    state: State = .open,
+    generation: u64 = 0,
+    // Only chunks buffered before the latest index update can benefit.
+    recheck: u32 = 0,
+
+    pub fn init(a: std.mem.Allocator, destination: storage.Store, io: ?std.Io) Core {
+        return .{
+            .allocator = a,
+            .packing = .init(a, storage.noStore(), destination, .lz4),
+            .index = .{ .allocator = a, .global = .{ .io = io } },
+        };
+    }
+
+    pub fn deinit(self: *Core) void {
+        std.debug.assert(self.state != .queued and self.state != .direct);
+        if (self.writes) |*writes| writes.deinit();
+        self.allocator.free(self.read_buffer);
+        self.packing.deinit();
+        self.index.deinit();
+    }
+
+    pub fn checkOpen(self: *const Core) !void {
+        switch (self.state) {
+            .open => {},
+            .queued, .direct => return error.ActiveFile,
+            .closed => return error.InputClosed,
+            .publishing, .published => return error.AlreadyFinished,
+        }
+        if (self.packing.writer.lost) return error.OperationFailed;
+    }
+
+    pub fn begin(self: *Core, file: *File, opts: storage.PublisherOptions, stats: ?*Stats, output: State) !void {
+        try self.checkOpen();
+        // A caller-supplied chunker can reenter the session from reset.
+        self.state = output;
+        errdefer self.state = .open;
+        self.packing.writer.new_xorb_listener = .{ .context = self, .callback = addXorb };
+        file.* = .{ .session = self, .point = self.index.checkpoint() };
+        try self.packing.beginInto(&file.publisher, opts);
+        file.publisher.progress.stats = stats;
+    }
+
+    fn release(self: *Core) void {
+        self.state = .open;
+        self.generation +%= 1;
+    }
+
+    fn addXorb(raw: *anyopaque, object: shard.Xorb) !void {
+        const self: *Core = @ptrCast(@alignCast(raw));
+        try self.index.addXorb(object);
+        self.recheck = 0;
+    }
+
+    /// Reuse a completed upload's buffer only while packing more data.
+    /// The packing writer and queue share the session allocator.
+    pub fn enqueue(self: *Core, item: storage.Object, owner: ?std.mem.Allocator) !void {
+        const queue = &self.writes.?;
+        if (owner != null and (self.state == .direct or self.state == .queued))
+            return queue.enqueueXorb(item, &self.packing.writer.serializer.output);
+        try queue.enqueue(item, owner);
+    }
+
+    /// The caller has either drained manual operations or arranged direct
+    /// delivery. Never publish metadata until all data writes have succeeded.
+    pub fn publish(self: *Core, final: bool) !void {
+        const sealed = self.state == .closed;
+        self.state = .publishing;
+        if (!sealed) try self.packing.seal();
+        if (self.writes) |*writes| writes.finish() catch |err| {
+            // A closed queue can be drained again, including its first error.
+            if (sealed) self.state = .closed;
+            return err;
+        };
+        try self.packing.publish();
+        if (!final) self.packing.nextBatch();
+        self.state = if (final) .published else .open;
+    }
+};
 
 /// One producer plans files and calls `next`. Workers may complete issued operations
 /// concurrently. Keep the session at a stable address while in use.
@@ -113,23 +211,14 @@ pub const Session = struct {
 
     /// Optional packing and deduplication counters. Set before the first file.
     stats: ?*Stats = null,
-    /// Allocator for queued payloads and metadata
-    allocator: std.mem.Allocator,
+    core: Core,
     /// Caller-owned index consulted after the session index. Keep it alive during use.
     external_source: ?dedup.Source,
     /// Whether dedup hits are queued as reference operations
     report_references: bool,
-    /// Chunks stored by this session
-    index: dedup.SessionIndex,
-    /// Shared Xorb and metadata batch
-    packing: storage.Packing,
     /// Optional runtime for parallel chunking and hashing. Storage writes keep their
     /// own runtime.
     compute: ?std.Io,
-    /// Reused by streaming uploads.
-    read_buffer: []u8 = &.{},
-    /// Active only when the session schedules the storage writes
-    writes: ?concurrent.UploadStore = null,
     /// Work waiting for `next`
     queue: std.ArrayList(QueueNode) = .empty,
     /// First entry of `queue` that was not issued
@@ -138,19 +227,8 @@ pub const Session = struct {
     in_flight: std.atomic.Value(usize) = .init(0),
     /// True once a worker reports a failure
     operation_failed: std.atomic.Value(bool) = .init(false),
-    /// True while the input is closed
-    closed: bool = false,
-    /// File that currently owns the session
-    active: ?u64 = null,
     /// Caller identifier for the active file
     file_id: FileId = undefined,
-    /// Identifier for the next file
-    next_id: u64 = 0,
-
-    /// File the current checkpoint belongs to
-    point_gen: ?u64 = null,
-    /// Checkpoint a failed file rolls back to
-    point: ?dedup.SessionIndex.Checkpoint = null,
 
     /// Queues Xorb writes and optional references for the caller. Drain `next` during
     /// ingestion to bound memory, call `close`, then drain again before `finish`. The
@@ -161,11 +239,9 @@ pub const Session = struct {
         opts: module.Options,
     ) Session {
         return .{
-            .allocator = allocator,
+            .core = .init(allocator, destination, opts.compute),
             .external_source = opts.dedup_source,
             .report_references = opts.report_references,
-            .index = .{ .allocator = allocator, .global = .{ .io = opts.compute } },
-            .packing = .init(allocator, storage.noStore(), destination, .lz4),
             .compute = opts.compute,
         };
     }
@@ -180,23 +256,18 @@ pub const Session = struct {
         limits: Limits,
     ) !Session {
         var session = init(allocator, destination, .{ .compute = io, .report_references = false });
-        session.writes = try .init(allocator, io, destination, limits);
+        session.core.writes = try .init(allocator, io, destination, limits);
         return session;
     }
 
     /// Releases queued work and cancels internal writes. Release the active file and
     /// consume every operation issued to the caller first.
     pub fn deinit(self: *Session) void {
-        std.debug.assert(self.active == null);
         std.debug.assert(self.in_flight.load(.acquire) == 0);
-        if (self.writes) |*writes| writes.deinit();
-        for (self.queue.items[self.queue_head..]) |node| {
-            node.work.deinit(self.allocator);
-        }
-        self.allocator.free(self.read_buffer);
-        self.queue.deinit(self.allocator);
-        self.packing.deinit();
-        self.index.deinit();
+        const a = self.core.allocator;
+        for (self.queue.items[self.queue_head..]) |node| node.work.deinit(a);
+        self.queue.deinit(a);
+        self.core.deinit();
         self.* = undefined;
     }
 
@@ -208,27 +279,13 @@ pub const Session = struct {
         file_id: FileId,
         opts: storage.PackOptions,
     ) !void {
-        if (self.packing.batch.finished) return error.AlreadyFinished;
-        if (self.closed) return error.InputClosed;
-        if (self.operation_failed.load(
-            .acquire,
-        ) or self.packing.writer.lost) return error.OperationFailed;
-        if (self.active != null) return error.ActiveFile;
-        const id = self.next_id;
-        self.next_id +%= 1;
-        self.active = id;
+        if (self.operation_failed.load(.acquire)) return error.OperationFailed;
+        var options = storage.PublisherOptions.fromPack(opts);
+        options.dedup_source = self.source();
+        options.io = self.compute;
+        options.operation_listener = .{ .context = self, .callback = enqueue };
+        try self.core.begin(file, options, self.stats, .{ .queued = self });
         self.file_id = file_id;
-        self.point_gen = id;
-        self.point = self.index.checkpoint();
-        var pub_opts = storage.PublisherOptions.fromPack(opts);
-        pub_opts.dedup_source = self.source();
-        pub_opts.io = self.compute;
-        self.packing.writer.new_xorb_listener = .{ .context = self, .callback = addXorb };
-        pub_opts.operation_listener = .{ .context = self, .callback = enqueue };
-        errdefer self.rollback(id);
-        file.* = .{ .session = self, .id = id };
-        try self.packing.beginInto(&file.publisher, pub_opts);
-        file.publisher.progress.stats = self.stats;
     }
 
     /// Streams a file from a reader and queues its plan for publication.
@@ -238,10 +295,23 @@ pub const Session = struct {
         reader: *std.Io.Reader,
         opts: storage.PackOptions,
     ) !storage.PublishResult {
+        return self.addPrefixed(file_id, reader, &.{}, &.{}, opts);
+    }
+
+    /// The reader starts after the trusted chunks and the unfinished tail.
+    /// The chunks follow the same contract as addChunks. All slices are borrowed.
+    pub fn addPrefixed(
+        self: *Session,
+        file_id: FileId,
+        reader: *std.Io.Reader,
+        chunks: []const chunker.Chunk,
+        tail: []const u8,
+        opts: storage.PackOptions,
+    ) !storage.PublishResult {
         var file: module.File = undefined;
         try self.beginFile(&file, file_id, opts);
         defer file.deinit();
-        return finishReader(&file, reader);
+        return finishPrefixed(&file, reader, chunks, tail);
     }
 
     /// Adds a whole in-memory file and queues its plan for publication.
@@ -288,31 +358,30 @@ pub const Session = struct {
 
     /// Closes input and queues the final Xorb. Drain any remaining operations.
     pub fn close(self: *Session) !void {
-        if (self.closed) return;
-        if (self.active != null) return error.ActiveFile;
-        if (self.operation_failed.load(
-            .acquire,
-        ) or self.packing.writer.lost) return error.OperationFailed;
-        if (self.packing.writer.count() == 0) {
-            self.closed = true;
-            return;
+        if (self.core.state == .closed or self.core.state == .published) return;
+        try self.core.checkOpen();
+        if (self.operation_failed.load(.acquire)) return error.OperationFailed;
+        if (self.core.packing.writer.count() != 0) {
+            _ = self.core.packing.writer.installOperationListener(.{ .context = self, .callback = enqueueFinal });
+            try self.core.packing.seal();
         }
-        _ = self.packing.writer.installOperationListener(.{
-            .context = self,
-            .callback = enqueueFinal,
-        });
-        try self.packing.seal();
-        self.closed = true;
+        self.core.state = .closed;
     }
 
     /// Publishes the shard metadata. Manual dispatch requires `close` and returns
     /// `error.PendingOperations` for queued or unfinished work. Concurrent sessions
     /// close input and drain internal writes automatically.
     pub fn finish(self: *Session) !void {
-        if (self.active != null) return error.ActiveFile;
-        if (self.operation_failed.load(
-            .acquire,
-        ) or self.packing.writer.lost) return error.OperationFailed;
+        return self.publish(true);
+    }
+
+    fn publish(self: *Session, final: bool) !void {
+        switch (self.core.state) {
+            .queued, .direct => return error.ActiveFile,
+            .publishing, .published => return error.AlreadyFinished,
+            .open, .closed => {},
+        }
+        if (self.operation_failed.load(.acquire) or self.core.packing.writer.lost) return error.OperationFailed;
         if (builtin.is_test) {
             if (test_hook.finish) |hook| {
                 test_hook.finish = null;
@@ -320,15 +389,13 @@ pub const Session = struct {
             }
         }
         if (self.pending() != 0) return error.PendingOperations;
-        if (self.operation_failed.load(
-            .acquire,
-        ) or self.packing.writer.lost) return error.OperationFailed;
-        if (self.writes) |*writes| {
+        // The last operation can fail just before pending() reaches zero.
+        if (self.operation_failed.load(.acquire)) return error.OperationFailed;
+        if (self.core.state == .open) {
+            if (self.core.writes == null) return error.InputOpen;
             try self.close();
-            try writes.finish();
         }
-        if (!self.closed) return error.InputOpen;
-        return self.packing.publish();
+        try self.core.publish(final);
     }
 
     /// Closes and publishes this batch, then reopens input with the same deduplication
@@ -336,9 +403,7 @@ pub const Session = struct {
     /// operations and retry.
     pub fn flushBatch(self: *Session) !void {
         try self.close();
-        try self.finish();
-        self.packing.nextBatch();
-        self.closed = false;
+        try self.publish(false);
     }
 
     /// Returns the number of queued and issued operations for the caller
@@ -347,7 +412,7 @@ pub const Session = struct {
     }
 
     fn source(self: *Session) dedup.Source {
-        const external = self.external_source orelse return self.index.source();
+        const external = self.external_source orelse return self.core.index.source();
         return .{
             .context = self,
             .query_fn = query,
@@ -357,7 +422,7 @@ pub const Session = struct {
 
     fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
         const self: *Session = @ptrCast(@alignCast(raw));
-        return self.index.source().mayContain(hash) or
+        return self.core.index.source().mayContain(hash) or
             if (self.external_source) |external| external.mayContain(hash) else false;
     }
 
@@ -367,14 +432,14 @@ pub const Session = struct {
         hashes: []const hashing.Hash,
     ) !?dedup.Match {
         const self: *Session = @ptrCast(@alignCast(raw));
-        if (try self.index.source().query(allocator, hashes)) |found| return found;
+        if (try self.core.index.source().query(allocator, hashes)) |found| return found;
         if (self.external_source) |external| return external.query(allocator, hashes);
         return null;
     }
 
     fn enqueue(raw: *anyopaque, operation: storage.Operation) !storage.OperationDisposition {
         const self: *Session = @ptrCast(@alignCast(raw));
-        return self.push(self.active, self.file_id, operation);
+        return self.push(self.core.generation, self.file_id, operation);
     }
 
     /// The final Xorb belongs to the session even when its chunks span files
@@ -391,23 +456,21 @@ pub const Session = struct {
         operation: storage.Operation,
     ) !storage.OperationDisposition {
         if (operation == .reference and !self.report_references) return .release;
-        if (operation == .store) {
-            if (self.writes) |*writes| {
-                try writes.enqueue(operation.store.item, operation.store.allocator);
-                return .retain;
-            }
+        if (operation == .store and self.core.writes != null) {
+            try self.core.enqueue(operation.store.item, operation.store.allocator);
+            return .retain;
         }
-        try self.queue.ensureUnusedCapacity(self.allocator, 1);
+        try self.queue.ensureUnusedCapacity(self.core.allocator, 1);
         const work: Work = switch (operation) {
             .store => |owned| .{ .store = owned.item },
             .reference => |ref| .{ .reference = .{
                 .file_id = file_id orelse return error.MissingFile,
                 .xorb_hash = ref.xorb_hash,
                 .chunk_index_start = ref.chunk_index_start,
-                .nodes = try self.allocator.dupe(hashing.Node, ref.nodes),
+                .nodes = try self.core.allocator.dupe(hashing.Node, ref.nodes),
             } },
         };
-        const owner = if (work == .store and self.packing.writer.carries_committed) null else gen;
+        const owner = if (work == .store and self.core.packing.writer.carries_committed) null else gen;
         self.queue.appendAssumeCapacity(.{ .gen = owner, .work = work });
         return if (operation == .store) .retain else .release;
     }
@@ -426,17 +489,11 @@ pub const Session = struct {
     }
 
     /// Discards unissued work for one generation while callers keep issued operations
-    fn rollback(self: *Session, id: u64) void {
-        if (self.active == id) self.active = null;
-        if (self.point_gen == id) {
-            self.point_gen = null;
-            self.packing.writer.new_xorb_listener = .{ .context = self, .callback = addXorb };
-            self.index.rollback(&self.point);
-        }
+    fn discard(self: *Session, id: u64) void {
         var keep = self.queue_head;
         for (self.queue.items[self.queue_head..]) |node| {
             if (node.gen == id) {
-                node.work.deinit(self.allocator);
+                node.work.deinit(self.core.allocator);
             } else {
                 self.queue.items[keep] = node;
                 keep += 1;
@@ -444,28 +501,9 @@ pub const Session = struct {
         }
         self.queue.shrinkRetainingCapacity(keep);
         if (self.queue_head == self.queue.items.len) {
-            self.queue.clearAndFree(self.allocator);
+            self.queue.clearAndFree(self.core.allocator);
             self.queue_head = 0;
         }
-    }
-
-    fn addXorb(raw: *anyopaque, object: shard.Xorb) !void {
-        const self: *Session = @ptrCast(@alignCast(raw));
-        try self.index.addXorb(object);
-    }
-
-    fn finishFile(self: *Session, publisher: *storage.Publisher) !storage.PublishResult {
-        errdefer publisher.abort();
-        const result = try self.packing.endFile(publisher);
-        self.commit();
-        self.active = null;
-        return result;
-    }
-
-    fn commit(self: *Session) void {
-        if (self.point) |*point| point.deinit(self.allocator);
-        self.point = null;
-        self.point_gen = null;
     }
 
     fn completeOperation(self: *Session, failed: bool) void {
@@ -475,16 +513,12 @@ pub const Session = struct {
     }
 };
 
-/// An incremental file. Use `write`, `reuse` or the embedded writer. Call `deinit`
-/// even after a successful `finish`.
-pub const File = FileFor(Session, Session.rollback, Session.finishFile);
-
 const IndexedMode = enum { prefix, after_miss, all };
 
 /// The HTTP backend probes the leading runs before fetching a base plan.
 /// Its first remaining gap starts with a known miss.
 pub fn indexed(
-    file: anytype,
+    file: *File,
     io: std.Io,
     source: std.Io.File,
     nodes: []const hashing.Node,
@@ -493,220 +527,228 @@ pub fn indexed(
     return file.writeRange(io, source, file.publisher.size, nodes, mode);
 }
 
-/// The queue and HTTP backends differ only in how they roll back or commit a file.
-pub fn FileFor(comptime Owner: type, comptime rollback: anytype, comptime finishFile: anytype) type {
-    return struct {
-        const Self = @This();
-        /// Session the file belongs to
-        session: *Owner,
-        /// Identifies the file inside the session
-        id: u64,
-        /// Scratch borrowed only by this file for indexed reads.
-        scratch: []u8 = &.{},
-        /// Packs the file bytes
-        publisher: storage.Publisher = undefined,
-        /// Standard writer that forwards to `write` and keeps the first error
-        interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
-        /// First error raised through the writer interface
-        err: ?anyerror = null,
-        /// Lifecycle state of the file
-        state: enum { active, finished, failed } = .active,
+/// An incremental file on either backend. Release it even after finish.
+pub const File = struct {
+    session: *Core,
+    point: dedup.SessionIndex.Checkpoint,
+    /// Scratch borrowed only by this file for indexed reads.
+    scratch: []u8 = &.{},
+    /// Packs the file bytes
+    publisher: storage.Publisher = undefined,
+    /// Standard writer that forwards to `write` and keeps the first error
+    interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    /// First error raised through the writer interface
+    err: ?anyerror = null,
+    /// Lifecycle state of the file
+    state: enum { active, finished, failed } = .active,
 
-        /// Releases the file and rolls back uncommitted work. Storage writes already
-        /// issued can still finish.
-        pub fn deinit(self: *Self) void {
-            if (self.session.active == self.id and self.state != .finished) {
-                self.publisher.abort();
-                rollback(self.session, self.id);
+    /// Releases the file and rolls back uncommitted work. Storage writes already
+    /// issued can still finish.
+    pub fn deinit(self: *File) void {
+        if (self.state == .active) self.fail();
+        self.publisher.deinit();
+        self.* = undefined;
+    }
+
+    fn rollback(self: *File) void {
+        const session = self.session;
+        self.state = .failed;
+        session.index.rollback(self.point);
+        if (session.state == .queued) session.state.queued.discard(session.generation);
+        session.release();
+    }
+
+    fn requireActive(self: *const File) !void {
+        if (self.state == .failed) return error.WriteFailed;
+        if (self.state == .finished) return error.AlreadyFinished;
+    }
+
+    fn fail(self: *File) void {
+        self.publisher.abort();
+        self.rollback();
+    }
+
+    /// Appends bytes. A failed write ends the file and rolls back its plan.
+    pub fn write(self: *File, input: []const u8) !void {
+        try self.requireActive();
+        errdefer self.fail();
+        try self.publisher.write(input);
+    }
+
+    /// Appends a previously scanned range. The caller supplies its chunk
+    /// boundaries and hashes in order, separate from the output chunk list.
+    /// Reads and verifies only missing chunks. As with reuse, a stored run
+    /// omits the optional whole-file SHA-256.
+    pub fn writeIndexed(self: *File, io: std.Io, file: std.Io.File, offset: u64, nodes: []const hashing.Node) !void {
+        _ = try self.writeRange(io, file, offset, nodes, .all);
+    }
+
+    fn writeRange(self: *File, io: std.Io, file: std.Io.File, offset: u64, nodes: []const hashing.Node, mode: IndexedMode) !usize {
+        try self.requireActive();
+        errdefer self.fail();
+        if (nodes.len == 0) return 0;
+        const c = &self.publisher.chunker;
+        if (self.publisher.pending_len != 0 and (c.pending.items.len == 0 or c.returned_pending))
+            try self.publisher.writePrepared(&.{});
+        const session = self.session;
+        const index = self.publisher.opts.dedup_source.?;
+        const writer = &session.packing.writer;
+        const opts = &self.publisher.opts;
+        var at = offset;
+        var remaining = nodes;
+        while (remaining.len != 0) {
+            // A flush makes new matches visible. Stop looking ahead at that point.
+            const room = opts.max_xorb_size -| writer.rawSize();
+            const limit = @min(remaining.len, storage.dedup_window, @max(1, opts.max_xorb_chunks -| writer.count()));
+            var len: usize = 0;
+            var count: usize = 0;
+            var hashes: [2 * storage.dedup_window - 1]hashing.Hash = undefined;
+            var filled: usize = 0;
+            var hit: ?dedup.Match = null;
+            defer if (hit) |*match| match.deinit(session.allocator);
+            for (remaining[0..limit]) |node| {
+                const known_miss = mode == .after_miss and count == 0 and remaining.len == nodes.len;
+                if (!known_miss and index.mayContain(node.hash)) {
+                    // Each candidate gets a full window, including after a run of misses.
+                    const end = @min(remaining.len, count + storage.dedup_window);
+                    for (hashes[filled..end], remaining[filled..end]) |*h, n| h.* = n.hash;
+                    filled = end;
+                    hit = try index.query(session.allocator, hashes[count..end]);
+                    if (hit != null) break;
+                }
+                if (mode == .prefix) return nodes.len - remaining.len;
+                if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidChunkSize;
+                len += @intCast(node.size);
+                count += 1;
+                if (len >= room) break;
             }
-            self.publisher.deinit();
-            self.* = undefined;
-        }
-
-        fn requireActive(self: *const Self) !void {
-            if (self.state == .failed) return error.WriteFailed;
-            if (self.state == .finished) return error.AlreadyFinished;
-        }
-
-        fn fail(self: *Self) void {
-            self.state = .failed;
-            self.publisher.abort();
-            rollback(self.session, self.id);
-        }
-
-        /// Appends bytes. A failed write ends the file and rolls back its plan.
-        pub fn write(self: *Self, input: []const u8) !void {
-            try self.requireActive();
-            errdefer self.fail();
-            try self.publisher.write(input);
-        }
-
-        /// Appends a previously scanned range. The caller supplies its chunk
-        /// boundaries and hashes in order, separate from the output chunk list.
-        /// Reads and verifies only missing chunks. As with reuse, a stored run
-        /// omits the optional whole-file SHA-256.
-        pub fn writeIndexed(self: *Self, io: std.Io, file: std.Io.File, offset: u64, nodes: []const hashing.Node) !void {
-            _ = try self.writeRange(io, file, offset, nodes, .all);
-        }
-
-        fn writeRange(self: *Self, io: std.Io, file: std.Io.File, offset: u64, nodes: []const hashing.Node, mode: IndexedMode) !usize {
-            try self.requireActive();
-            errdefer self.fail();
-            if (nodes.len == 0) return 0;
-            const c = &self.publisher.chunker;
-            if (self.publisher.pending_len != 0 and (c.pending.items.len == 0 or c.returned_pending))
-                try self.publisher.writePrepared(&.{});
-            const session = self.session;
-            const index = self.publisher.opts.dedup_source.?;
-            const writer = &session.packing.writer;
-            const opts = &self.publisher.opts;
-            var at = offset;
-            var remaining = nodes;
-            while (remaining.len != 0) {
-                // A flush makes new matches visible. Stop looking ahead at that point.
-                const room = opts.max_xorb_size -| writer.rawSize();
-                const limit = @min(remaining.len, storage.dedup_window, @max(1, opts.max_xorb_chunks -| writer.count()));
-                var len: usize = 0;
-                var count: usize = 0;
-                var hashes: [2 * storage.dedup_window - 1]hashing.Hash = undefined;
-                var filled: usize = 0;
-                var hit: ?dedup.Match = null;
-                defer if (hit) |*match| match.deinit(session.allocator);
-                for (remaining[0..limit]) |node| {
-                    const known_miss = mode == .after_miss and count == 0 and remaining.len == nodes.len;
-                    if (!known_miss and index.mayContain(node.hash)) {
-                        // Each candidate gets a full window, including after a run of misses.
-                        const end = @min(remaining.len, count + storage.dedup_window);
-                        for (hashes[filled..end], remaining[filled..end]) |*h, n| h.* = n.hash;
-                        filled = end;
-                        hit = try index.query(session.allocator, hashes[count..end]);
-                        if (hit != null) break;
-                    }
-                    if (mode == .prefix) return nodes.len - remaining.len;
-                    if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidChunkSize;
-                    len += @intCast(node.size);
-                    count += 1;
-                    if (len >= room) break;
-                }
-                if (count != 0) {
-                    const next = std.math.add(u64, at, len) catch return error.FileTooLarge;
-                    try self.readMisses(io, file, at, remaining[0..count], len);
-                    at = next;
-                    remaining = remaining[count..];
-                }
-                if (hit) |match| {
-                    for (match.nodes, remaining[0..match.nodes.len]) |actual, expected| {
-                        if (actual.size != expected.size) return error.InvalidDedupMatch;
-                    }
-                    try self.publisher.reuseWithHashes(match.xorb_hash, match.chunk_index_start, match.nodes, hashes[count..][0..match.nodes.len]);
-                    at = std.math.add(u64, at, try match.unpackedBytes()) catch return error.FileTooLarge;
-                    remaining = remaining[match.nodes.len..];
-                }
+            if (count != 0) {
+                const next = std.math.add(u64, at, len) catch return error.FileTooLarge;
+                try self.readMisses(io, file, at, remaining[0..count], len);
+                at = next;
+                remaining = remaining[count..];
             }
-            return nodes.len;
-        }
-
-        fn readMisses(self: *Self, io: std.Io, file: std.Io.File, at: u64, nodes: []const hashing.Node, len: usize) !void {
-            const buf = if (len <= self.scratch.len) self.scratch else try readBuffer(self.session);
-            if (len > buf.len) return error.InvalidChunkSize;
-            const compute = self.publisher.opts.io orelse io;
-            var batch: [storage.dedup_window]chunker.Chunk = undefined;
-            const chunks = batch[0..nodes.len];
-            // Keep reads on the file runtime when hashing uses a separate pool.
-            const lanes = 8;
-            if (len >= lanes * constants.max_chunk_size and std.meta.eql(io, compute)) {
-                var jobs: [lanes - 1]std.Io.Future(anyerror!void) = undefined;
-                var start: usize = 0;
-                var offset: usize = 0;
-                for (&jobs, 1..) |*job, i| {
-                    // Balance bytes without splitting a chunk.
-                    var end = start;
-                    var next = offset;
-                    while (next < i * len / lanes) : (end += 1) next += @intCast(nodes[end].size);
-                    job.* = io.async(readChunks, .{ io, file, at + offset, buf[offset..next], nodes[start..end], chunks[start..end], null });
-                    offset = next;
-                    start = end;
+            if (hit) |match| {
+                for (match.nodes, remaining[0..match.nodes.len]) |actual, expected| {
+                    if (actual.size != expected.size) return error.InvalidDedupMatch;
                 }
-                var result = readChunks(io, file, at + offset, buf[offset..len], nodes[start..], chunks[start..], null);
-                // Join every reader. Cancellation takes precedence over a stale range.
-                var it = std.mem.reverseIterator(&jobs);
-                while (it.nextPtr()) |job| job.await(io) catch |err| {
-                    result catch |prev| if (prev == error.Canceled) continue;
-                    result = err;
-                };
-                try result;
-            } else try readChunks(io, file, at, buf[0..len], nodes, chunks, compute);
-            try self.publisher.writeMisses(chunks);
-        }
-
-        fn readChunks(
-            io: std.Io,
-            file: std.Io.File,
-            at: u64,
-            buf: []u8,
-            nodes: []const hashing.Node,
-            chunks: []chunker.Chunk,
-            compute: ?std.Io,
-        ) anyerror!void {
-            if (try file.readPositionalAll(io, buf, at) != buf.len) return error.SizeMismatch;
-            var pos: usize = 0;
-            for (chunks, nodes) |*chunk, node| {
-                chunk.data = buf[pos..][0..@intCast(node.size)];
-                pos += chunk.data.len;
-            }
-            if (compute != null and chunker.canBatch(buf.len)) {
-                chunker.hashBatch(compute.?, chunks);
-            } else {
-                for (chunks, 0..) |*chunk, i| {
-                    // Repeated nodes still require byte-for-byte verification.
-                    chunk.hash = if (i != 0 and hashing.eql(nodes[i - 1].hash, nodes[i].hash) and
-                        storage.Publisher.equalRun(chunks[i - 1].data, chunk.data))
-                        chunks[i - 1].hash
-                    else
-                        hashing.data(chunk.data);
-                }
-            }
-            for (chunks, nodes) |chunk, expected| {
-                if (!hashing.eql(chunk.hash, expected.hash)) return error.HashMismatch;
+                try self.publisher.reuseWithHashes(match.xorb_hash, match.chunk_index_start, match.nodes, hashes[count..][0..match.nodes.len]);
+                at = std.math.add(u64, at, try match.unpackedBytes()) catch return error.FileTooLarge;
+                remaining = remaining[match.nodes.len..];
             }
         }
+        return nodes.len;
+    }
 
-        /// Appends a run already present at the destination. The caller guarantees
-        /// that the nodes match the stored Xorb and the splice respects the new file's
-        /// chunk boundaries. Reuse computes the Xet ID and skips the optional
-        /// whole-file SHA-256.
-        pub fn reuse(self: *Self, run: Session.Run) !void {
-            try self.requireActive();
-            errdefer self.fail();
-            try self.publisher.reuse(run.xorb_hash, run.chunk_index_start, run.nodes);
-        }
-
-        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-            const self: *Self = @alignCast(@fieldParentPtr("interface", w));
-            for (data[0 .. data.len - 1]) |part| self.write(part) catch |err| {
-                self.err = err;
-                return error.WriteFailed;
+    fn readMisses(self: *File, io: std.Io, file: std.Io.File, at: u64, nodes: []const hashing.Node, len: usize) !void {
+        const buf = if (len <= self.scratch.len) self.scratch else try readBuffer(self.session);
+        if (len > buf.len) return error.InvalidChunkSize;
+        const compute = self.publisher.opts.io orelse io;
+        var batch: [storage.dedup_window]chunker.Chunk = undefined;
+        const chunks = batch[0..nodes.len];
+        // Keep reads on the file runtime when hashing uses a separate pool.
+        const lanes = 8;
+        if (len >= lanes * constants.max_chunk_size and std.meta.eql(io, compute)) {
+            var jobs: [lanes - 1]std.Io.Future(anyerror!void) = undefined;
+            var start: usize = 0;
+            var offset: usize = 0;
+            for (&jobs, 1..) |*job, i| {
+                // Balance bytes without splitting a chunk.
+                var end = start;
+                var next = offset;
+                while (next < i * len / lanes) : (end += 1) next += @intCast(nodes[end].size);
+                job.* = io.async(readChunks, .{ io, file, at + offset, buf[offset..next], nodes[start..end], chunks[start..end], null });
+                offset = next;
+                start = end;
+            }
+            var result = readChunks(io, file, at + offset, buf[offset..len], nodes[start..], chunks[start..], null);
+            // Join every reader. Cancellation takes precedence over a stale range.
+            var it = std.mem.reverseIterator(&jobs);
+            while (it.nextPtr()) |job| job.await(io) catch |err| {
+                result catch |prev| if (prev == error.Canceled) continue;
+                result = err;
             };
-            for (0..splat) |_| self.write(data[data.len - 1]) catch |err| {
-                self.err = err;
-                return error.WriteFailed;
-            };
-            return std.Io.Writer.countSplat(data, splat);
-        }
+            try result;
+        } else try readChunks(io, file, at, buf[0..len], nodes, chunks, compute);
+        try self.publisher.writeMisses(chunks);
+    }
 
-        /// Queues the file for `flushBatch` or session `finish`. The file still needs
-        /// `deinit`.
-        pub fn finish(self: *Self) !storage.PublishResult {
-            try self.requireActive();
-            self.state = .finished;
-            errdefer self.state = .failed;
-            errdefer rollback(self.session, self.id);
-            return finishFile(self.session, &self.publisher);
+    fn readChunks(
+        io: std.Io,
+        file: std.Io.File,
+        at: u64,
+        buf: []u8,
+        nodes: []const hashing.Node,
+        chunks: []chunker.Chunk,
+        compute: ?std.Io,
+    ) anyerror!void {
+        if (try file.readPositionalAll(io, buf, at) != buf.len) return error.SizeMismatch;
+        var pos: usize = 0;
+        for (chunks, nodes) |*chunk, node| {
+            chunk.data = buf[pos..][0..@intCast(node.size)];
+            pos += chunk.data.len;
         }
-    };
-}
+        if (compute != null and chunker.canBatch(buf.len)) {
+            chunker.hashBatch(compute.?, chunks);
+        } else {
+            for (chunks, 0..) |*chunk, i| {
+                // Repeated nodes still require byte-for-byte verification.
+                chunk.hash = if (i != 0 and hashing.eql(nodes[i - 1].hash, nodes[i].hash) and
+                    storage.Publisher.equalRun(chunks[i - 1].data, chunk.data))
+                    chunks[i - 1].hash
+                else
+                    hashing.data(chunk.data);
+            }
+        }
+        for (chunks, nodes) |chunk, expected| {
+            if (!hashing.eql(chunk.hash, expected.hash)) return error.HashMismatch;
+        }
+    }
 
-fn readBuffer(session: anytype) ![]u8 {
+    /// Appends a run already present at the destination. The caller guarantees
+    /// that the nodes match the stored Xorb and the splice respects the new file's
+    /// chunk boundaries. Reuse computes the Xet ID and skips the optional
+    /// whole-file SHA-256.
+    pub fn reuse(self: *File, run: Session.Run) !void {
+        try self.requireActive();
+        errdefer self.fail();
+        try self.publisher.reuse(run.xorb_hash, run.chunk_index_start, run.nodes);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *File = @alignCast(@fieldParentPtr("interface", w));
+        for (data[0 .. data.len - 1]) |part| self.write(part) catch |err| {
+            self.err = err;
+            return error.WriteFailed;
+        };
+        for (0..splat) |_| self.write(data[data.len - 1]) catch |err| {
+            self.err = err;
+            return error.WriteFailed;
+        };
+        return std.Io.Writer.countSplat(data, splat);
+    }
+
+    /// Queues the file for `flushBatch` or session `finish`. The file still needs
+    /// `deinit`.
+    pub fn finish(self: *File) !storage.PublishResult {
+        try self.requireActive();
+        // The last chunk boundary can invoke caller code.
+        self.state = .finished;
+        const session = self.session;
+        const results = if (session.state == .direct) session.state.direct else null;
+        errdefer {
+            if (session.state == .direct) self.publisher.discardBuffered() else self.publisher.abort();
+            self.rollback();
+        }
+        if (results) |list| try list.ensureUnusedCapacity(session.allocator, 1);
+        const result = try session.packing.endFile(&self.publisher);
+        if (results) |list| list.appendAssumeCapacity(result);
+        session.release();
+        return result;
+    }
+};
+
+fn readBuffer(session: *Core) ![]u8 {
     if (session.read_buffer.len == 0)
         session.read_buffer = try session.allocator.alloc(u8, constants.target_xorb_size);
     return session.read_buffer;
@@ -732,7 +774,7 @@ const Block = struct {
 
 // On a missing plan the first sampled lookup can recover the entire
 // shifted prefix. Return null on a hit, otherwise the number of known misses.
-fn probeBlock(file: anytype, chunks: []const chunker.Chunk) !?usize {
+fn probeBlock(file: *File, chunks: []const chunker.Chunk) !?usize {
     const opts = &file.publisher.opts;
     const source = opts.dedup_source.?;
     const writer = &file.session.packing.writer;
@@ -751,7 +793,7 @@ fn probeBlock(file: anytype, chunks: []const chunker.Chunk) !?usize {
     return 0;
 }
 
-pub fn finishRewrite(file: anytype, reader: *std.Io.File.Reader, probe: bool) !storage.PublishResult {
+pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !storage.PublishResult {
     const io = reader.io;
     const compute = file.publisher.opts.io orelse io;
     const buffer = try readBuffer(file.session);
@@ -787,7 +829,13 @@ pub fn finishRewrite(file: anytype, reader: *std.Io.File.Reader, probe: bool) !s
 }
 
 /// Uses the caller's buffered bytes directly and reuses one large read buffer per session.
-pub fn finishReader(file: anytype, source: *std.Io.Reader) !storage.PublishResult {
+pub fn finishPrefixed(file: *File, source: *std.Io.Reader, chunks: []const chunker.Chunk, tail: []const u8) !storage.PublishResult {
+    if (chunks.len != 0) try file.publisher.writePrepared(chunks);
+    if (tail.len != 0) try file.write(tail);
+    return finishReader(file, source);
+}
+
+fn finishReader(file: *File, source: *std.Io.Reader) !storage.PublishResult {
     const self = file.session;
     const buffered = source.buffered();
     if (buffered.len != 0) {
@@ -919,7 +967,7 @@ test "indexed writes only read gaps and reject changed source bytes" {
     defer file.deinit();
     try file.writeIndexed(io, data, 2, &nodes);
     try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
-    const checks = session.packing.batch.plans.items[0].file.verification;
+    const checks = session.core.packing.batch.plans.items[0].file.verification;
     try std.testing.expectEqual(nodes.len, checks.len);
     for (checks, nodes) |check, node| try std.testing.expectEqual(hashing.verificationNodes(&.{node}), check);
     try session.finish();
@@ -967,7 +1015,7 @@ test "indexed gaps query each miss once and respect newly closed Xorbs" {
     try std.testing.expectEqual(1, counter.reads);
     try std.testing.expectEqual(3, counter.queries);
     try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
-    const checks = session.packing.batch.plans.items[0].file.verification;
+    const checks = session.core.packing.batch.plans.items[0].file.verification;
     try std.testing.expectEqual(2, checks.len);
     for (checks) |check| try std.testing.expectEqual(hashing.verificationNodes(nodes[0..3]), check);
     try session.finish();

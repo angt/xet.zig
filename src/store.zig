@@ -1848,6 +1848,7 @@ pub const Publisher = struct {
         self.held_index = null;
         self.size = std.math.add(u64, self.size, chunk.data.len) catch return error.FileTooLarge;
         const start = writer.count();
+        try writer.serializer.reserveFrame(writer.allocator, chunk.data.len, self.opts.max_xorb_size, self.opts.max_xorb_chunks);
         try writer.addActive(chunk);
         if (self.open_index) |index| {
             self.segments.items[index].unpacked_segment_bytes += @intCast(chunk.data.len);

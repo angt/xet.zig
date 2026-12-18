@@ -197,10 +197,9 @@ for (session.results()) |file|
   call returns.
 
 - For incremental writes, call `session.beginFile(&file)` with a
-  `xet.Client.UploadSession.File`. Use `file.write` or
-  `&file.interface`. Inspect `file.err` on `error.WriteFailed`. Call
-  `file.finish()` to queue its metadata and `file.deinit()` to release
-  it.
+  `xet.Upload.File`. Use `file.write` or `&file.interface`. Inspect
+  `file.err` on `error.WriteFailed`. Call `file.finish()` to queue its
+  metadata and `file.deinit()` to release it.
 
 - `flushBatch` publishes completed files between batches and frees their
   plans. The session keeps its index and results. A later failure cannot
@@ -605,7 +604,7 @@ For a range, both HTTP and custom upload sessions accept the original
 byte offset and the ordered nodes for that range.
 
 ```zig
-var file: xet.Client.UploadSession.File = undefined;
+var file: xet.Upload.File = undefined;
 try session.beginFile(&file);
 defer file.deinit();
 try file.writeIndexed(io, source_file, offset, nodes);
@@ -662,13 +661,18 @@ for (readers, 0..) |reader, i| _ = try upload.addFile(i, reader, .{});
 try upload.finish();
 ```
 
-The last argument is the same `xet.Upload.Limits` used by HTTP uploads.
-The limits bound queued Xorb writes in addition to the open Xorb. With
-manual dispatch, the caller controls when to drain the queue. Writes may
-finish out of order. `finish` and `flushBatch` wait for them before
-publishing shards. A failure can leave unreferenced Xorbs at the
-destination. Set `upload.external_source` before adding files to supply
-a deduplication index.
+HTTP and custom sessions both use `xet.Upload.File`. A helper taking
+`*xet.Upload.File` can stream bytes, write indexed ranges or reuse runs
+with either destination. To continue after `xet.Scan.prefix`, call
+`upload.addPrefixed(i, reader, prefix.chunks, prefix.tail, .{})`.
+
+The last argument to `initConcurrent` is the same `xet.Upload.Limits`
+used by HTTP uploads. The limits bound queued Xorb writes in addition to
+the open Xorb. With manual dispatch, the caller controls when to drain
+the queue. Writes may finish out of order. `finish` and `flushBatch`
+wait for them before publishing shards. A failure can leave unreferenced
+Xorbs at the destination. Set `upload.external_source` before adding
+files to supply a deduplication index.
 
 ### Reuse existing chunks and dispatch writes
 

@@ -192,21 +192,16 @@ pub const Client = struct {
             limits.max_bytes = @min(limits.max_bytes, b.staging_bytes);
         }
         if (limits.max_requests == 0) return error.InvalidConcurrency;
-        var index = dedup.SessionIndex.init(allocator);
-        errdefer index.deinit();
-        index.global.io = self.http_client.io;
-        if (self.shard_cache) |dir| try loadHints(dir, self.http_client.io, self.endpoint, &index);
+        const io = self.http_client.io;
+        var core = uploading.Core.init(allocator, self.store(), io);
+        errdefer core.deinit();
+        if (self.shard_cache) |dir| try loadHints(dir, io, self.endpoint, &core.index);
         return .{
             .client = self,
-            .allocator = allocator,
             .opts = opts.pack,
             .limits = limits,
-            .global = .{
-                .client = self,
-                .io = self.http_client.io,
-                .index = index,
-            },
-            .packing = .init(allocator, self.store(), self.store(), opts.pack.compression),
+            .global = .{ .client = self, .allocator = allocator },
+            .core = core,
         };
     }
 
@@ -1395,7 +1390,7 @@ pub const DownloadBatch = struct {
 };
 
 /// An incremental file. Release it before the session it borrows.
-pub const UploadFile = uploading.FileFor(UploadSession, UploadSession.rollback, UploadSession.finishFile);
+pub const UploadFile = uploading.File;
 
 /// Packs files sequentially while Xorb uploads can overlap. Call `flushBatch` between
 /// batches or `finish` to publish the final batch. Always call `deinit`.
@@ -1405,8 +1400,7 @@ pub const UploadSession = struct {
 
     /// Connection used for every request
     client: *Client,
-    /// Allocator for the session
-    allocator: std.mem.Allocator,
+    core: uploading.Core,
     /// Packing limits and compression
     opts: storage.PackOptions,
     /// Optional caller index of chunks present at this destination, consulted before network probes.
@@ -1426,24 +1420,10 @@ pub const UploadSession = struct {
         call: *const fn (*anyopaque) anyerror!void,
     } = null,
     pending_base: ?recon.Plan = null,
-    /// Reused buffer for large file reads
-    read_buffer: []u8 = &.{},
-    /// Chunk lookup over this session and the store
     global: GlobalDedup,
-    /// Shared Xorb and metadata batch
-    packing: storage.Packing,
     /// Disable before the first file if the caller consumes each result directly.
     retain_results: bool = true,
     results_list: std.ArrayList(storage.PublishResult) = .empty,
-    /// File that currently owns the session
-    active: ?u64 = null,
-    /// Identifier for the next file
-    next_file_id: u64 = 0,
-    /// A failed publication leaves the session closed and results unavailable.
-    state: enum { open, publishing, published } = .open,
-    /// Queue of Xorbs still being sent
-    pending: ?concurrent.UploadStore = null,
-
     /// Overlaps larger Xorb posts with ingestion and keeps the upload queue bounded
     fn putData(raw: *anyopaque, item: storage.Object) !void {
         const self: *UploadSession = @ptrCast(@alignCast(raw));
@@ -1461,43 +1441,37 @@ pub const UploadSession = struct {
         const limit = self.limits.max_requests;
         const global = &self.global;
         if (global.probes.items.len == limit) global.cancelLast();
-        if (self.pending) |*queue| try queue.waitBelow(limit - global.probes.items.len);
+        if (self.core.writes) |*queue| try queue.waitBelow(limit - global.probes.items.len);
     }
 
     fn sendData(self: *UploadSession, item: storage.Object, owner: ?std.mem.Allocator) !void {
         if (self.before_upload) |check| try check.call(check.context);
         if (self.global.probes.items.len != 0) try self.requestSlot();
-        if (self.pending == null) {
+        if (self.core.writes == null) {
             // Compression can shrink a full Xorb below the threshold for concurrent uploads.
             const small = @max(item.raw_size, item.data.len) < 4 * 1024 * 1024;
-            if (self.state != .open or self.limits.max_requests == 1 or small or item.data.len > self.limits.max_bytes) {
+            if (self.core.state == .publishing or self.limits.max_requests == 1 or small or item.data.len > self.limits.max_bytes) {
                 try self.client.store().put(item);
                 if (owner) |a| a.free(item.data);
                 return;
             }
-            self.pending = try concurrent.UploadStore.init(
-                self.allocator,
+            self.core.writes = try concurrent.UploadStore.init(
+                self.core.allocator,
                 self.client.http_client.io,
                 self.client.store(),
                 self.limits,
             );
-            self.pending.?.budget = self.client.budget;
+            self.core.writes.?.budget = self.client.budget;
         }
-        // The packing writer and queue share the session allocator.
-        if (owner != null and self.state == .open) {
-            return self.pending.?.enqueueXorb(item, &self.packing.writer.serializer.output);
-        }
-        try self.pending.?.enqueue(item, owner);
+        try self.core.enqueue(item, owner);
     }
 
     /// Releases the session and cancels pending uploads. Finish publication first if
     /// the files should be visible.
     pub fn deinit(self: *UploadSession) void {
-        if (self.pending) |*pending| pending.deinit();
         if (self.pending_base) |*plan| plan.deinit(self.client.allocator);
-        self.allocator.free(self.read_buffer);
-        self.results_list.deinit(self.allocator);
-        self.packing.deinit();
+        self.results_list.deinit(self.core.allocator);
+        self.core.deinit();
         self.global.deinit();
         self.* = undefined;
     }
@@ -1515,22 +1489,21 @@ pub const UploadSession = struct {
     /// Call between files with a thread-safe client allocator. Replaces unused probes.
     /// Normal deduplication still decides whether to read each response.
     pub fn prefetchChunks(self: *UploadSession, hashes: []const hashing.Hash) !void {
-        if (self.state != .open) return error.AlreadyFinished;
-        if (self.active != null) return error.ActiveFile;
+        try self.core.checkOpen();
         const global = &self.global;
         global.cancelProbes();
         const window = self.limits.max_requests;
         if (window == 1 or self.first_chunk_probe != .per_file) return;
-        try global.probes.ensureTotalCapacity(self.allocator, @min(window, hashes.len));
+        try global.probes.ensureTotalCapacity(self.core.allocator, @min(window, hashes.len));
         for (hashes) |hash| {
-            if (global.missed_remote.contains(hash) or global.index.contains(hash)) continue;
+            if (global.missed_remote.contains(hash) or self.core.index.contains(hash)) continue;
             if (self.dedup_source) |source| if (source.mayContain(hash)) continue;
             if (global.probeIndex(hash) != null) continue;
             try self.requestSlot();
-            if (!budgets.tryProbe(self.client.budget, global.io)) break;
+            if (!budgets.tryProbe(self.client.budget, self.client.http_client.io)) break;
             global.probes.appendAssumeCapacity(.{
                 .hash = hash,
-                .task = global.io.async(GlobalDedup.start, .{ self.client, hash }),
+                .task = self.client.http_client.io.async(GlobalDedup.start, .{ self.client, hash }),
             });
             if (global.probes.items.len == window) break;
         }
@@ -1539,46 +1512,17 @@ pub const UploadSession = struct {
     /// Initializes `file` in place. Only one file can be active. Call `file.deinit()`
     /// even if writing or finishing fails.
     pub fn beginFile(self: *UploadSession, file: *UploadFile) !void {
-        if (self.state != .open) return error.AlreadyFinished;
-        if (self.packing.writer.lost) return error.OperationFailed;
-        if (self.active != null) return error.ActiveFile;
-        const id = self.next_file_id;
-        self.next_file_id +%= 1;
-        self.active = id;
-        errdefer self.active = null;
-        self.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
-        self.global.beginFile(switch (self.first_chunk_probe) {
-            .per_file => true,
-            .per_session => false,
-            .adaptive => id % self.global.probe_stride == 0,
-        });
-        errdefer self.global.rollback();
-        self.packing.writer.new_xorb_listener = .{
-            .context = &self.global,
-            .callback = GlobalDedup.addXorb,
-        };
         var opts = storage.PublisherOptions.fromPack(self.opts);
         opts.io = self.client.compute() orelse self.client.http_client.io;
         opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query, .may_contain_fn = GlobalDedup.mayContain };
-        file.* = .{ .session = self, .id = id };
-        try self.packing.beginInto(&file.publisher, opts);
-        file.publisher.progress.stats = self.client.stats;
-    }
-
-    fn rollback(self: *UploadSession, id: u64) void {
-        if (self.active != id) return;
-        self.global.rollback();
-        self.active = null;
-    }
-
-    fn finishFile(self: *UploadSession, publisher: *storage.Publisher) !storage.PublishResult {
-        errdefer publisher.discardBuffered();
-        if (self.retain_results) try self.results_list.ensureUnusedCapacity(self.allocator, 1);
-        const result = try self.packing.endFile(publisher);
-        self.global.commit();
-        if (self.retain_results) self.results_list.appendAssumeCapacity(result);
-        self.active = null;
-        return result;
+        self.core.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
+        try self.core.begin(file, opts, self.client.stats, .{ .direct = if (self.retain_results) &self.results_list else null });
+        const probe = switch (self.first_chunk_probe) {
+            .per_file => true,
+            .per_session => false,
+            .adaptive => self.core.generation % self.global.probe_stride == 0,
+        };
+        if (probe) self.global.first_query = true;
     }
 
     /// Adds a complete in-memory file without staging it in a reader.
@@ -1616,24 +1560,24 @@ pub const UploadSession = struct {
             return try uploading.finishRewrite(&file, &reader, false);
         };
         const n = constants.max_chunk_size;
-        const buf = try self.allocator.alloc(u8, 2 * n);
-        defer self.allocator.free(buf);
-        const warm = self.global.index.global.coversFile(base);
+        const buf = try self.core.allocator.alloc(u8, 2 * n);
+        defer self.core.allocator.free(buf);
+        const warm = self.core.index.global.coversFile(base);
         var reader = source.reader(io, if (warm) buf else buf[0..n]);
         var chunks = chunker.Chunker.init();
-        defer chunks.deinit(self.allocator);
+        defer chunks.deinit(self.core.allocator);
         const head = reader.interface.peek(reader.interface.buffer.len) catch |err| return reader.err orelse err;
-        const first = (try chunks.next(self.allocator, head, false)).chunk.?;
-        if (try file.publisher.opts.dedup_source.?.query(self.allocator, &.{first.hash})) |hit| {
+        const first = (try chunks.next(self.core.allocator, head, false)).chunk.?;
+        if (try file.publisher.opts.dedup_source.?.query(self.core.allocator, &.{first.hash})) |hit| {
             var match = hit;
-            match.deinit(self.allocator);
+            match.deinit(self.core.allocator);
             return null;
         }
         var missing = false;
         if (warm) {
             // A prepend can miss the first chunk but hit the very next one.
-            const next = (try chunks.next(self.allocator, head[first.data.len..], false)).chunk.?;
-            if (self.global.index.contains(next.hash)) return null;
+            const next = (try chunks.next(self.core.allocator, head[first.data.len..], false)).chunk.?;
+            if (self.core.index.contains(next.hash)) return null;
             try file.publisher.writeMisses(&.{first});
             try file.publisher.writePrepared(&.{next});
             reader.interface.toss(first.data.len + next.data.len);
@@ -1689,7 +1633,7 @@ pub const UploadSession = struct {
             defer plan.deinit(self.client.allocator);
             var matches = try recon.XorbMatches.init(plan.terms, nodes);
             if (prefix == 0) matches.source = .{ .io = io, .file = source };
-            while (try matches.next(self.allocator)) |match| {
+            while (try matches.next(self.core.allocator)) |match| {
                 if (match.end <= start) continue;
                 if (match.start > start) {
                     _ = try uploading.indexed(&file, io, source, nodes[start..match.start], if (start == prefix) .after_miss else .all);
@@ -1714,7 +1658,7 @@ pub const UploadSession = struct {
             if (hashing.eql(plan.file_hash.?, id)) return plan.*;
             plan.deinit(self.client.allocator);
         }
-        if (self.global.index.global.coversFile(id)) return null;
+        if (self.core.index.global.coversFile(id)) return null;
         try self.requestSlot();
         return self.client.fetchPlan(id, null, .none) catch |err| switch (err) {
             error.OutOfMemory, error.SystemResources, error.Canceled => return err,
@@ -1739,47 +1683,39 @@ pub const UploadSession = struct {
         var file: UploadFile = undefined;
         try self.beginFile(&file);
         defer file.deinit();
-        if (chunks.len != 0) try file.publisher.writePrepared(chunks);
-        if (tail.len != 0) try file.write(tail);
-        return uploading.finishReader(&file, source);
+        return uploading.finishPrefixed(&file, source, chunks, tail);
     }
 
     fn publishBatch(self: *UploadSession, final: bool) !void {
-        if (self.state != .open) return error.AlreadyFinished;
-        if (self.packing.writer.lost) return error.OperationFailed;
-        if (self.active != null) return error.ActiveFile;
-        self.state = .publishing;
+        try self.core.checkOpen();
         if (final) self.global.cancelProbes();
-        if (self.global.recheck != 0) {
-            const before = self.packing.writer.rawSize();
-            self.packing.reuseBuffered(&self.global.index.global, self.global.recheck);
-            if (self.client.stats) |s| metrics.add(&s.deduplicated, before - self.packing.writer.rawSize());
-            self.global.recheck = 0;
+        if (self.core.recheck != 0) {
+            const packing = &self.core.packing;
+            const before = packing.writer.rawSize();
+            packing.reuseBuffered(&self.core.index.global, self.core.recheck);
+            if (self.client.stats) |s| metrics.add(&s.deduplicated, before - packing.writer.rawSize());
+            self.core.recheck = 0;
         }
-        try self.packing.seal();
-        if (self.pending) |*pending| try pending.finish();
-        if (self.global.probes.items.len != 0) try self.requestSlot();
-        try self.packing.publish();
+        // Keep a request slot for the final Xorb or shard.
+        if (self.global.probes.items.len == self.limits.max_requests) self.global.cancelLast();
+        try self.core.publish(final);
     }
 
     /// Publishes completed files, releases batch plans and keeps the index and
     /// results. A successful flush survives failures in later batches.
     pub fn flushBatch(self: *UploadSession) !void {
         try self.publishBatch(false);
-        self.packing.nextBatch();
-        self.state = .open;
     }
 
     /// Waits for pending uploads and publishes remaining shards. Ends the session.
     pub fn finish(self: *UploadSession) !void {
         try self.publishBatch(true);
-        self.state = .published;
     }
 
     /// Borrows retained results in input order until `deinit`. Empty before
     /// successful publication or when `retain_results` was disabled.
     pub fn results(self: *const UploadSession) []const storage.PublishResult {
-        return if (self.state == .published) self.results_list.items else &.{};
+        return if (self.core.state == .published) self.results_list.items else &.{};
     }
 };
 
@@ -1787,51 +1723,24 @@ const GlobalDedup = struct {
     const max_missed_remote = 16 * 1024;
 
     client: *Client,
-    io: std.Io,
-    index: dedup.SessionIndex,
+    allocator: std.mem.Allocator,
     missed_remote: hashing.Map(void) = .empty,
     probes: std.ArrayList(Probe) = .empty,
     min_wait: std.Io.Duration = .max,
     last_miss: bool = false,
     probe_stride: u16 = 1,
-    // Only chunks buffered before the latest shard arrived can benefit.
-    recheck: u32 = 0,
-    point: ?dedup.SessionIndex.Checkpoint = null,
     first_query: bool = true,
 
     fn deinit(self: *GlobalDedup) void {
-        self.rollback();
         self.cancelProbes();
-        self.probes.deinit(self.index.allocator);
-        self.missed_remote.deinit(self.index.allocator);
-        self.index.deinit();
-    }
-
-    fn beginFile(self: *GlobalDedup, probe_each_file: bool) void {
-        std.debug.assert(self.point == null);
-        self.point = self.index.checkpoint();
-        if (probe_each_file) self.first_query = true;
-    }
-
-    fn commit(self: *GlobalDedup) void {
-        if (self.point) |*point| point.deinit(self.index.allocator);
-        self.point = null;
-    }
-
-    fn rollback(self: *GlobalDedup) void {
-        self.index.rollback(&self.point);
-    }
-
-    fn addXorb(raw: *anyopaque, item: shard.Xorb) !void {
-        const self: *GlobalDedup = @ptrCast(@alignCast(raw));
-        try self.index.addXorb(item);
-        self.recheck = 0;
+        self.probes.deinit(self.allocator);
+        self.missed_remote.deinit(self.allocator);
     }
 
     fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
         const session: *UploadSession = @ptrCast(@alignCast(raw));
         const self = &session.global;
-        if (self.first_query or dedup.eligible(hash) or self.index.source().mayContain(hash)) return true;
+        if (self.first_query or dedup.eligible(hash) or session.core.index.source().mayContain(hash)) return true;
         return if (session.dedup_source) |source| source.mayContain(hash) else false;
     }
 
@@ -1846,7 +1755,7 @@ const GlobalDedup = struct {
         const fallback = if (self.first_query and session.first_chunk_probe == .per_file and
             self.missed_remote.count() == 0) session.fallback_chunk else null;
         self.first_query = false;
-        const local = self.index.source();
+        const local = session.core.index.source();
         if (try local.query(allocator, hashes)) |match| return match;
         if (session.dedup_source) |source| {
             if (try source.query(allocator, hashes)) |match| return match;
@@ -1858,15 +1767,15 @@ const GlobalDedup = struct {
         // An existing probe already owns a slot. A fallback reuses the first
         // request's slot. Propagate write failures outside the optional lookup.
         if (!self.missed_remote.contains(hashes[0]) and self.probeIndex(hashes[0]) == null) try session.requestSlot();
-        const bytes = self.fetchWithFallback(hashes[0], fallback) catch |err| switch (err) {
+        const bytes = self.fetchWithFallback(&session.core.index, hashes[0], fallback) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,
         };
         const owned = bytes orelse return null;
         {
-            const now = std.Io.Clock.real.now(self.io).nanoseconds;
+            const now = std.Io.Clock.real.now(self.client.http_client.io).nanoseconds;
             const seconds = @divFloor(now, std.time.ns_per_s);
-            const added = self.index.addGlobalOwned(
+            const added = session.core.index.addGlobalOwned(
                 owned,
                 @intCast(seconds),
             ) catch |err| switch (err) {
@@ -1875,7 +1784,7 @@ const GlobalDedup = struct {
             };
             if (!added) return null;
             if (session.first_chunk_probe == .adaptive)
-                self.recheck = session.packing.writer.count();
+                session.core.recheck = session.core.packing.writer.count();
         }
         const found = local.query(allocator, hashes) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1925,7 +1834,7 @@ const GlobalDedup = struct {
 
     fn cancelLast(self: *GlobalDedup) void {
         var probe = self.probes.pop().?;
-        var lookup = probe.task.cancel(self.io) catch return;
+        var lookup = probe.task.cancel(self.client.http_client.io) catch return;
         // A connection with an unread response cannot return to the idle pool.
         lookup.request.connection.?.closing = true;
         lookup.deinit();
@@ -1935,41 +1844,42 @@ const GlobalDedup = struct {
         while (self.probes.items.len != 0) self.cancelLast();
     }
 
-    fn fetchWithFallback(self: *GlobalDedup, hash: hashing.Hash, fallback: ?hashing.Hash) !?[]u8 {
+    fn fetchWithFallback(self: *GlobalDedup, index: *const dedup.SessionIndex, hash: hashing.Hash, fallback: ?hashing.Hash) !?[]u8 {
         if (try self.fetch(hash)) |bytes| return bytes;
         const next = fallback orelse return null;
-        if (hashing.eql(hash, next) or self.index.contains(next)) return null;
+        if (hashing.eql(hash, next) or index.contains(next)) return null;
         // A 404 is cached, so this just moves a later probe forward.
         return self.fetch(next);
     }
 
     fn fetch(self: *GlobalDedup, hash: hashing.Hash) !?[]u8 {
+        const io = self.client.http_client.io;
         self.last_miss = false;
         if (self.missed_remote.contains(hash)) return null;
         const index = self.probeIndex(hash);
         var lookup = if (index) |i| blk: {
             var probe = self.probes.swapRemove(i);
-            break :blk try probe.task.await(self.io);
+            break :blk try probe.task.await(io);
         } else blk: {
-            try budgets.acquire(self.client.budget, self.io);
+            try budgets.acquire(self.client.budget, io);
             break :blk try start(self.client, hash);
         };
         defer lookup.deinit();
         const req = &lookup.request;
-        const sent = if (index == null) std.Io.Timestamp.now(self.io, .awake) else null;
+        const sent = if (index == null) std.Io.Timestamp.now(io, .awake) else null;
         var response = try Client.Transport.receive(req);
         if (response.head.status == .not_found) {
             if (sent) |time| {
-                const elapsed = time.untilNow(self.io, .awake);
+                const elapsed = time.untilNow(io, .awake);
                 if (elapsed.nanoseconds < self.min_wait.nanoseconds) self.min_wait = elapsed;
             }
             self.last_miss = self.min_wait.nanoseconds != std.Io.Duration.max.nanoseconds;
             if (self.missed_remote.count() < max_missed_remote)
-                try self.missed_remote.put(self.index.allocator, hash, {});
+                try self.missed_remote.put(self.allocator, hash, {});
             return null;
         }
         if (response.head.status != .ok) return statusError(response.head.status);
-        const bytes = try Client.readResponse(self.index.allocator, &response, 80 * 1024 * 1024);
+        const bytes = try Client.readResponse(self.allocator, &response, 80 * 1024 * 1024);
         if (self.client.stats) |s| metrics.add(&s.received, bytes.len);
         return bytes;
     }
@@ -2575,7 +2485,7 @@ test "upload check can stop both direct and queued Xorbs" {
             .data = "packed",
             .raw_size = constants.target_xorb_size,
         }, null));
-        try std.testing.expect(session.pending == null);
+        try std.testing.expect(session.core.writes == null);
     }
 }
 
@@ -2607,7 +2517,7 @@ test "the HTTP queue charges compressed bytes and honors both limits" {
     var small = try client.uploadSession(a, .{ .limits = .{ .max_bytes = item.data.len - 1 } });
     defer small.deinit();
     try std.testing.expectError(error.Forbidden, small.sendData(item, null));
-    try std.testing.expect(small.pending == null);
+    try std.testing.expect(small.core.writes == null);
 
     var session = try client.uploadSession(a, .{ .limits = .{ .max_bytes = item.data.len } });
     defer session.deinit();
@@ -2646,8 +2556,8 @@ test "a full probe window yields a slot for a required request" {
     try std.testing.expectEqual(1, probes.items.len);
     try std.testing.expectEqual(hashing.data("first"), probes.items[0].hash);
 
-    session.pending = try .init(a, io, storage.noStore(), session.limits);
-    const queue = &session.pending.?;
+    session.core.writes = try .init(a, io, storage.noStore(), session.limits);
+    const queue = &session.core.writes.?;
     try queue.store().put(.{ .kind = .xorb, .hash = hashing.zero, .data = "abc", .raw_size = 3 });
     try session.requestSlot();
     try std.testing.expectEqual(0, queue.in_flight);
@@ -2818,9 +2728,9 @@ test "a later first chunk locates the unchanged suffix after a miss" {
         .{ .data = "edit", .hash = hashing.data("edit") },
         .{ .data = "tail", .hash = tail },
     });
-    try std.testing.expectEqual(0, session.packing.writer.rawSize());
+    try std.testing.expectEqual(0, session.core.packing.writer.rawSize());
     _ = try session.addBytes("next");
-    try std.testing.expectEqual(0, session.packing.writer.rawSize());
+    try std.testing.expectEqual(0, session.core.packing.writer.rawSize());
     try server.finish();
     try std.testing.expectEqual(3, server.exchanges.items.len);
     try std.testing.expectEqualStrings("edit", server.exchanges.items[2].body[8..]);
@@ -2843,7 +2753,7 @@ test "prefetched chunk probes honor the window and deduplicate by hash" {
     const first = hashing.data("b");
     const second = hashing.data("c");
     const later = hashing.data("d");
-    try session.global.index.addXorb(.{
+    try session.core.index.addXorb(.{
         .hash = hashing.data("stored"),
         .chunks = &.{.{ .hash = local, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
         .raw_size = 1,
@@ -2916,11 +2826,7 @@ test "GlobalDedup caches remote misses but retries errors for the same hash" {
     try server.start();
     var client = try Client.init(allocator, std.testing.io, server.origin, "");
     defer client.deinit();
-    var global = GlobalDedup{
-        .client = &client,
-        .io = std.testing.io,
-        .index = .init(allocator),
-    };
+    var global = GlobalDedup{ .client = &client, .allocator = allocator };
     defer global.deinit();
 
     const missed_hash = hashing.data("missed");
@@ -3454,7 +3360,7 @@ test "indexed upload fetches the base only after a genuine gap" {
     client.recon_version.store(1, .monotonic);
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
-    try session.global.index.addXorb(.{
+    try session.core.index.addXorb(.{
         .hash = hashing.data("stored"),
         .chunks = &.{.{ .hash = nodes[0].hash, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
         .raw_size = 1,
@@ -3575,7 +3481,7 @@ test "rewrite probing replaces a skipped plan and streams only after both alignm
     for ([_]hashing.Hash{ hashing.data("skipped"), base }) |id| {
         try std.testing.expect(try session.tryStream(file, size - 1, id) == null);
         try std.testing.expectEqual(id, session.pending_base.?.file_hash.?);
-        try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+        try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
     }
     try file.setLength(io, size);
     const result = (try session.tryStream(file, size, base)).?;
@@ -3611,7 +3517,7 @@ test "new files stream starting at the target Xorb size" {
     const size = constants.target_xorb_size;
     try file.setLength(io, size - 1);
     try std.testing.expect(try session.tryStream(file, size - 1, null) == null);
-    try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+    try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
     try file.setLength(io, size);
     const result = (try session.tryStream(file, size, null)).?;
     try session.finish();
@@ -3659,13 +3565,13 @@ test "rewrites publish the full SHA-256 with a warm shard or a missing plan" {
         var session = try client.uploadSession(a, .{ .pack = .{ .sha256 = true } });
         defer session.deinit();
         if (warm) {
-            try std.testing.expect(try session.global.index.addGlobalOwned(try a.dupe(u8, old.shard_bytes), 0));
+            try std.testing.expect(try session.core.index.addGlobalOwned(try a.dupe(u8, old.shard_bytes), 0));
             // Both a first-chunk hit and a shifted second-chunk hit keep the scan.
             try std.testing.expect(try session.tryStream(file, data.len, old.file_hash) == null);
             data[0] = 1;
             try file.writePositionalAll(io, data[0..1], 0);
             try std.testing.expect(try session.tryStream(file, data.len, old.file_hash) == null);
-            try std.testing.expect(session.active == null and session.results_list.items.len == 0);
+            try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
         }
         std.mem.writeInt(u16, data[0..2], 1160, .little);
         const first = hashing.data(data[0..n]);
@@ -3786,7 +3692,7 @@ test "a prepared prefix resumes at its unfinished chunk and can discard result h
     try std.testing.expectError(error.InvalidChunkSize, session.addPrefixed(&rest, &.{
         .{ .data = "", .hash = hashing.zero },
     }, &.{}));
-    try std.testing.expect(session.active == null);
+    try std.testing.expect(session.core.state == .open);
     const prefix = try @import("scan.zig").prefix(a, io, data[0..boundary], false);
     defer a.free(prefix.chunks);
     try std.testing.expectEqual(1, prefix.chunks.len);
@@ -3832,22 +3738,22 @@ test "indexed scratch is borrowed for one file and never replaces session storag
     try file.writePositionalAll(io, "xyz", 0);
     try std.testing.expectError(error.HashMismatch, session.addIndexedWithBuffer(file, &nodes, null, &scratch));
     try std.testing.expectEqualStrings("xyz", &scratch);
-    try std.testing.expect(session.active == null);
+    try std.testing.expect(session.core.state == .open);
     try file.writePositionalAll(io, "abc", 0);
     const result = try session.addIndexedWithBuffer(file, &nodes, null, &scratch);
     try std.testing.expectEqualStrings("abc", &scratch);
-    try std.testing.expectEqual(0, session.read_buffer.len);
+    try std.testing.expectEqual(0, session.core.read_buffer.len);
     @memset(&scratch, 0);
     const other = [_]hashing.Node{.{ .hash = hashing.data("xyz"), .size = 3 }};
     try file.writePositionalAll(io, "xyz", 0);
     _ = try session.addIndexedWithBuffer(file, &other, null, scratch[0..1]);
-    try std.testing.expect(session.read_buffer.len >= 3);
-    const owned = session.read_buffer;
+    try std.testing.expect(session.core.read_buffer.len >= 3);
+    const owned = session.core.read_buffer;
     try file.writePositionalAll(io, "uvw", 0);
     const last = [_]hashing.Node{.{ .hash = hashing.data("uvw"), .size = 3 }};
     _ = try session.addIndexedWithBuffer(file, &last, null, &scratch);
     try std.testing.expectEqualStrings("uvw", &scratch);
-    try std.testing.expectEqual(owned.ptr, session.read_buffer.ptr);
+    try std.testing.expectEqual(owned.ptr, session.core.read_buffer.ptr);
     try std.testing.expectEqual(0, session.results().len);
     try session.finish();
     try server.finish();

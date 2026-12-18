@@ -54,6 +54,66 @@ test "CAS upload bytes are canonical for pack publish" {
     try checkCapturedHttpObjects(server.exchanges.items, false);
 }
 
+test "HTTP and custom uploads share the file writer and produce identical payloads" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    const opts: xet.Upload.FileOptions = .{ .compression = .none };
+    var http = try client.uploadSession(a, .{ .pack = opts });
+    defer http.deinit();
+    var dst = support.MemoryStore{ .allocator = a };
+    defer dst.deinit();
+    var local = try xet.Upload.initConcurrent(a, io, dst.store(), .{ .max_requests = 1 });
+    defer local.deinit();
+
+    var first: xet.Upload.File = undefined;
+    try http.beginFile(&first);
+    defer first.deinit();
+    var second: xet.Upload.File = undefined;
+    try local.beginFile(&second, 0, opts);
+    defer second.deinit();
+    for ([_]*xet.Upload.File{ &first, &second }) |file| {
+        try file.interface.writeAll("shared ");
+        try file.write("writer");
+    }
+    try std.testing.expectEqualDeep(try first.finish(), try second.finish());
+
+    const data = try a.alloc(u8, 512 * 1024);
+    defer a.free(data);
+    var rng = std.Random.DefaultPrng.init(19);
+    rng.random().bytes(data);
+    const chunks = try xet.chunker.chunkBuffer(a, data);
+    defer a.free(chunks);
+    const cut = chunks[0].data.len;
+    const tail = data[cut..][0..11];
+    var left = std.Io.Reader.fixed(data[cut + tail.len ..]);
+    var right = left;
+    try std.testing.expectEqualDeep(
+        try http.addPrefixed(&left, chunks[0..1], tail),
+        try local.addPrefixed(1, &right, chunks[0..1], tail, opts),
+    );
+    try local.finish();
+    try http.finish();
+    try server.finish();
+
+    // The CAS omits the Xorb footer and the shard lookup tables.
+    try std.testing.expectEqual(2, dst.objects.items.len);
+    const xorb = dst.objects.items[0];
+    const shard = dst.objects.items[1].data;
+    const frames = try xet.xorb.parseFooter(xorb.data);
+    const reader = try xet.shard.Reader.init(shard);
+    const posts = server.exchanges.items[server.exchanges.items.len - 2 ..];
+    try std.testing.expect(std.mem.endsWith(u8, posts[0].target, &xet.hash.toHex(xorb.hash)));
+    try std.testing.expectEqualSlices(u8, xorb.data[0..frames.body_length], posts[0].body);
+    try std.testing.expectEqualStrings("/v2/shards", posts[1].target);
+    std.mem.writeInt(u64, shard[40..48], 0, .little);
+    try std.testing.expectEqualSlices(u8, shard[0..reader.footer.file_lookup_offset], posts[1].body);
+}
+
 test "CAS upload bytes are canonical for streaming Publisher" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -248,7 +308,7 @@ test "HTTP flushBatch publishes committed files and preserves all result IDs" {
     const first = try file.finish();
     try session.flushBatch();
     try session.flushBatch();
-    try std.testing.expectEqual(@as(usize, 0), session.packing.batch.plans.capacity);
+    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.capacity);
     try support.addBytes(&session, "ABC");
     try session.finish();
     try std.testing.expectError(error.AlreadyFinished, session.flushBatch());
@@ -1029,13 +1089,13 @@ fn exerciseAbandonedFinish(offset: ?usize) !usize {
     defer if (retain) file.deinit();
     try file.write("abandoned");
     session.results_list.shrinkAndFree(tracker.allocator(), session.results_list.items.len);
-    session.packing.batch.plans.shrinkAndFree(
+    session.core.packing.batch.plans.shrinkAndFree(
         tracker.allocator(),
-        session.packing.batch.plans.items.len,
+        session.core.packing.batch.plans.items.len,
     );
-    session.packing.batch.waiting.shrinkAndFree(
+    session.core.packing.batch.waiting.shrinkAndFree(
         tracker.allocator(),
-        session.packing.batch.waiting.items.len,
+        session.core.packing.batch.waiting.items.len,
     );
     const start = tracker.allocation_count;
     if (offset) |value| tracker.fail_at = start + value;
