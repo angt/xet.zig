@@ -690,19 +690,8 @@ pub const File = struct {
             chunk.data = buf[pos..][0..@intCast(node.size)];
             pos += chunk.data.len;
         }
-        const lanes = if (compute) |c| c.width(buf.len) else 1;
-        if (lanes > 1) {
-            chunker.hashBatch(compute.?.io, chunks, lanes);
-        } else {
-            for (chunks, 0..) |*chunk, i| {
-                // Repeated nodes still require byte-for-byte verification.
-                chunk.hash = if (i != 0 and hashing.eql(nodes[i - 1].hash, nodes[i].hash) and
-                    storage.Publisher.equalRun(chunks[i - 1].data, chunk.data))
-                    chunks[i - 1].hash
-                else
-                    hashing.data(chunk.data);
-            }
-        }
+        const c = compute orelse Compute{ .io = io, .lanes = 1 };
+        chunker.hashBatch(c.io, chunks, c.width(buf.len));
         for (chunks, nodes) |chunk, expected| {
             if (!hashing.eql(chunk.hash, expected.hash)) return error.HashMismatch;
         }

@@ -348,15 +348,35 @@ const Candidates = struct {
     }
 };
 
-fn isPeriodic(input: []const u8, step: usize) bool {
-    const V = @Vector(32, u8);
-    var i = step;
-    while (input.len - i >= 32) : (i += 32) {
-        const a: V = input[i..][0..32].*;
-        const b: V = input[i - step ..][0..32].*;
-        if (@reduce(.Or, a != b)) return false;
+fn equalBytes(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    if (a.len < 128) return std.mem.eql(u8, a, b);
+    if (!std.mem.eql(u8, a[0..16], b[0..16])) return false;
+    // Check both ends first. The last iteration may overlap by up to 127 bytes.
+    const V = @Vector(128, u8);
+    var i = a.len - 128;
+    while (true) : (i -|= 128) {
+        const x: V = a[i..][0..128].*;
+        const y: V = b[i..][0..128].*;
+        if (@reduce(.Or, x != y)) return false;
+        if (i == 0) return true;
     }
-    return std.mem.eql(u8, input[i..], input[i - step ..][0 .. input.len - i]);
+}
+
+/// Match a repeating pattern of complete canonical chunks at a chunk boundary.
+/// The caller supplies trusted hashes and a disjoint destination. Each returned
+/// chunk borrows the corresponding bytes of input, checked in full.
+pub fn reuse(dst: []Chunk, input: []const u8, pattern: []const Chunk) []const Chunk {
+    if (pattern.len == 0) return &.{};
+    var rest = input;
+    for (dst, 0..) |*chunk, i| {
+        const prev = pattern[i % pattern.len];
+        const n = prev.data.len;
+        if (n == 0 or rest.len < n or !equalBytes(prev.data, rest[0..n])) return dst[0..i];
+        chunk.* = .{ .data = rest[0..n], .hash = prev.hash };
+        rest = rest[n..];
+    }
+    return dst;
 }
 
 /// Scratch for finding and hashing complete canonical chunks in a contiguous buffer.
@@ -373,19 +393,28 @@ pub const Batch = struct {
     /// Scan up to one Xorb of input using the same scratch space
     /// as collect. Dense inputs leave the excess for the next call.
     pub fn collectMore(self: *Batch, compute: Compute, bytes: []const u8) []const Chunk {
-        const input = bytes[0..@min(bytes.len, constants.target_xorb_size)];
+        var input = bytes[0..@min(bytes.len, constants.target_xorb_size)];
+
+        // A short run rarely pays for delaying the parallel scan. Sample one
+        // lane's worth of whole chunks ahead, then check every copy in full.
+        var reused: usize = 0;
         const max = constants.max_chunk_size;
-        if (input.len >= 2 * max and std.mem.eql(u8, input[0..32], input[max..][0..32])) {
+        const sample = @max(1, input.len / max / Compute.max_lanes) * max;
+        if (input.len >= 2 * max and std.mem.eql(u8, input[0..32], input[sample..][0..32])) {
             var c = Chunker.init();
-            const step = c.findDefault(input[0..max]).?;
-            if (isPeriodic(input, step)) {
-                const hash = hashing.data(input[0..step]);
-                const chunks = self.chunks[0..@min(input.len / step, self.chunks.len)];
-                for (chunks, 0..) |*chunk, i|
-                    chunk.* = .{ .data = input[i * step ..][0..step], .hash = hash };
-                return chunks;
+            const n = c.findDefault(input[0..max]).?;
+            const first = input[0..n];
+            const second = input[n..][0..n];
+            if (equalBytes(first, second)) {
+                const hash = hashing.data(first);
+                self.chunks[0] = .{ .data = first, .hash = hash };
+                self.chunks[1] = .{ .data = second, .hash = hash };
+                reused = 2 + reuse(self.chunks[2..], input[2 * n ..], self.chunks[0..1]).len;
+                input = input[reused * n ..];
+                if (reused == self.chunks.len or input.len < constants.min_chunk_size) return self.chunks[0..reused];
             }
         }
+
         const io = compute.io;
         const lanes = compute.width(input.len);
         var candidates: [Compute.max_lanes]Candidates = @splat(.{});
@@ -397,7 +426,7 @@ pub const Batch = struct {
         }
         candidates[jobs.len].scan(input, jobs.len * stride, input.len);
         for (jobs) |*job| job.await(io);
-        var count: usize = 0;
+        var count = reused;
         var start: usize = 0;
         for (candidates[0..lanes]) |*lane| {
             if (lane.count > lane.offsets.len) return &.{};
@@ -411,7 +440,7 @@ pub const Batch = struct {
         while (input.len - start >= constants.max_chunk_size)
             self.cut(input, &start, &count, start + constants.max_chunk_size);
         const chunks = self.chunks[0..count];
-        hashBatch(io, chunks, lanes);
+        hashBatch(io, chunks[reused..], lanes);
         return chunks;
     }
 
@@ -445,9 +474,13 @@ fn hashNext(chunks: []Chunk, index: *std.atomic.Value(usize)) void {
     }
 }
 
-/// One independent hash per chunk
 fn hashChunks(chunks: []Chunk) void {
-    for (chunks) |*chunk| chunk.hash = hashing.data(chunk.data);
+    for (chunks, 0..) |*chunk, i| {
+        chunk.hash = if (i != 0 and equalBytes(chunks[i - 1].data, chunk.data))
+            chunks[i - 1].hash
+        else
+            hashing.data(chunk.data);
+    }
 }
 
 /// Iterates one input fragment with optional parallel hashing. Keep the iterator at a
@@ -457,9 +490,9 @@ pub const Iterator = struct {
     /// Runtime for parallel hashing. Null keeps the iterator on the scalar path.
     compute: ?Compute,
     input: []const u8,
-    /// Chunks of the current parallel batch
+    /// Chunks of the current batch
     ready: []const Chunk = &.{},
-    /// Scratch for the current parallel batch
+    /// Scratch for the current batch
     batch: Batch = undefined,
     /// True when the last chunk borrowed `input` directly
     from_input: bool = false,
@@ -479,7 +512,11 @@ pub const Iterator = struct {
         }
         const result = try c.next(allocator, self.input, self.final);
         self.input = self.input[result.consumed..];
-        if (result.chunk != null) self.from_input = !c.returned_pending;
+        if (result.chunk) |chunk| {
+            self.from_input = !c.returned_pending;
+            if (c.strategy == null and self.input.len >= chunk.data.len)
+                self.ready = reuse(&self.batch.chunks, self.input, &.{chunk});
+        }
         return result.chunk;
     }
 
@@ -493,7 +530,9 @@ pub const Iterator = struct {
         const data = self.input[0..n];
         self.input = self.input[n..];
         self.from_input = true;
-        return .{ .data = data, .hash = hashing.data(data) };
+        const chunk = Chunk{ .data = data, .hash = hashing.data(data) };
+        if (self.input.len >= n) self.ready = reuse(&self.batch.chunks, self.input, &.{chunk});
+        return chunk;
     }
 
     inline fn nextBatch(self: *Iterator) ?Chunk {
@@ -955,6 +994,69 @@ test "parallel chunks agree with scalar cuts and hashes across input fragments" 
         consumed += last.data.len;
     }
     try std.testing.expectEqual(bytes.len, consumed);
+}
+
+test "chunk comparisons cover short and unaligned inputs" {
+    const a: [257]u8 = @splat(0);
+    var b = a;
+    for ([_]usize{ 1, 127, 128, 129, 255, 256, 257 }) |n| {
+        try std.testing.expect(equalBytes(a[0..n], b[0..n]));
+        try std.testing.expect(!equalBytes(a[0..n], b[1..n]));
+        for (b[0..n]) |*byte| {
+            byte.* = 1;
+            try std.testing.expect(!equalBytes(a[0..n], b[0..n]));
+            byte.* = 0;
+        }
+    }
+}
+
+test "inline reuse stops at a changed byte and leaves an incomplete tail" {
+    const a = std.testing.allocator;
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, 3 * n + 37);
+    defer a.free(data);
+    @memset(data, 0);
+    data[3 * n - 1] = 1;
+
+    var it = Iterator{ .compute = .{ .io = std.testing.io, .lanes = 1 }, .input = data };
+    const first = it.nextBorrowed().?;
+    try std.testing.expectEqual(1, it.ready.len);
+    const copy = it.nextBorrowed().?;
+    try std.testing.expectEqual(first.hash, copy.hash);
+    try std.testing.expectEqual(data[n..].ptr, copy.data.ptr);
+    try std.testing.expectEqual(hashing.data(data[2 * n .. 3 * n]), it.nextBorrowed().?.hash);
+    try std.testing.expect(it.nextBorrowed() == null);
+    try std.testing.expectEqualSlices(u8, data[3 * n ..], it.input);
+}
+
+test "only canonical chunks are reused across fragments" {
+    const a = std.testing.allocator;
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, 3 * n);
+    defer a.free(data);
+    @memset(data, 0);
+
+    var c = Chunker.init();
+    defer c.deinit(a);
+    _ = try c.next(a, data[0..17], false);
+    var it = Iterator{ .compute = null, .input = data[17..] };
+    const first = (try it.next(&c, a)).?;
+    try std.testing.expect(!it.from_input);
+    try std.testing.expectEqual(2, it.ready.len);
+    for (1..3) |i| {
+        const copy = (try it.next(&c, a)).?;
+        try std.testing.expect(it.from_input);
+        try std.testing.expectEqual(data[i * n ..].ptr, copy.data.ptr);
+        try std.testing.expectEqual(first.hash, copy.hash);
+    }
+    try std.testing.expect((try c.finish(a)).chunk == null);
+
+    var never: NeverCuts = .{};
+    var custom = Chunker.initWith(never.strategy());
+    defer custom.deinit(a);
+    it = .{ .compute = null, .input = data };
+    while (try it.next(&custom, a)) |_| {}
+    try std.testing.expectEqual(3, never.starts);
 }
 
 test "periodic batches check every byte before reusing a chunk hash" {

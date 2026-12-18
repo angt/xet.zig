@@ -1410,24 +1410,6 @@ pub const Publisher = struct {
         if (self.opts.chunks) |list| try list.append(self.allocator, node);
     }
 
-    /// Compare two candidate repetitions before reusing a chunk hash.
-    pub fn equalRun(a: []const u8, b: []const u8) bool {
-        if (a.len != b.len) return false;
-        const V = @Vector(32, u8);
-        var i: usize = 0;
-        while (a.len - i >= 128) : (i += 128) {
-            var diff: V = @splat(0);
-            inline for (0..4) |lane| {
-                const j = i + lane * 32;
-                const x: V = a[j..][0..32].*;
-                const y: V = b[j..][0..32].*;
-                diff |= x ^ y;
-            }
-            if (@reduce(.Or, diff) != 0) return false;
-        }
-        return std.mem.eql(u8, a[i..], b[i..]);
-    }
-
     fn collectNext(
         dst: *chunker.Batch,
         compute: Compute,
@@ -1439,19 +1421,8 @@ pub const Publisher = struct {
             const end = first.data.len;
             if (input.len < end or !std.mem.eql(u8, input[0..16], first.data[0..16]) or
                 !std.mem.eql(u8, input[end - 16 ..][0..16], first.data[end - 16 ..])) continue;
-            var tail = input;
-            var n: usize = 0;
-            // The matching suffix can repeat. Verify each copy before reusing its hash.
-            const run = previous[start..];
-            while (n < dst.chunks.len) : (n += 1) {
-                const chunk = run[n % run.len];
-                if (tail.len < chunk.data.len) break;
-                const bytes = tail[0..chunk.data.len];
-                if (!equalRun(bytes, chunk.data)) break;
-                dst.chunks[n] = .{ .data = bytes, .hash = chunk.hash };
-                tail = tail[chunk.data.len..];
-            }
-            if (n != 0) return dst.chunks[0..n];
+            const chunks = chunker.reuse(&dst.chunks, input, previous[start..]);
+            if (chunks.len != 0) return chunks;
             break;
         }
         // Keep hashing and compression overlapped while packing new data.
