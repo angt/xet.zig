@@ -2,6 +2,7 @@
 //! speculative work only borrow spare capacity, so they cannot block progress.
 
 const std = @import("std");
+const Compute = @import("compute.zig");
 const Io = std.Io;
 
 /// Configure before sharing. All clients must use the same transfer runtime.
@@ -10,7 +11,7 @@ pub const Budget = struct {
     /// Maximum simultaneous CAS requests, including metadata and lookups.
     requests: usize = 16,
     /// Shared runtime for parallel hashing and verification. Null uses the transfer runtime.
-    compute: ?Io = null,
+    compute: ?Compute = null,
     /// Queued encoded uploads and logical read-ahead outside the decoded cache.
     staging_bytes: usize = 128 << 20,
 

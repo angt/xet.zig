@@ -1267,7 +1267,7 @@ test "prepared input joins whole-file hashing on success and store failure" {
         var destination = support.MemoryStore{ .allocator = a, .fail_on_put = if (fail) 0 else null };
         defer destination.deinit();
         var file = try xet.store.Publisher.init(a, destination.store(), .{
-            .io = std.testing.io,
+            .compute = .{ .io = std.testing.io },
             .max_xorb_chunks = 1,
         });
         defer file.deinit();

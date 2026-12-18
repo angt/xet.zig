@@ -410,7 +410,7 @@ test "adaptive directory probes follow remote matches across shards" {
     defer client.deinit();
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
-    session.first_chunk_probe = .adaptive;
+    session.probes.first = .adaptive;
     for ([_][]const u8{ "AAA", "AAA", "BBB", "AAA" }) |data|
         _ = try session.addBytes(data);
     try session.finish();
@@ -422,6 +422,11 @@ test "adaptive directory probes follow remote matches across shards" {
 }
 
 test "adaptive directory probes stop on cold data" {
+    try checkAdaptive(.{ .first = .adaptive }, 2);
+    try checkAdaptive(.{ .first = .adaptive, .backoff = 2 }, 6);
+}
+
+fn checkAdaptive(probes: xet.Client.Probes, expected: usize) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var server = try support.Loopback.init(a, io, &.{});
@@ -429,9 +434,8 @@ test "adaptive directory probes stop on cold data" {
     try server.startGlobalDedup(null);
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
-    var session = try client.uploadSession(a, .{});
+    var session = try client.uploadSession(a, .{ .probes = probes });
     defer session.deinit();
-    session.first_chunk_probe = .adaptive;
     for (0..64) |i| {
         var data = [_]u8{ @intCast(i), 0 };
         while (xet.dedup.eligible(xet.hash.data(&data))) data[1] += 1;
@@ -443,21 +447,10 @@ test "adaptive directory probes stop on cold data" {
     for (server.exchanges.items) |req| {
         if (std.mem.startsWith(u8, req.target, "/v1/chunks/")) lookups += 1;
     }
-    try std.testing.expectEqual(2, lookups);
+    try std.testing.expectEqual(expected, lookups);
 }
 
-test "directory uploads probe once per session and still look up sampled chunks" {
-    const a = std.testing.allocator;
-    const io = std.testing.io;
-    var server = try support.Loopback.init(a, io, &.{});
-    defer server.deinit();
-    try server.startGlobalDedup(null);
-    var client = try xet.Client.init(a, io, server.origin, "");
-    defer client.deinit();
-    var session = try client.uploadSession(a, .{ .pack = .{ .max_xorb_chunks = 1 } });
-    defer session.deinit();
-    session.first_chunk_probe = .per_session;
-
+test "first-chunk probes and sampling are independent of local reuse" {
     const ordinary = "AAA";
     try std.testing.expect(!xet.dedup.eligible(xet.hash.data(ordinary)));
     var sampled: [4]u8 = undefined;
@@ -466,28 +459,71 @@ test "directory uploads probe once per session and still look up sampled chunks"
         std.mem.writeInt(u32, &sampled, i, .little);
         if (xet.dedup.eligible(xet.hash.data(&sampled))) break;
     }
-    for ([_][]const u8{ "", ordinary, "BBB", &sampled, ordinary, &sampled }) |input| {
+
+    try checkProbes(.{ .first = .per_session }, &sampled, &.{ ordinary, &sampled });
+    try checkProbes(.{ .first = .per_session, .sample = false }, &sampled, &.{ordinary});
+    try checkProbes(.{ .first = .never }, &sampled, &.{&sampled});
+    try checkProbes(.none, &sampled, &.{});
+}
+
+fn checkProbes(probes: xet.Client.Probes, sampled: []const u8, expected: []const []const u8) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{ .pack = .{ .max_xorb_chunks = 1 }, .probes = probes });
+    defer session.deinit();
+    session.fallback_chunk = xet.hash.data("unused");
+    try session.prefetchChunks(&.{session.fallback_chunk.?});
+
+    for ([_][]const u8{ "", "AAA", "BBB", sampled, "AAA", sampled }) |input| {
         var reader = std.Io.Reader.fixed(input);
         _ = try session.addFile(&reader);
     }
     try session.finish();
     try server.finish();
-    var probes: usize = 0;
+    var lookups: usize = 0;
     var xorbs: usize = 0;
     for (server.exchanges.items) |exchange| {
         if (std.mem.startsWith(u8, exchange.target, "/v1/chunks/")) {
-            const expected = if (probes == 0) ordinary else &sampled;
-            try std.testing.expect(std.mem.endsWith(
-                u8,
-                exchange.target,
-                &xet.hash.toHex(xet.hash.data(expected)),
-            ));
-            probes += 1;
+            try std.testing.expect(lookups < expected.len);
+            const hash = xet.hash.data(expected[lookups]);
+            try std.testing.expect(std.mem.endsWith(u8, exchange.target, &xet.hash.toHex(hash)));
+            lookups += 1;
         }
         if (std.mem.startsWith(u8, exchange.target, "/v1/xorbs/")) xorbs += 1;
     }
-    try std.testing.expectEqual(@as(usize, 2), probes);
-    try std.testing.expectEqual(@as(usize, 3), xorbs);
+    try std.testing.expectEqual(expected.len, lookups);
+    try std.testing.expectEqual(3, xorbs);
+}
+
+test "disabled probes still consult a caller index" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var index = xet.dedup.SessionIndex.init(a);
+    defer index.deinit();
+    try index.addXorb(.{
+        .hash = xet.hash.data("stored"),
+        .chunks = &.{.{ .hash = xet.hash.data("a"), .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .raw_size = 1,
+        .serialized_size = 9,
+    });
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{ .probes = .none });
+    defer session.deinit();
+    session.dedup_source = index.source();
+    _ = try session.addBytes("a");
+    try session.finish();
+    try server.finish();
+    try std.testing.expectEqual(1, server.exchanges.items.len);
+    try std.testing.expectEqualStrings("/v2/shards", server.exchanges.items[0].target);
 }
 
 test "adaptive uploads reuse earlier files discovered by a later probe" {
@@ -518,7 +554,7 @@ test "adaptive uploads reuse earlier files discovered by a later probe" {
     client.stats = &stats;
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
-    session.first_chunk_probe = .adaptive;
+    session.probes.first = .adaptive;
     _ = try session.addBytes("AAA");
     for (chunks) |chunk| _ = try session.addBytes(chunk.data);
     try session.finish();

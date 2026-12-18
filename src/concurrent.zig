@@ -2,6 +2,7 @@
 //! runtime. Verification can use a separate compute runtime.
 
 const std = @import("std");
+const Compute = @import("compute.zig");
 const metrics = @import("stats.zig");
 const budgets = @import("budget.zig");
 const constants = @import("constants.zig");
@@ -254,7 +255,7 @@ pub const ConsumeOptions = struct {
     progress: ?*metrics.Progress = null,
     local: ?Local = null,
     /// Runtime for parallel verification. Fetches always use the transfer runtime.
-    compute: ?std.Io = null,
+    compute: ?Compute = null,
     /// Terms fetched at once
     window: usize = 4,
     /// Bounds prefetched term data by `window * max_term_size`. Larger terms stream
@@ -308,7 +309,7 @@ pub fn consumeFile(
                 defer verifier.deinit();
                 const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = range });
                 defer opener.close(source);
-                try streamFrames(allocator, opts.compute orelse io, opener, term, loc, source, sink, &verifier, null);
+                try streamFrames(allocator, opts.compute orelse Compute{ .io = io }, opener, term, loc, source, sink, &verifier, null);
                 try verifier.finish(plan.file_hash.?);
                 return term.unpacked_length;
             }
@@ -549,7 +550,7 @@ fn writeIndependent(
 ) !?u64 {
     const window = opts.window;
     const local = opts.local;
-    const compute = opts.compute orelse io;
+    const compute = opts.compute orelse Compute{ .io = io };
     const chunks = opts.chunks;
     const id = plan.file_hash orelse return null;
     const terms = plan.terms;
@@ -691,7 +692,7 @@ const Part = struct {
 
 fn writeRange(
     a: std.mem.Allocator,
-    compute: std.Io,
+    compute: Compute,
     opener: stream.Opener,
     term: recon.Term,
     loc: recon.Location,
@@ -732,7 +733,7 @@ fn writeRange(
 /// Decodes into the destination when it fits, otherwise alternates two group buffers.
 pub fn streamFrames(
     allocator: std.mem.Allocator,
-    io: std.Io,
+    compute: Compute,
     opener: stream.Opener,
     term: recon.Term,
     loc: recon.Location,
@@ -741,6 +742,7 @@ pub fn streamFrames(
     target: anytype,
     frame_ends: ?[]u64,
 ) !void {
+    const io = compute.io;
     const range = loc.byte_range.?;
     var buffer: [64 * 1024]u8 = undefined;
     var limited = std.Io.Reader.Limited.init(
@@ -794,11 +796,11 @@ pub fn streamFrames(
         }
         job = if (@TypeOf(target) == []hashing.Node)
             io.async(verify.Verifier.prepareFrames, .{
-                io, out.buffered(), ends[slot][0..count], target[target.len - remaining ..][0..count],
+                compute, out.buffered(), ends[slot][0..count], target[target.len - remaining ..][0..count],
             })
         else
             io.async(@TypeOf(target.*).updateFrames, .{
-                target, io, out.buffered(), ends[slot][0..count],
+                target, compute, out.buffered(), ends[slot][0..count],
             });
         if (direct) sink.end += out.end else try sink.writeAll(out.buffered());
         slot ^= 1;
@@ -897,7 +899,7 @@ fn consumePass(
         .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
-        .compute = opts.compute orelse io,
+        .compute = opts.compute orelse Compute{ .io = io },
         .skip = skip,
     };
     const window = @min(opts.window, needed - first);
@@ -987,7 +989,7 @@ fn consumePass(
             const loc = task.location;
             const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
             defer opener.close(source);
-            try streamFrames(allocator, opts.compute orelse io, opener, term, loc, source, sink, &verifier.?, null);
+            try streamFrames(allocator, opts.compute orelse Compute{ .io = io }, opener, term, loc, source, sink, &verifier.?, null);
             context.written += term.unpacked_length;
             consumed += 1;
             continue;
@@ -1034,7 +1036,7 @@ fn consumePass(
 const Context = struct {
     io: std.Io,
     local: ?Local,
-    compute: std.Io,
+    compute: Compute,
     /// Allocator for the task buffers
     allocator: std.mem.Allocator,
     /// Opens the term sources

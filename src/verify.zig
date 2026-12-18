@@ -2,6 +2,7 @@
 //! writer.
 
 const std = @import("std");
+const Compute = @import("compute.zig");
 const hashing = @import("hash.zig");
 const chunker = @import("chunker.zig");
 
@@ -25,13 +26,13 @@ pub const Collector = struct {
         try self.chunks.append(self.allocator, node);
     }
 
-    pub fn update(self: *Collector, io: ?std.Io, input: []const u8) !void {
-        if (io) |compute| return feedBatch(self, compute, input);
+    pub fn update(self: *Collector, compute: ?Compute, input: []const u8) !void {
+        if (compute) |c| return feedBatch(self, c, input);
         try feed(self, input, false);
     }
 
-    pub fn updateFrames(self: *Collector, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
-        return feedFrames(self, io, input, ends);
+    pub fn updateFrames(self: *Collector, compute: Compute, input: []const u8, ends: []const u64) anyerror!void {
+        return feedFrames(self, compute, input, ends);
     }
 
     pub fn finish(self: *Collector) !void {
@@ -140,19 +141,22 @@ pub const Verifier = struct {
     }
 
     /// One slot per decoded frame. A zero size requires normal streaming verification.
-    pub fn prepareFrames(io: ?std.Io, input: []const u8, ends: []const u64, frames: []hashing.Node) anyerror!void {
+    pub fn prepareFrames(compute: ?Compute, input: []const u8, ends: []const u64, frames: []hashing.Node) anyerror!void {
         if (frames.len != ends.len) return error.SizeMismatch;
         try validateFrames(input, ends);
-        if (io == null or frames.len < 4 or !chunker.canBatch(input.len))
-            return hashFrames(input, ends, 0, frames);
-        var jobs: [3]std.Io.Future(void) = undefined;
-        for (&jobs, 0..) |*job, i| {
-            const start = i * frames.len / 4;
-            job.* = io.?.async(hashFrames, .{ input, ends, start, frames[start .. (i + 1) * frames.len / 4] });
+        const lanes = if (compute) |c| @min(4, c.width(input.len)) else 1;
+        if (lanes == 1 or frames.len < lanes) return hashFrames(input, ends, 0, frames);
+        const io = compute.?.io;
+        var tasks: [3]std.Io.Future(void) = undefined;
+        const jobs = tasks[0 .. lanes - 1];
+        var start: usize = 0;
+        for (jobs, 1..) |*job, i| {
+            const end = i * frames.len / lanes;
+            job.* = io.async(hashFrames, .{ input, ends, start, frames[start..end] });
+            start = end;
         }
-        const start = 3 * frames.len / 4;
         hashFrames(input, ends, start, frames[start..]);
-        for (&jobs) |*job| job.await(io.?);
+        for (jobs) |*job| job.await(io);
     }
 
     fn validateFrames(input: []const u8, ends: []const u64) !void {
@@ -165,8 +169,8 @@ pub const Verifier = struct {
     }
 
     /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
-    pub fn updateFrames(self: *Verifier, io: std.Io, input: []const u8, ends: []const u64) anyerror!void {
-        return feedFrames(self, io, input, ends);
+    pub fn updateFrames(self: *Verifier, compute: Compute, input: []const u8, ends: []const u64) anyerror!void {
+        return feedFrames(self, compute, input, ends);
     }
 
     fn write(self: *Verifier, input: []const u8) !void {
@@ -239,30 +243,30 @@ fn feed(dest: anytype, input: []const u8, final: bool) !void {
     }
 }
 
-fn feedBatch(dest: anytype, io: std.Io, input: []const u8) !void {
-    if (!chunker.canBatch(input.len)) return feed(dest, input, false);
-    var it = chunker.Iterator{ .input = input, .io = io };
+fn feedBatch(dest: anytype, compute: Compute, input: []const u8) !void {
+    if (compute.width(input.len) == 1) return feed(dest, input, false);
+    var it = chunker.Iterator{ .input = input, .compute = compute };
     while (try it.next(&dest.chunker, dest.allocator)) |chunk|
         try dest.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
 }
 
-fn feedFrames(dest: anytype, io: std.Io, input: []const u8, ends: []const u64) !void {
-    if (ends.len > frame_group or dest.chunker.strategy != null or !chunker.canBatch(input.len) or
+fn feedFrames(dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {
+    if (ends.len > frame_group or dest.chunker.strategy != null or compute.width(input.len) == 1 or
         (dest.chunker.pending.items.len != 0 and !dest.chunker.returned_pending))
     {
         try Verifier.validateFrames(input, ends);
-        return feedBatch(dest, io, input);
+        return feedBatch(dest, compute, input);
     }
     var nodes: [frame_group]hashing.Node = undefined;
     const frames = nodes[0..ends.len];
-    try Verifier.prepareFrames(io, input, ends, frames);
+    try Verifier.prepareFrames(compute, input, ends, frames);
     var pos: usize = 0;
     for (frames) |node| {
         if (node.size == 0) break;
         try dest.addNode(node);
         pos += @intCast(node.size);
     }
-    if (pos < input.len) try feedBatch(dest, io, input[pos..]);
+    if (pos < input.len) try feedBatch(dest, compute, input[pos..]);
 }
 
 test "verifier writer preserves allocation failures and releases pending input" {
@@ -313,7 +317,7 @@ test "invalid frame offsets leave the verifier unchanged" {
     var v = Verifier.initWith(std.testing.allocator, null, null);
     defer v.deinit();
     for ([_][]const u64{ &.{0}, &.{1}, &.{ 2, 1 }, &.{3} }) |ends|
-        try std.testing.expectError(error.SizeMismatch, v.updateFrames(std.testing.io, "ab", ends));
+        try std.testing.expectError(error.SizeMismatch, v.updateFrames(.{ .io = std.testing.io }, "ab", ends));
     try v.finish(hashing.zero);
 }
 
@@ -329,7 +333,7 @@ test "worker keeps a split chunk pending until file EOF" {
     defer worker.deinit();
 
     const ends = [_]u64{ size, 2 * size, 2 * size + 1, 3 * size, 4 * size, input.len };
-    try worker.updateFrames(std.testing.io, input, &ends);
+    try worker.updateFrames(.{ .io = std.testing.io }, input, &ends);
     try std.testing.expectEqual(4, nodes.items.len);
     try worker.finish();
     const expected = try chunker.chunkBuffer(a, input);

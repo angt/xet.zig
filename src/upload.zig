@@ -2,6 +2,7 @@
 //! `init` to dispatch each operation yourself.
 
 const std = @import("std");
+const Compute = @import("compute.zig");
 const Stats = @import("stats.zig").Stats;
 const constants = @import("constants.zig");
 const module = @This();
@@ -24,7 +25,7 @@ pub const Options = struct {
     /// Caller-owned index consulted after the session index. Keep it alive during use.
     dedup_source: ?dedup.Source = null,
     /// Optional runtime for parallel chunking and hashing of large writes.
-    compute: ?std.Io = null,
+    compute: ?Compute = null,
 };
 
 const Work = union(enum) {
@@ -218,7 +219,7 @@ pub const Session = struct {
     report_references: bool,
     /// Optional runtime for parallel chunking and hashing. Storage writes keep their
     /// own runtime.
-    compute: ?std.Io,
+    compute: ?Compute,
     /// Work waiting for `next`
     queue: std.ArrayList(QueueNode) = .empty,
     /// First entry of `queue` that was not issued
@@ -239,7 +240,7 @@ pub const Session = struct {
         opts: module.Options,
     ) Session {
         return .{
-            .core = .init(allocator, destination, opts.compute),
+            .core = .init(allocator, destination, if (opts.compute) |c| c.io else null),
             .external_source = opts.dedup_source,
             .report_references = opts.report_references,
             .compute = opts.compute,
@@ -255,7 +256,7 @@ pub const Session = struct {
         destination: storage.Store,
         limits: Limits,
     ) !Session {
-        var session = init(allocator, destination, .{ .compute = io, .report_references = false });
+        var session = init(allocator, destination, .{ .compute = .{ .io = io }, .report_references = false });
         session.core.writes = try .init(allocator, io, destination, limits);
         return session;
     }
@@ -282,7 +283,7 @@ pub const Session = struct {
         if (self.operation_failed.load(.acquire)) return error.OperationFailed;
         var options = storage.PublisherOptions.fromPack(opts);
         options.dedup_source = self.source();
-        options.io = self.compute;
+        options.compute = self.compute;
         options.operation_listener = .{ .context = self, .callback = enqueue };
         try self.core.begin(file, options, self.stats, .{ .queued = self });
         self.file_id = file_id;
@@ -643,16 +644,17 @@ pub const File = struct {
     fn readMisses(self: *File, io: std.Io, file: std.Io.File, at: u64, nodes: []const hashing.Node, len: usize) !void {
         const buf = if (len <= self.scratch.len) self.scratch else try readBuffer(self.session);
         if (len > buf.len) return error.InvalidChunkSize;
-        const compute = self.publisher.opts.io orelse io;
+        const compute = self.publisher.opts.compute orelse Compute{ .io = io };
         var batch: [storage.dedup_window]chunker.Chunk = undefined;
         const chunks = batch[0..nodes.len];
         // Keep reads on the file runtime when hashing uses a separate pool.
-        const lanes = 8;
-        if (len >= lanes * constants.max_chunk_size and std.meta.eql(io, compute)) {
-            var jobs: [lanes - 1]std.Io.Future(anyerror!void) = undefined;
+        const lanes = compute.width(len);
+        if (lanes > 1 and len >= lanes * constants.max_chunk_size and std.meta.eql(io, compute.io)) {
+            var tasks: [Compute.max_lanes - 1]std.Io.Future(anyerror!void) = undefined;
+            const jobs = tasks[0 .. lanes - 1];
             var start: usize = 0;
             var offset: usize = 0;
-            for (&jobs, 1..) |*job, i| {
+            for (jobs, 1..) |*job, i| {
                 // Balance bytes without splitting a chunk.
                 var end = start;
                 var next = offset;
@@ -663,7 +665,7 @@ pub const File = struct {
             }
             var result = readChunks(io, file, at + offset, buf[offset..len], nodes[start..], chunks[start..], null);
             // Join every reader. Cancellation takes precedence over a stale range.
-            var it = std.mem.reverseIterator(&jobs);
+            var it = std.mem.reverseIterator(jobs);
             while (it.nextPtr()) |job| job.await(io) catch |err| {
                 result catch |prev| if (prev == error.Canceled) continue;
                 result = err;
@@ -680,7 +682,7 @@ pub const File = struct {
         buf: []u8,
         nodes: []const hashing.Node,
         chunks: []chunker.Chunk,
-        compute: ?std.Io,
+        compute: ?Compute,
     ) anyerror!void {
         if (try file.readPositionalAll(io, buf, at) != buf.len) return error.SizeMismatch;
         var pos: usize = 0;
@@ -688,8 +690,9 @@ pub const File = struct {
             chunk.data = buf[pos..][0..@intCast(node.size)];
             pos += chunk.data.len;
         }
-        if (compute != null and chunker.canBatch(buf.len)) {
-            chunker.hashBatch(compute.?, chunks);
+        const lanes = if (compute) |c| c.width(buf.len) else 1;
+        if (lanes > 1) {
+            chunker.hashBatch(compute.?.io, chunks, lanes);
         } else {
             for (chunks, 0..) |*chunk, i| {
                 // Repeated nodes still require byte-for-byte verification.
@@ -762,7 +765,7 @@ const Block = struct {
     chunks: []const chunker.Chunk = &.{},
     tail: []const u8 = &.{},
 
-    fn read(b: *Block, reader: *std.Io.File.Reader, tail: []const u8, compute: std.Io) !void {
+    fn read(b: *Block, reader: *std.Io.File.Reader, tail: []const u8, compute: Compute) !void {
         @memcpy(b.buffer[0..tail.len], tail);
         const dst = b.buffer[tail.len..];
         const n = reader.interface.readSliceShort(dst) catch |err| return reader.err orelse err;
@@ -795,7 +798,7 @@ fn probeBlock(file: *File, chunks: []const chunker.Chunk) !?usize {
 
 pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !storage.PublishResult {
     const io = reader.io;
-    const compute = file.publisher.opts.io orelse io;
+    const compute = file.publisher.opts.compute orelse Compute{ .io = io };
     const buffer = try readBuffer(file.session);
     if (buffer.len < 2 * constants.max_chunk_size) return finishReader(file, &reader.interface);
     const block = buffer.len / 2;
@@ -1069,6 +1072,43 @@ test "parallel indexed reads verify every slice before publishing" {
     try session.finish();
 }
 
+test "indexed reads split only above the compute threshold on the file runtime" {
+    const Io = std.Io;
+    const Counter = struct {
+        fn read(raw: ?*anyopaque, _: Io.File, data: []const []u8, _: u64) Io.File.ReadPositionalError!usize {
+            const count: *usize = @ptrCast(@alignCast(raw));
+            count.* += 1;
+            @memset(data[0], 0);
+            return data[0].len;
+        }
+    };
+    const a = std.testing.allocator;
+    var count: usize = 0;
+    var vtable = Io.failing.vtable.*;
+    vtable.fileReadPositional = Counter.read;
+    const io: Io = .{ .userdata = &count, .vtable = &vtable };
+    const size = constants.max_chunk_size;
+    const zeros: [size]u8 = @splat(0);
+    const nodes: [9]hashing.Node = @splat(.{ .hash = hashing.data(&zeros), .size = size });
+    const cases = [_]Compute{
+        .{ .io = io, .lanes = 3 },
+        .{ .io = io, .lanes = 1 },
+        .{ .io = io, .min_bytes = nodes.len * size + 1 },
+        .{ .io = .failing },
+    };
+    for (cases, [_]usize{ 3, 1, 1, 1 }) |compute, expected| {
+        count = 0;
+        var session = Session.init(a, storage.noStore(), .{ .compute = compute });
+        defer session.deinit();
+        var file: File = undefined;
+        try session.beginFile(&file, 0, .{ .sha256 = false });
+        defer file.deinit();
+        try file.writeIndexed(io, Io.File.stdin(), 0, &nodes);
+        try std.testing.expectEqual(expected, count);
+        try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
+    }
+}
+
 test "a canceled indexed read takes precedence over other read errors" {
     const Fault = struct {
         fn read(_: ?*anyopaque, _: std.Io.File, _: []const []u8, offset: u64) std.Io.File.ReadPositionalError!usize {
@@ -1083,7 +1123,7 @@ test "a canceled indexed read takes precedence over other read errors" {
     const a = std.testing.allocator;
     var destination = @import("test_support").MemoryStore{ .allocator = a };
     defer destination.deinit();
-    var session = Session.init(a, destination.store(), .{ .compute = io });
+    var session = Session.init(a, destination.store(), .{ .compute = .{ .io = io } });
     defer session.deinit();
     var file: File = undefined;
     try session.beginFile(&file, 0, .{});
@@ -1118,7 +1158,7 @@ test "file read-ahead preserves canonical boundaries across buffers and dense cu
             const suffix = first[first.len - 64 ..][0..64].*;
             for (0..4096) |j| @memcpy(bytes[j * 64 ..][0..64], &suffix);
             var batch: chunker.Batch = undefined;
-            try std.testing.expectEqual(0, batch.collectMore(io, bytes[0..block]).len);
+            try std.testing.expectEqual(0, batch.collectMore(.{ .io = io }, bytes[0..block]).len);
         }
         try src.writePositionalAll(io, bytes[0..len], 0);
         const chunks = try chunker.chunkBuffer(a, bytes[0..len]);

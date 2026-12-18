@@ -2,6 +2,7 @@
 //! supplies the destination for both object types.
 
 const std = @import("std");
+const Compute = @import("compute.zig");
 const metrics = @import("stats.zig");
 const constants = @import("constants.zig");
 const chunker = @import("chunker.zig");
@@ -170,8 +171,8 @@ pub const XorbWriter = struct {
     lost: bool = false,
     /// Metadata count that survives abandonment because committed files need it
     retained: usize = 0,
-    /// Identifies the one publisher allowed to fill the open Xorb
-    active_publisher: ?u64 = null,
+    /// Only the latest generation can hold the open Xorb.
+    claimed: bool = false,
     /// Generation counter for publisher claims
     publisher_gen: u64 = 0,
     /// True while an aborting file still owns the writer
@@ -247,9 +248,9 @@ pub const XorbWriter = struct {
     /// Commits the file's chunks as the new rollback point and releases the
     /// publisher's claim.
     fn acceptPlan(self: *XorbWriter, gen: u64) void {
-        if (self.active_publisher != gen) return;
+        if (!self.claimed or self.publisher_gen != gen) return;
         self.advanceFloor();
-        self.active_publisher = null;
+        self.claimed = false;
     }
 
     fn advanceFloor(self: *XorbWriter) void {
@@ -274,10 +275,8 @@ pub const XorbWriter = struct {
 
     /// Rolls back the active publisher and releases its claim.
     fn rollbackOwned(self: *XorbWriter, gen: u64, keep_stored: bool) void {
-        if (self.active_publisher) |active| {
-            if (active != gen) return;
-            self.active_publisher = null;
-        } else if (self.publisher_gen != gen) return;
+        if (self.publisher_gen != gen) return;
+        self.claimed = false;
         self.rollbackWith(keep_stored);
     }
 
@@ -307,7 +306,7 @@ pub const XorbWriter = struct {
 
     /// Rejects mutation while a file owns the open Xorb
     fn requireIdle(self: *const XorbWriter) !void {
-        if (self.active_publisher != null) return error.ActivePublisher;
+        if (self.claimed) return error.ActivePublisher;
     }
 
     /// Encodes one chunk into the open Xorb.
@@ -427,17 +426,16 @@ pub const XorbWriter = struct {
     /// Interleaved publishers would describe overlapping ranges of one Xorb.
     /// The checkpoint keeps an abandoned file from reaching past its start.
     fn claimPublisher(self: *XorbWriter) !u64 {
-        if (self.active_publisher != null) return error.ActivePublisher;
+        try self.requireIdle();
         self.publisher_gen +%= 1;
-        self.active_publisher = self.publisher_gen;
+        self.claimed = true;
         self.advanceFloor();
         return self.publisher_gen;
     }
 
     /// A stale token cannot release a newer publisher's claim.
     fn releasePublisher(self: *XorbWriter, gen: u64) void {
-        if (self.active_publisher != gen) return;
-        self.active_publisher = null;
+        if (self.publisher_gen == gen) self.claimed = false;
     }
 
     /// Hands over the stored Xorb metadata and returns the list.
@@ -454,7 +452,7 @@ pub const XorbWriter = struct {
 /// Limits, compression and listeners for one file publisher
 pub const PublisherOptions = struct {
     /// Optional runtime for parallel chunking and hashing.
-    io: ?std.Io = null,
+    compute: ?Compute = null,
     /// Include the optional whole-file SHA-256 in shard metadata
     sha256: bool = true,
     /// Append nodes in file order using the transfer allocator. Discard newly appended
@@ -1022,7 +1020,7 @@ pub const Packing = struct {
         file: *Publisher,
         options: PublisherOptions,
     ) !void {
-        if (self.writer.active_publisher != null) return error.ActivePublisher;
+        try self.writer.requireIdle();
         var opts = options;
         opts.xorb_writer = &self.writer;
         self.writer.flush_listener = .{ .context = self, .callback = resolve };
@@ -1062,7 +1060,7 @@ pub const Packing = struct {
     /// A later probe can cover earlier files. Recheck independent chunks before
     /// sealing, leaving shared or multi-chunk segments untouched.
     pub fn reuseBuffered(self: *Packing, index: *const dedup.ShardIndex, limit: u32) void {
-        std.debug.assert(self.writer.active_publisher == null);
+        std.debug.assert(!self.writer.claimed);
         const buf = &self.writer.serializer;
         const waiting = self.batch.waiting.items;
         if (waiting.len == 0 or waiting.len != buf.chunks.items.len) return;
@@ -1198,8 +1196,6 @@ pub const Publisher = struct {
     failed: bool = false,
     /// True while computing a complete whole-file SHA-256
     has_complete_sha256: bool = true,
-    /// Xorb named by the segment that can still be extended
-    reused_xorb: ?hashing.Hash = null,
     /// Index of the last segment extended by a reused run.
     reuse_index: ?usize = null,
     /// Chunks waiting for a dedup answer
@@ -1322,22 +1318,22 @@ pub const Publisher = struct {
             break :size n;
         } else input.len;
 
-        const io = self.opts.io;
+        const compute = self.opts.compute;
         var next_sha: Sha256 = undefined;
         var job: ?std.Io.Future(void) = null;
         if (self.has_complete_sha256) {
             const update = if (prepared) hashPrepared else Sha256.update;
-            if (io != null and (prepared or self.opts.strategy == null) and chunker.canBatch(size)) {
+            if (compute != null and (prepared or self.opts.strategy == null) and compute.?.width(size) > 1) {
                 next_sha = self.file_sha256;
-                job = io.?.async(update, .{ &next_sha, input });
+                job = compute.?.io.async(update, .{ &next_sha, input });
             } else update(&self.file_sha256, input);
         }
         defer if (job) |*sha| {
-            sha.await(io.?);
+            sha.await(compute.?.io);
             self.file_sha256 = next_sha;
         };
 
-        if (!prepared) return self.writeChunks(input, io, mode == .last and self.opts.strategy == null);
+        if (!prepared) return self.writeChunks(input, compute, mode == .last and self.opts.strategy == null);
         if (misses) std.debug.assert(self.pending_len == 0);
         for (input) |chunk| {
             if (misses) try self.addNew(chunk) else try self.queueChunk(chunk, true);
@@ -1434,7 +1430,7 @@ pub const Publisher = struct {
 
     fn collectNext(
         dst: *chunker.Batch,
-        io: std.Io,
+        compute: Compute,
         input: []const u8,
         previous: []const chunker.Chunk,
         wide: bool,
@@ -1459,10 +1455,11 @@ pub const Publisher = struct {
             break;
         }
         // Keep hashing and compression overlapped while packing new data.
-        return if (wide) dst.collectMore(io, input) else dst.collect(io, input);
+        return if (wide) dst.collectMore(compute, input) else dst.collect(compute, input);
     }
 
-    fn packBatches(self: *Publisher, io: std.Io, input: []const u8) ![]const u8 {
+    fn packBatches(self: *Publisher, compute: Compute, input: []const u8) ![]const u8 {
+        const io = compute.io;
         var rest = input;
         const c = &self.chunker;
         if (c.pending.items.len != 0 and !c.returned_pending) {
@@ -1473,13 +1470,13 @@ pub const Publisher = struct {
         }
         var buf: [2]chunker.Batch = undefined;
         var slot: u1 = 0;
-        var chunks = buf[slot].collect(io, rest);
+        var chunks = buf[slot].collect(compute, rest);
         while (chunks.len != 0) {
             const last = chunks[chunks.len - 1].data;
             rest = rest[@intFromPtr(last.ptr) - @intFromPtr(rest.ptr) + last.len ..];
             slot ^= 1;
-            var job = if (chunker.canBatch(rest.len))
-                io.async(collectNext, .{ &buf[slot], io, rest, chunks, self.open_index == null })
+            var job = if (compute.width(rest.len) > 1 and rest.len != 0)
+                io.async(collectNext, .{ &buf[slot], compute, rest, chunks, self.open_index == null })
             else
                 null;
             defer chunks = if (job) |*f| f.await(io) else &.{};
@@ -1491,17 +1488,17 @@ pub const Publisher = struct {
         return rest;
     }
 
-    fn writeChunks(self: *Publisher, input: []const u8, io: ?std.Io, final: bool) !void {
+    fn writeChunks(self: *Publisher, input: []const u8, compute: ?Compute, final: bool) !void {
         if (final and input.len < constants.min_chunk_size and self.chunker.pending.items.len == 0) {
             if (input.len != 0) try self.queueChunk(.{ .hash = hashing.data(input), .data = input }, true);
             return self.processPending();
         }
-        const borrow = final or chunker.canBatch(input.len);
-        const rest = if (io != null and self.chunker.strategy == null and input.len >= 4 << 20)
-            try self.packBatches(io.?, input)
+        const borrow = final or input.len >= 512 << 10;
+        const rest = if (compute != null and self.chunker.strategy == null and input.len >= 4 << 20 and compute.?.width(input.len) > 1)
+            try self.packBatches(compute.?, input)
         else
             input;
-        var it = chunker.Iterator{ .io = io, .input = rest, .final = final };
+        var it = chunker.Iterator{ .compute = compute, .input = rest, .final = final };
         while (try it.next(&self.chunker, self.allocator)) |chunk| {
             try self.requireLive();
             try self.queueChunk(chunk, borrow and it.from_input);
@@ -1652,10 +1649,9 @@ pub const Publisher = struct {
         object_hash: hashing.Hash,
         chunk_index_start: u32,
     ) bool {
-        const hash = self.reused_xorb orelse return false;
-        if (!hashing.eql(hash, object_hash)) return false;
         const index = self.reuse_index orelse return false;
-        return self.segments.items[index].chunk_index_end == chunk_index_start;
+        const segment = &self.segments.items[index];
+        return segment.chunk_index_end == chunk_index_start and hashing.eql(segment.xorb_hash, object_hash);
     }
 
     fn validateReuse(nodes: []const hashing.Node, chunk_index_start: u32) !u32 {
@@ -1687,9 +1683,6 @@ pub const Publisher = struct {
         if (!continues) {
             if (self.open_index != null) try self.flushXorb();
             try self.reserveReuseSegments(1);
-            self.resetReuse();
-            self.held_index = null;
-            self.reused_xorb = object_hash;
             self.segments.appendAssumeCapacity(.{
                 .xorb_hash = object_hash,
                 .unpacked_segment_bytes = 0,
@@ -1742,11 +1735,6 @@ pub const Publisher = struct {
     fn finishSegment(self: *Publisher) void {
         if (self.checks.items.len != 0)
             self.segment_verification.final(&self.checks.items[self.checks.items.len - 1]);
-    }
-
-    fn resetReuse(self: *Publisher) void {
-        self.reused_xorb = null;
-        self.reuse_index = null;
     }
 
     fn queueChunk(self: *Publisher, chunk: chunker.Chunk, borrow: bool) !void {
@@ -1838,7 +1826,7 @@ pub const Publisher = struct {
         if (self.opts.dedup_source != null) {
             if (writer.find(chunk.hash)) |position| return self.referenceOpen(chunk, position);
         }
-        self.resetReuse();
+        self.reuse_index = null;
         const flush = writer.count() >= self.opts.max_xorb_chunks or
             (writer.rawSize() != 0 and writer.rawSize() + chunk.data.len > self.opts.max_xorb_size);
         if (flush) {
@@ -1883,7 +1871,7 @@ pub const Publisher = struct {
                 return self.referenceHold(index, chunk, position);
         }
         try self.reserveReuseSegments(1);
-        self.resetReuse();
+        self.reuse_index = null;
         try self.referenceHold(self.segments.items.len, chunk, position);
     }
 
@@ -2950,8 +2938,8 @@ test "batch reuse borrows the new bytes and checks the middle of a candidate" {
     defer a.free(dup);
     var old: chunker.Batch = undefined;
     var new: chunker.Batch = undefined;
-    const prev = old.collect(std.testing.io, src);
-    const hit = Publisher.collectNext(&new, std.testing.io, dup, prev, true);
+    const prev = old.collect(.{ .io = std.testing.io }, src);
+    const hit = Publisher.collectNext(&new, .{ .io = std.testing.io }, dup, prev, true);
     try std.testing.expectEqual(prev.len, hit.len);
     try std.testing.expectEqual(dup.ptr, hit[0].data.ptr);
     for (prev, hit) |x, y| try std.testing.expectEqual(x.hash, y.hash);
@@ -2961,13 +2949,13 @@ test "batch reuse borrows the new bytes and checks the middle of a candidate" {
     defer a.free(copies);
     for (0..3) |i| @memcpy(copies[i * tile.len ..][0..tile.len], tile);
     copies[2 * tile.len + tile.len / 2] ^= 1;
-    const run = Publisher.collectNext(&new, std.testing.io, copies, prev, true);
+    const run = Publisher.collectNext(&new, .{ .io = std.testing.io }, copies, prev, true);
     try std.testing.expectEqual(2, run.len);
     try std.testing.expectEqual(copies[tile.len..].ptr, run[1].data.ptr);
     try std.testing.expectEqual(last.hash, run[1].hash);
 
     dup[prev[0].data.len / 2] ^= 1;
-    const fresh = Publisher.collectNext(&new, std.testing.io, dup, prev, true);
+    const fresh = Publisher.collectNext(&new, .{ .io = std.testing.io }, dup, prev, true);
     for (fresh) |c| try std.testing.expectEqual(hashing.data(c.data), c.hash);
 }
 

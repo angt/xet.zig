@@ -95,6 +95,7 @@ disable them.
 | ------------------- | ----------------------------------------------------------------- |
 | `xet.Client`        | HTTP transport for one CAS endpoint                               |
 | `xet.Budget`        | shares request slots, a compute runtime and staging space         |
+| `xet.Compute`       | sets the runtime and parallelism within a batch                   |
 | `xet.Stats`         | tracks file progress, reuse and CAS traffic                       |
 | `xet.Scan`          | hashes a local file and optionally retains chunks or an index     |
 | `xet.Upload`        | packs files and schedules writes or returns work to the caller    |
@@ -153,21 +154,17 @@ allocator if shared with the scanner. Flush on success and discard
 partial output on failure. An optional `.progress` counter accumulates
 scanned bytes.
 
-For an in-memory prefix, `Scan.prefix(gpa, io, bytes, final)` returns
-complete canonical chunks and a borrowed tail suitable for
-`addPrefixed`. Set `final` only at EOF. Free the descriptors with
+For an in-memory prefix, `Scan.prefix(gpa, compute, bytes, final)`
+returns complete canonical chunks and a borrowed tail suitable for
+`addPrefixed`. Pass `.{ .io = io }` for parallel work or `null` for
+scalar chunking. Set `final` only at EOF. Free the descriptors with
 `gpa.free(prefix.chunks)`.
 
 ## Upload a directory
 
 Use one session to share Xorbs and deduplication metadata across files.
 Feed it from one producer. For a new snapshot, `.per_session` reduces
-remote lookups by allowing an initial probe once per session. The
-default `.per_file` allows one per file. For small files, `.adaptive`
-starts with per-file probes, spaces them 16 times farther apart after
-each miss, and resumes per-file probes when a lookup finds a usable
-shard. All three policies also sample eligible chunks. A local match can
-avoid a remote request.
+first-chunk lookups to one per session. The default is `.per_file`.
 
 When readers usually request files in path order, feed them to the
 session in that order. Small files share the open Xorb until it reaches
@@ -175,9 +172,10 @@ a packing limit or the session flushes. Keeping neighbors together lets
 a batch read them from one response.
 
 ```zig
-var session = try client.uploadSession(gpa, .{});
+var session = try client.uploadSession(gpa, .{
+    .probes = .{ .first = .per_session },
+});
 defer session.deinit();
-session.first_chunk_probe = .per_session;
 
 for (readers) |reader| _ = try session.addFile(reader);
 try session.finish();
@@ -238,10 +236,30 @@ const file = try client.upload(reader, .{
   to the store. Zero sends every Xorb synchronously. The current Xorb,
   input buffer, index, metadata and transport use separate memory.
 
+- `queue_threshold` starts the HTTP write queue when a Xorb reaches 4
+  MiB by default, before or after compression. Zero queues even small
+  Xorbs when the limits permit it. Final publication still drains
+  writes.
+
 - Set `.pack` to choose a chunking strategy, compression or Xorb size.
 
 A failed upload can surface on a subsequent write, at `flushBatch` or at
 `finish`. Always check the result before publishing the file IDs.
+
+Set `.probes` on either upload call or change `session.probes` between
+files.
+
+- `first` accepts `.per_file`, `.per_session`, `.adaptive` or `.never`.
+  Adaptive probes multiply the interval by `backoff` (default 16) on
+  misses and reset it on a hit. Only `.per_file` enables first-chunk
+  prefetch and the optional fallback chunk.
+
+- `sample` independently enables lookups for eligible chunks by default.
+
+- `.probes = .none` skips all remote chunk probes. This can save round
+  trips on new data or send more bytes on repeated uploads. Session
+  matches, shard hints and the caller index still work. Passing a base
+  ID explicitly can still fetch its reconstruction.
 
 Set `session.dedup_source` to consult a caller index after the session
 index and shard hints, before a network probe. Keep the index alive
@@ -682,7 +700,7 @@ HTTP and custom upload files support `reuse`. This example uses a custom
 store and dispatches the resulting operations on the caller's thread.
 
 ```zig
-var upload = xet.Upload.init(gpa, destination, .{ .compute = io });
+var upload = xet.Upload.init(gpa, destination, .{ .compute = .{ .io = io } });
 defer upload.deinit();
 
 var file: xet.Upload.File = undefined;
@@ -805,7 +823,7 @@ defer cpu.deinit();
 
 var budget: xet.Budget = .{
     .requests = 16,
-    .compute = cpu.io(),
+    .compute = .{ .io = cpu.io(), .lanes = 4 },
     .staging_bytes = 128 << 20,
 };
 reader.budget = &budget;
@@ -825,10 +843,17 @@ try upload.finish();
   room for a required request. Close borrowed readers promptly,
   especially before starting another request with a single slot.
 
-- `compute` selects the shared runtime for parallel chunking, hashing
-  and verification. It defaults to the transfer runtime. The example
-  allows four background compute tasks. Callers and transfer workers can
-  still work inline. For a local scan, pass `.compute = budget.compute`.
+- `compute` selects the runtime for chunking, hashing and verification.
+  HTTP defaults to the transfer runtime. For a local scan, pass
+  `.compute = budget.compute`. A separate compute runtime keeps indexed
+  reads on the file runtime and parallelizes only their hashing.
+
+- `lanes` limits how many tasks share one batch, including the caller.
+  The default and maximum are eight, or four for a group of decoded
+  frames. Values below two keep a batch serial. Batches smaller than
+  `min_bytes` (default 512 KiB) also stay serial. Separate batches,
+  read-ahead and transfers can overlap. Use the runtime to bound the
+  total number of background tasks.
 
 - `staging_bytes` defaults to 128 MiB. Queued Xorbs charge their encoded
   size until reaped. Ordered reads reserve the largest decoded term per

@@ -2,6 +2,7 @@
 //! publishes entries that callers can look up directly by file ID.
 
 const std = @import("std");
+const Compute = @import("compute.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Cache = @This();
@@ -422,7 +423,7 @@ const Batch = struct {
     parts: []Part,
     count: usize = 0,
     verifier: ?*verify.Verifier = null,
-    compute: ?Io = null,
+    compute: ?Compute = null,
     joined: bool = false,
     next: std.atomic.Value(usize) = .init(0),
 
@@ -617,7 +618,7 @@ fn fits(c: *Cache, term: recon.Term) bool {
 /// `Download.File.Opener`.
 pub const ReadOptions = struct {
     /// Runtime for parallel verification. Defaults to the cache runtime.
-    compute: ?Io = null,
+    compute: ?Compute = null,
     /// Maximum concurrent fills. Above one, both the cache and transfer allocators
     /// must be thread-safe. One disables parallel verification.
     window: usize = 1,
@@ -687,7 +688,7 @@ pub fn borrowPlan(
     var batch: Batch = .{
         .cache = c,
         .parts = parts,
-        .compute = if (plan.file_hash != null and opts.window > 1) opts.compute orelse c.io else null,
+        .compute = if (plan.file_hash != null and opts.window > 1) opts.compute orelse Compute{ .io = c.io } else null,
     };
     for (parts, terms) |*part, term| part.location = try locator.find(term) orelse return error.MissingLocation;
     var outcome: Batch.Outcome = .release;

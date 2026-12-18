@@ -2,6 +2,7 @@
 //! a complete in-memory file.
 
 const std = @import("std");
+const Compute = @import("compute.zig");
 const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
 
@@ -304,8 +305,6 @@ pub fn chunkWith(
 }
 
 const block_size = 2 * 1024 * 1024;
-const lanes = 8;
-const min_batch = block_size / 4;
 
 const Candidates = struct {
     offsets: [128]u32 = undefined,
@@ -367,13 +366,13 @@ pub const Batch = struct {
     /// Returns complete canonical chunks and leaves the tail to the caller. An empty
     /// result requests scalar processing. The data borrows `input` and the next call
     /// overwrites the descriptors.
-    pub fn collect(self: *Batch, io: std.Io, bytes: []const u8) []const Chunk {
-        return self.collectMore(io, bytes[0..@min(bytes.len, block_size)]);
+    pub fn collect(self: *Batch, compute: Compute, bytes: []const u8) []const Chunk {
+        return self.collectMore(compute, bytes[0..@min(bytes.len, block_size)]);
     }
 
     /// Scan up to one Xorb of input using the same scratch space
     /// as collect. Dense inputs leave the excess for the next call.
-    pub fn collectMore(self: *Batch, io: std.Io, bytes: []const u8) []const Chunk {
+    pub fn collectMore(self: *Batch, compute: Compute, bytes: []const u8) []const Chunk {
         const input = bytes[0..@min(bytes.len, constants.target_xorb_size)];
         const max = constants.max_chunk_size;
         if (input.len >= 2 * max and std.mem.eql(u8, input[0..32], input[max..][0..32])) {
@@ -387,21 +386,20 @@ pub const Batch = struct {
                 return chunks;
             }
         }
-        var candidates: [lanes]Candidates = @splat(.{});
-        var jobs: [lanes - 1]std.Io.Future(void) = undefined;
-        for (&jobs, 0..) |*job, i| {
-            job.* = io.async(Candidates.scan, .{
-                &candidates[i],
-                input,
-                i * input.len / lanes,
-                (i + 1) * input.len / lanes,
-            });
+        const io = compute.io;
+        const lanes = compute.width(input.len);
+        var candidates: [Compute.max_lanes]Candidates = @splat(.{});
+        var tasks: [Compute.max_lanes - 1]std.Io.Future(void) = undefined;
+        const jobs = tasks[0 .. lanes - 1];
+        const stride = input.len / lanes;
+        for (jobs, 0..) |*job, i| {
+            job.* = io.async(Candidates.scan, .{ &candidates[i], input, i * stride, (i + 1) * stride });
         }
-        candidates[lanes - 1].scan(input, (lanes - 1) * input.len / lanes, input.len);
-        for (&jobs) |*job| job.await(io);
+        candidates[jobs.len].scan(input, jobs.len * stride, input.len);
+        for (jobs) |*job| job.await(io);
         var count: usize = 0;
         var start: usize = 0;
-        for (&candidates) |*lane| {
+        for (candidates[0..lanes]) |*lane| {
             if (lane.count > lane.offsets.len) return &.{};
             for (lane.offsets[0..lane.count]) |end| {
                 while (end > start + constants.max_chunk_size)
@@ -413,7 +411,7 @@ pub const Batch = struct {
         while (input.len - start >= constants.max_chunk_size)
             self.cut(input, &start, &count, start + constants.max_chunk_size);
         const chunks = self.chunks[0..count];
-        hashBatch(io, chunks);
+        hashBatch(io, chunks, lanes);
         return chunks;
     }
 
@@ -427,15 +425,16 @@ pub const Batch = struct {
 };
 
 /// Computes the hashes of chunks with known boundaries.
-pub fn hashBatch(io: std.Io, chunks: []Chunk) void {
-    const count = chunks.len;
-    if (count < lanes) return hashChunks(chunks);
+pub fn hashBatch(io: std.Io, chunks: []Chunk, width: usize) void {
+    const lanes = @min(width, Compute.max_lanes);
+    if (lanes <= 1 or chunks.len < lanes) return hashChunks(chunks);
     // Chunk lengths vary by up to 16x. Let each lane take the next free chunk.
     var index = std.atomic.Value(usize).init(0);
-    var jobs: [lanes - 1]std.Io.Future(void) = undefined;
-    for (&jobs) |*job| job.* = io.async(hashNext, .{ chunks, &index });
+    var tasks: [Compute.max_lanes - 1]std.Io.Future(void) = undefined;
+    const jobs = tasks[0 .. lanes - 1];
+    for (jobs) |*job| job.* = io.async(hashNext, .{ chunks, &index });
     hashNext(chunks, &index);
-    for (&jobs) |*job| job.await(io);
+    for (jobs) |*job| job.await(io);
 }
 
 fn hashNext(chunks: []Chunk, index: *std.atomic.Value(usize)) void {
@@ -451,17 +450,12 @@ fn hashChunks(chunks: []Chunk) void {
     for (chunks) |*chunk| chunk.hash = hashing.data(chunk.data);
 }
 
-/// Returns true when the parallel path can pay for its setup on this input
-pub fn canBatch(size: usize) bool {
-    return size >= min_batch;
-}
-
 /// Iterates one input fragment with optional parallel hashing. Keep the iterator at a
 /// stable address while `ready` borrows its batch storage. Reuse the same `Chunker`
 /// across fragments.
 pub const Iterator = struct {
     /// Runtime for parallel hashing. Null keeps the iterator on the scalar path.
-    io: ?std.Io,
+    compute: ?Compute,
     input: []const u8,
     /// Chunks of the current parallel batch
     ready: []const Chunk = &.{},
@@ -504,11 +498,11 @@ pub const Iterator = struct {
 
     inline fn nextBatch(self: *Iterator) ?Chunk {
         if (self.ready.len == 0) {
-            const io = self.io orelse return null;
-            if (!canBatch(self.input.len)) return null;
-            self.ready = self.batch.collectMore(io, self.input);
+            const compute = self.compute orelse return null;
+            if (compute.width(self.input.len) == 1) return null;
+            self.ready = self.batch.collectMore(compute, self.input);
             if (self.ready.len == 0) {
-                self.io = null;
+                self.compute = null;
                 return null;
             }
         }
@@ -946,7 +940,7 @@ test "parallel chunks agree with scalar cuts and hashes across input fragments" 
     var pos: usize = 0;
     var consumed: usize = 0;
     for ([_]usize{ 37, block_size + 503, bytes.len }) |end| {
-        var it = Iterator{ .io = std.testing.io, .input = bytes[pos..end] };
+        var it = Iterator{ .compute = .{ .io = std.testing.io }, .input = bytes[pos..end] };
         while (try it.next(&actual, allocator)) |found| {
             const next = try expected.next(allocator, bytes[consumed..], true);
             try std.testing.expectEqual(next.chunk.?.hash, found.hash);
@@ -971,7 +965,7 @@ test "periodic batches check every byte before reusing a chunk hash" {
     for ([_]bool{ false, true }) |edit| {
         if (edit) data[data.len - 1 - constants.max_chunk_size] ^= 1;
         var batch: Batch = undefined;
-        const chunks = batch.collect(std.testing.io, data);
+        const chunks = batch.collect(.{ .io = std.testing.io }, data);
         var scalar = Chunker.init();
         defer scalar.deinit(a);
         var rest: []const u8 = data;
@@ -1023,7 +1017,7 @@ test "dense batches leave unreturned chunks for the next pass" {
     for (0..2) |_| {
         var rest: []const u8 = data;
         while (rest.len > 0) {
-            const chunks = batch.collectMore(std.testing.io, rest);
+            const chunks = batch.collectMore(.{ .io = std.testing.io }, rest);
             try std.testing.expectEqual(@min(rest.len / step, batch.chunks.len), chunks.len);
             for (chunks) |chunk| {
                 try std.testing.expectEqual(step, chunk.data.len);

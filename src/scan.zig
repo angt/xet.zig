@@ -2,6 +2,7 @@
 //! Reuse a Scan between files. Results borrow its lists until the next scan.
 const Scan = @This();
 const std = @import("std");
+const Compute = @import("compute.zig");
 const metrics = @import("stats.zig");
 const Io = std.Io;
 const chunker = @import("chunker.zig");
@@ -31,7 +32,7 @@ pub const Options = struct {
     /// Optional cumulative count, updated after each block.
     progress: ?*std.atomic.Value(u64) = null,
     /// Use a separate runtime for parallel chunking. Defaults to the file runtime.
-    compute: ?Io = null,
+    compute: ?Compute = null,
     /// Custom boundaries must match the uploader and verifier.
     strategy: ?chunker.Strategy = null,
 };
@@ -74,7 +75,7 @@ pub fn file(s: *Scan, io: Io, source: Io.File, size: u64, buffer: []u8, opts: Op
         };
         if (work == null) if (opts.writer) |writer| try writer.writeAll(part);
 
-        var it: chunker.Iterator = .{ .io = opts.compute orelse io, .input = part, .final = offset == size };
+        var it: chunker.Iterator = .{ .compute = opts.compute orelse .{ .io = io }, .input = part, .final = offset == size };
         while (try it.next(&verifier.chunker, s.allocator)) |chunk| {
             try verifier.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
             if (opts.retain == .chunks) try s.chunks.append(s.allocator, chunk);
@@ -109,8 +110,8 @@ pub const Prefix = struct {
 /// Prepare a canonical prefix for addPrefixed. Set final only at EOF.
 /// Free the descriptor slice with allocator.free. All bytes borrow input.
 /// Pass null for scalar chunking.
-pub fn prefix(allocator: std.mem.Allocator, io: ?Io, input: []const u8, final: bool) std.mem.Allocator.Error!Prefix {
-    var it: chunker.Iterator = .{ .io = io, .input = input, .final = final };
+pub fn prefix(allocator: std.mem.Allocator, compute: ?Compute, input: []const u8, final: bool) std.mem.Allocator.Error!Prefix {
+    var it: chunker.Iterator = .{ .compute = compute, .input = input, .final = final };
     var chunks: std.ArrayList(chunker.Chunk) = .empty;
     errdefer chunks.deinit(allocator);
     while (it.nextBorrowed()) |chunk| try chunks.append(allocator, chunk);
@@ -154,6 +155,15 @@ test "scans agree across read boundaries, bounded indexing and borrowed chunks" 
     try std.testing.expectEqualSlices(u8, bytes, writer.buffered());
     try std.testing.expectEqual(bytes.len + 13, count.load(.monotonic));
 
+    for ([_]u8{ 0, 1, 2, 3, 5, 7, 8, 255 }) |lanes| {
+        const opts: Compute = .{ .io = io, .lanes = lanes, .min_bytes = 0 };
+        const indexed = try scan.file(io, source, bytes.len, buf, .{
+            .compute = opts,
+            .retain = .{ .nodes = chunks.len },
+        });
+        try std.testing.expectEqual(id, indexed.id);
+        try std.testing.expectEqualSlices(hash.Node, expected, indexed.data.nodes);
+    }
     const short = try scan.file(io, source, bytes.len, buf[0..31003], .{ .retain = .{ .nodes = chunks.len - 1 } });
     try std.testing.expectEqual(id, short.id);
     try std.testing.expect(short.data == .none);
@@ -203,14 +213,14 @@ test "canonical prefix borrows its unfinished tail and flushes only at EOF" {
     defer a.free(expected);
     const cut = bytes.len - expected[expected.len - 1].data.len;
     for ([_]usize{ 0, 7, cut, bytes.len }) |len| {
-        const part = try prefix(a, std.testing.io, bytes[0..len], false);
+        const part = try prefix(a, .{ .io = std.testing.io }, bytes[0..len], false);
         defer a.free(part.chunks);
         const used = if (len < cut) 0 else cut;
         try std.testing.expectEqual(len, part.len);
         try std.testing.expectEqual(len - used, part.tail.len);
         try std.testing.expect(part.tail.ptr == bytes.ptr + used);
     }
-    const full = try prefix(a, std.testing.io, bytes, true);
+    const full = try prefix(a, .{ .io = std.testing.io }, bytes, true);
     defer a.free(full.chunks);
     try std.testing.expectEqual(0, full.tail.len);
     try std.testing.expectEqual(expected.len, full.chunks.len);
@@ -230,7 +240,7 @@ test "unretained input and an unfinished prefix need no allocations" {
     var buf: [4]u8 = undefined;
     var scan: Scan = .{ .allocator = std.testing.failing_allocator };
     defer scan.deinit();
-    const part = try prefix(scan.allocator, io, "scan", false);
+    const part = try prefix(scan.allocator, .{ .io = io }, "scan", false);
     try std.testing.expectEqualStrings("scan", part.tail);
     try std.testing.expectError(error.OutOfMemory, scan.file(io, source, 4, &buf, .{ .retain = .chunks }));
     const result = try scan.file(io, source, 4, &buf, .{ .retain = .{ .nodes = 0 } });

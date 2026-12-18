@@ -323,7 +323,13 @@ test "Xorb cache verifies repeated subranges across frame groups and partial chu
     defer a.free(dest);
     var cpu: Io.Threaded = .init(a, .{ .async_limit = .limited(2), .concurrent_limit = .nothing });
     defer cpu.deinit();
-    for ([_]?Io{ null, io, cpu.io() }) |compute| {
+    const cases = [_]?xet.Compute{
+        null,
+        .{ .io = io },
+        .{ .io = cpu.io(), .lanes = 3 },
+        .{ .io = io, .lanes = 1 },
+    };
+    for (cases) |compute| {
         var c = try Cache.init(a, io, .{});
         defer c.deinit();
         var manifest: std.ArrayList(xet.hash.Node) = .empty;
@@ -339,7 +345,7 @@ test "Xorb cache verifies repeated subranges across frame groups and partial chu
         try std.testing.expectEqualSlices(xet.hash.Node, expected.items, manifest.items);
         try std.testing.expectEqual(1, c.stats().entries);
     }
-    try std.testing.expectEqual(3, s.opens.load(.monotonic));
+    try std.testing.expectEqual(cases.len, s.opens.load(.monotonic));
 }
 
 test "Xorb cache borrows a clipped vector, pins every run and releases after writer failure" {
