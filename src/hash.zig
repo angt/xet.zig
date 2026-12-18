@@ -126,30 +126,45 @@ fn naturalCut(value: Hash) bool {
     return std.mem.readInt(u64, value[24..32], .little) % 4 == 0;
 }
 
-fn nextCut(nodes: []const Node) usize {
-    if (nodes.len <= 2) return nodes.len;
-    const end = @min(nodes.len, 9);
-    for (2..end) |i| {
-        if (naturalCut(nodes[i].hash)) return i + 1;
-    }
-    return end;
+const max_children = 9;
+
+fn isCut(count: usize, last: Hash) bool {
+    return count == max_children or (count >= 3 and naturalCut(last));
 }
 
-fn merge(nodes: []const Node) Node {
-    std.debug.assert(nodes.len <= 9);
-    var buffer: [9 * 88]u8 = undefined;
-    var pos: usize = 0;
+fn nextCut(nodes: []const Node) usize {
+    for (nodes, 1..) |node, n| {
+        if (isCut(n, node.hash)) return n;
+    }
+    return nodes.len;
+}
+
+// The last child may come from the level below instead of the slice.
+fn merge(nodes: []const Node, last: ?Node) Node {
+    std.debug.assert(nodes.len + @intFromBool(last != null) <= max_children);
+    var buffer: [max_children * 88]u8 = undefined;
+    // Write backwards so each decimal size lands directly in the hash input.
+    var pos = buffer.len;
     var total: u64 = 0;
-    for (nodes) |node| {
+    var it = std.mem.reverseIterator(nodes);
+    var next = last orelse it.next();
+    while (next) |node| : (next = it.next()) {
+        total += node.size;
+        pos -= 1;
+        buffer[pos] = '\n';
+        var n = node.size;
+        while (true) : (n /= 100) {
+            pos -= 2;
+            buffer[pos..][0..2].* = std.fmt.digits2(@intCast(n % 100));
+            if (n < 100) break;
+        }
+        pos += @intFromBool(n < 10);
+
+        pos -= 67;
         buffer[pos..][0..64].* = toHex(node.hash);
         buffer[pos + 64 ..][0..3].* = " : ".*;
-        pos += 67;
-        pos += std.fmt.printInt(buffer[pos..], node.size, 10, .lower, .{});
-        buffer[pos] = '\n';
-        pos += 1;
-        total += node.size;
     }
-    return .{ .hash = internal(buffer[0..pos]), .size = total };
+    return .{ .hash = internal(buffer[pos..]), .size = total };
 }
 
 fn totalSize(nodes: []const Node) !u64 {
@@ -164,7 +179,7 @@ fn promote(nodes: []const Node, work: []Node) []Node {
     var parents: usize = 0;
     while (rest.len > 0) {
         const n = nextCut(rest);
-        work[parents] = merge(rest[0..n]);
+        work[parents] = merge(rest[0..n], null);
         rest = rest[n..];
         parents += 1;
     }
@@ -201,8 +216,8 @@ pub fn file(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
 /// Builds a Merkle root incrementally with bounded storage. Use `fileHash` for a file
 /// ID and `root` for a Xorb ID.
 pub const Aggregator = struct {
-    /// Pending nodes per tree level
-    levels: [max_levels][10]Node = undefined,
+    /// Complete groups are promoted as soon as their last child arrives.
+    levels: [max_levels][max_children - 1]Node = undefined,
     /// Number of used slots in each level
     lengths: [max_levels]u4 = @splat(0),
     /// Number of chunks added so far
@@ -223,50 +238,46 @@ pub const Aggregator = struct {
     /// overflow or `error.TooManyChunks` when the tree would exceed its limits.
     pub fn add(self: *Aggregator, node: Node) !void {
         const size = std.math.add(u64, self.size, node.size) catch return error.SizeOverflow;
-        self.leaves = std.math.add(u64, self.leaves, 1) catch return error.TooManyChunks;
-        try self.addAt(0, node);
-        self.size = size;
-    }
+        const leaves = std.math.add(u64, self.leaves, 1) catch return error.TooManyChunks;
+        var child = node;
+        for (&self.levels, 0..) |*nodes, level| {
+            const len = self.lengths[level];
+            const n = len + 1;
+            if (isCut(n, child.hash)) {
+                child = merge(nodes[0..len], child);
+                continue;
+            }
 
-    fn addAt(self: *Aggregator, level: usize, node: Node) !void {
-        if (level == max_levels) return error.TooManyChunks;
-        const nodes = &self.levels[level];
-        const len = &self.lengths[level];
-        nodes[len.*] = node;
-        len.* += 1;
-        if (len.* != nodes.len) return;
-        const cut = nextCut(nodes[0 .. nodes.len - 1]);
-        const parent = merge(nodes[0..cut]);
-        const remaining = nodes.len - cut;
-        std.mem.copyForwards(Node, nodes[0..remaining], nodes[cut..]);
-        len.* = @intCast(remaining);
-        try self.addAt(level + 1, parent);
+            // Leave all pending groups intact on overflow.
+            nodes[len] = child;
+            if (level != 0) @memset(self.lengths[0..level], 0);
+            self.lengths[level] = n;
+            self.leaves = leaves;
+            self.size = size;
+            return;
+        }
+        return error.TooManyChunks;
     }
 
     /// Returns the current Merkle root without consuming the accumulator.
     pub fn root(self: *const Aggregator) !Hash {
         if (self.leaves == 0) return zero;
         if (self.leaves == 1) return self.levels[0][0].hash;
-        var work: Aggregator = .{ .lengths = self.lengths };
-        for (self.lengths, 0..) |len, i|
-            @memcpy(work.levels[i][0..len], self.levels[i][0..len]);
-        for (0..max_levels) |i| {
-            const nodes = work.levels[i][0..work.lengths[i]];
-            if (nodes.len == 0) continue;
-            const higher = for (work.lengths[i + 1 ..]) |len| {
-                if (len != 0) break true;
-            } else false;
-            if (nodes.len == 1 and !higher) return nodes[0].hash;
 
-            var pos: usize = 0;
-            while (pos < nodes.len) {
-                const cut = nextCut(nodes[pos..]);
-                try work.addAt(i + 1, merge(nodes[pos..][0..cut]));
-                pos += cut;
+        // Each level has at most eight pending children and one final
+        // parent from below. Even a lone child must merge below the root.
+        var parent: ?Node = null;
+        const lengths = std.mem.trimEnd(u4, &self.lengths, &.{0});
+        for (lengths, 0..) |len, i| {
+            const nodes = self.levels[i][0..len];
+            if (parent == null) {
+                if (len == 0) continue;
+                if (len == 1 and i + 1 == lengths.len) return nodes[0].hash;
             }
-            work.lengths[i] = 0;
+            if (i + 1 == max_levels) return error.TooManyChunks;
+            parent = merge(nodes, parent);
         }
-        return error.TooManyChunks;
+        return parent.?.hash;
     }
 
     /// Returns the file ID of everything added
@@ -474,6 +485,23 @@ test "Merkle roots are repeatable and do not consume pending nodes" {
     }
 }
 
+test "Merkle aggregation folds at the first natural cut or the ninth child" {
+    const forced = Node{ .hash = @splat(1), .size = 1 };
+    const natural = Node{ .hash = zero, .size = 1 };
+    var tree: Aggregator = .{};
+    for (3..10) |n| {
+        tree.reset();
+        var nodes: [10]Node = @splat(forced);
+        if (n < 9) nodes[n - 1] = natural;
+        for (nodes[0..n]) |node| try tree.add(node);
+        try std.testing.expectEqual(0, tree.lengths[0]);
+        try std.testing.expectEqual(1, tree.lengths[1]);
+        try std.testing.expectEqual(try aggregate(std.testing.allocator, nodes[0..n]), try tree.root());
+        try tree.add(nodes[n]);
+        try std.testing.expectEqual(try aggregate(std.testing.allocator, nodes[0 .. n + 1]), try tree.root());
+    }
+}
+
 test "verification hashes nodes without converting them" {
     const nodes = [_]Node{
         .{ .hash = data("first"), .size = 5 },
@@ -484,11 +512,16 @@ test "verification hashes nodes without converting them" {
 }
 
 test "Merkle nodes serialize zero and full-width sizes" {
-    const h = data("chunk");
-    const nodes = [_]Node{ .{ .hash = h, .size = 0 }, .{ .hash = h, .size = std.math.maxInt(u64) } };
-    var buf: [2 * 88]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buf, "{s} : 0\n{s} : 18446744073709551615\n", .{ toHex(h), toHex(h) });
-    try std.testing.expectEqual(internal(text), merge(&nodes).hash);
+    const sizes = [_]u64{ 0, 9, 10, 99, 100, 999, 1000, 65536, 131072, std.math.maxInt(u64) };
+    for (sizes) |size| {
+        const first = Node{ .hash = data("first"), .size = 0 };
+        const last = Node{ .hash = data("last"), .size = size };
+        var buf: [2 * 88]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{s} : 0\n{s} : {d}\n", .{ toHex(first.hash), toHex(last.hash), size });
+        const expected = Node{ .hash = internal(text), .size = size };
+        try std.testing.expectEqual(expected, merge(&.{ first, last }, null));
+        try std.testing.expectEqual(expected, merge(&.{first}, last));
+    }
 }
 
 test "Rust Merkle reference vectors" {
@@ -548,6 +581,20 @@ test "Merkle size overflow preserves the incremental root" {
     try tree.add(first);
     try std.testing.expectError(error.SizeOverflow, tree.add(next));
     try std.testing.expectEqual(first.hash, try tree.root());
+}
+
+test "an overflowing Merkle carry leaves every pending group intact" {
+    const node = Node{ .hash = @splat(1), .size = 1 };
+    var tree: Aggregator = .{ .leaves = 2, .size = 2 };
+    // Simulate a carry through every level without building the entire tree.
+    for (&tree.levels, &tree.lengths) |*nodes, *len| {
+        nodes.* = @splat(node);
+        len.* = nodes.len;
+    }
+    const before = tree;
+    try std.testing.expectError(error.TooManyChunks, tree.add(node));
+    try std.testing.expectEqualDeep(before, tree);
+    try std.testing.expectError(error.TooManyChunks, tree.root());
 }
 
 test "table entries sharing a digest prefix remain distinct" {
