@@ -1693,6 +1693,8 @@ test "HTTP retry recovers an interrupted plan and resumes the original signed ra
     defer server.deinit();
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
+    var budget: xet.Budget = .{ .requests = 1 };
+    client.budget = &budget;
     defer client.deinit();
     var plan = try client.getPlan(xet.hash.data("file"), null);
     defer plan.deinit(a);

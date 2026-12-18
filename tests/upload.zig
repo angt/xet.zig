@@ -1161,6 +1161,8 @@ test "HTTP retry sends identical Xorb bytes after a lost response and a busy ser
     defer server.deinit();
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
+    var budget: xet.Budget = .{ .requests = 1 };
+    client.budget = &budget;
     defer client.deinit();
     const hash = xet.hash.data("xorb");
     try client.putXorb(hash, "xorb");

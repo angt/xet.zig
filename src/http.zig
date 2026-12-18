@@ -2,6 +2,7 @@
 
 const constants = @import("constants.zig");
 const std = @import("std");
+const budgets = @import("budget.zig");
 const module = @This();
 const chunker = @import("chunker.zig");
 const hashing = @import("hash.zig");
@@ -45,7 +46,8 @@ pub const Client = struct {
     /// Packing and scheduling are independent for each upload.
     pub const UploadOptions = struct {
         pack: storage.PackOptions = .{},
-        limits: uploading.Session.Limits = .{},
+        /// Optional session cap. Defaults to the shared request count or two.
+        limits: ?uploading.Session.Limits = null,
     };
     /// A shared range scheduler bound to this client.
     pub const DownloadSession = Download;
@@ -68,20 +70,13 @@ pub const Client = struct {
         /// Zero is invalid.
         window: usize = 8,
 
-        fn fileWindow(opts: DownloadOptions, terms: []const recon.Term, bytes: usize) usize {
-            if (terms.len <= 1) return 1;
-            var largest: usize = 1;
-            for (terms) |term| largest = @max(largest, term.unpacked_length);
-            return @min(opts.window, terms.len, @max(1, bytes / largest));
-        }
-
         fn cacheOptions(opts: DownloadOptions, client: *const Client) Cache.ReadOptions {
-            return .{ .window = opts.window, .chunks = opts.chunks, .compute = client.compute };
+            return .{ .window = client.requestLimit(opts.window), .chunks = opts.chunks, .compute = client.compute() };
         }
 
-        fn validate(opts: DownloadOptions) !void {
+        fn validate(opts: DownloadOptions, client: *const Client) !void {
             if (opts.base != null and (opts.range != null or opts.strategy != null)) return error.InvalidOptions;
-            if (opts.window == 0) return error.InvalidConcurrency;
+            if (client.requestLimit(opts.window) == 0) return error.InvalidConcurrency;
             if (opts.chunks != null and opts.range != null) return error.InvalidOptions;
         }
     };
@@ -97,8 +92,8 @@ pub const Client = struct {
     shard_cache: ?std.Io.Dir = null,
     /// Borrowed decoded data for one authorization scope. Cache hits may bypass HTTP.
     cache: ?*Cache = null,
-    /// Runtime for parallel chunking and verification. Null uses the HTTP runtime.
-    compute: ?std.Io = null,
+    /// Optional shared limits. Set before the first request and keep alive through deinit.
+    budget: ?*budgets.Budget = null,
     /// Per-file target for decoded read-ahead outside the cache. Zero streams
     /// one term at a time. Reuse, transport and verification use separate memory.
     prefetch_bytes: usize = 2 * constants.max_xorb_size,
@@ -158,6 +153,14 @@ pub const Client = struct {
         self.* = undefined;
     }
 
+    fn compute(self: *const Client) ?std.Io {
+        return if (self.budget) |b| b.compute else null;
+    }
+
+    fn requestLimit(self: *const Client, limit: usize) usize {
+        return if (self.budget) |b| @min(limit, b.requests) else limit;
+    }
+
     /// Counts flushed binary request bodies, including attempts later rejected by the
     /// server.
     pub fn uploadedBytes(self: *Client) u64 {
@@ -192,7 +195,12 @@ pub const Client = struct {
         opts: UploadOptions,
     ) !Client.UploadSession {
         try opts.pack.validate();
-        if (opts.limits.max_requests == 0) return error.InvalidConcurrency;
+        var limits = opts.limits orelse uploading.Session.Limits{};
+        if (self.budget) |b| {
+            limits.max_requests = if (opts.limits == null) b.requests else @min(limits.max_requests, b.requests);
+            limits.max_bytes = @min(limits.max_bytes, b.staging_bytes);
+        }
+        if (limits.max_requests == 0) return error.InvalidConcurrency;
         var index = dedup.SessionIndex.init(allocator);
         errdefer index.deinit();
         index.global.io = self.http_client.io;
@@ -201,7 +209,7 @@ pub const Client = struct {
             .client = self,
             .allocator = allocator,
             .opts = opts.pack,
-            .limits = opts.limits,
+            .limits = limits,
             .global = .{
                 .client = self,
                 .io = self.http_client.io,
@@ -250,7 +258,7 @@ pub const Client = struct {
         opts: DownloadOptions,
         spare: ?*DownloadBatch.Budget,
     ) !u64 {
-        try opts.validate();
+        try opts.validate(self);
         if (self.cache) |cache| {
             if (opts.strategy == null and opts.chunks == null) {
                 if (try cache.write(id, opts.range, sink)) |n| return n;
@@ -301,7 +309,7 @@ pub const Client = struct {
     /// `download`, including a cache miss with `base`. Check `Read.verified` before
     /// relying on whole-file verification.
     pub fn borrow(self: *Client, id: hashing.Hash, opts: DownloadOptions) !?Cache.Read {
-        try opts.validate();
+        try opts.validate(self);
         const cache = self.cache orelse return null;
         if (opts.strategy != null) return null;
         if (opts.chunks == null) {
@@ -319,7 +327,9 @@ pub const Client = struct {
     /// Shares in-flight reads between callers using this client's credentials.
     /// Keep the client alive at the same address until the session is released.
     pub fn downloadSession(self: *Client, allocator: std.mem.Allocator, opts: Download.Options) !Download {
-        return Download.init(allocator, self.http_client.io, self.source(), opts);
+        var effective = opts;
+        effective.max_requests = self.requestLimit(opts.max_requests);
+        return Download.init(allocator, self.http_client.io, self.source(), effective);
     }
 
     /// Returns a range source that borrows this client. Each call checks the byte
@@ -340,7 +350,7 @@ pub const Client = struct {
     /// concurrency limit and a thread-safe allocator for parallel reads. Output may be
     /// partial on error.
     pub fn readRanges(self: *Client, ranges: []const ReadRange, concurrency: usize) !void {
-        return self.source().readRanges(self.allocator, self.http_client.io, ranges, concurrency);
+        return self.source().readRanges(self.allocator, self.http_client.io, ranges, self.requestLimit(concurrency));
     }
 
     /// One whole-file download. A readable, seekable file writer's interface
@@ -355,7 +365,8 @@ pub const Client = struct {
     /// replacing `name`. Use one job for serial fills or a thread-safe allocator for
     /// parallel fills.
     pub fn createPack(self: *Client, dir: std.Io.Dir, name: []const u8, entries: []const Pack.Entry, jobs: usize) !void {
-        try Pack.create(self.allocator, self.http_client.io, dir, name, entries, DownloadBatch{ .client = self }, jobs);
+        const batch = DownloadBatch{ .client = self };
+        try Pack.create(self.allocator, self.http_client.io, dir, name, entries, batch, self.requestLimit(jobs));
     }
 
     /// Downloads whole files in order. Neighboring ranges can share one request.
@@ -370,7 +381,9 @@ pub const Client = struct {
     /// With more than one, each window of up to 4096 outputs shares a verified stream
     /// per distinct canonical ID. Custom strategies are checked independently.
     /// Supply independent writers and chunk lists and a thread-safe allocator.
-    pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, max_requests: usize) !void {
+    /// Null uses the shared budget or eight requests without a budget.
+    pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, limit: ?usize) !void {
+        const max_requests = if (self.budget) |b| @min(limit orelse b.requests, b.requests) else limit orelse 8;
         if (max_requests == 0) return error.InvalidConcurrency;
         if (outputs.len == 1) {
             const out = outputs[0];
@@ -466,6 +479,23 @@ pub const Client = struct {
         });
     }
 
+    const Window = struct { count: usize = 1, bytes: usize = 0 };
+
+    fn prefetch(self: *Client, limit: usize, size: usize) Window {
+        const wanted = @min(self.requestLimit(limit), self.prefetch_bytes / size);
+        if (wanted < 2) return .{};
+        const n = budgets.reserve(self.budget, self.http_client.io, size, wanted);
+        if (n == 0) return .{};
+        return .{ .count = n, .bytes = n * size };
+    }
+
+    fn fileWindow(self: *Client, terms: []const recon.Term, limit: usize) Window {
+        if (terms.len <= 1) return .{};
+        var largest: usize = 1;
+        for (terms) |term| largest = @max(largest, term.unpacked_length);
+        return self.prefetch(@min(limit, terms.len), largest);
+    }
+
     fn downloadPlan(
         self: *Client,
         plan: *const recon.Plan,
@@ -479,31 +509,35 @@ pub const Client = struct {
             }
         }
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
-        const streams = @min(opts.window, @max(1, self.prefetch_bytes / concurrent.frame_buffer_size));
-        if (opts.range == null and opts.strategy == null) {
+        const io = self.http_client.io;
+        if (opts.range == null and opts.strategy == null and plan.terms.len > 1) {
             if (fileWriter(sink)) |out| {
-                const io = self.http_client.io;
+                const slots = self.prefetch(@min(opts.window, plan.terms.len), concurrent.frame_buffer_size);
+                defer budgets.releaseBytes(self.budget, io, slots.bytes);
                 if (try concurrent.writeFile(
                     self.allocator,
                     io,
-                    self.compute orelse io,
+                    self.compute() orelse io,
                     plan,
                     opener_,
                     out,
-                    streams,
+                    slots.count,
                     local,
                     opts.chunks,
                 )) |n| return n;
             }
         }
-        const window = if (local == null and plan.terms.len == 1)
-            streams
+        // A single large term can overlap decoding and hashing using two half buffers.
+        const window = if (local == null and plan.file_hash != null and opts.strategy == null and
+            plan.terms.len == 1 and plan.terms[0].unpacked_length >= verify.parallel_threshold)
+            self.prefetch(@min(opts.window, 2), concurrent.frame_buffer_size / 2)
         else
-            opts.fileWindow(plan.terms, self.prefetch_bytes);
-        return concurrent.consumeFile(self.allocator, self.http_client.io, plan, opener_, sink, .{
-            .compute = self.compute,
+            self.fileWindow(plan.terms, if (local != null) @min(opts.window, 4) else opts.window);
+        defer budgets.releaseBytes(self.budget, io, window.bytes);
+        return concurrent.consumeFile(self.allocator, io, plan, opener_, sink, .{
+            .compute = self.compute(),
             .local = local,
-            .window = if (local != null) @min(window, 4) else window,
+            .window = window.count,
             .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
             .strategy = opts.strategy,
             .chunks = opts.chunks,
@@ -585,6 +619,8 @@ pub const Client = struct {
 
     const Body = union(enum) { binary: []const u8, json: []const u8 };
 
+    // The caller holds a slot from before send through request deinit, including
+    // any response body still owned by an opener or a speculative lookup.
     fn request(
         self: *Client,
         target: []const u8,
@@ -649,6 +685,8 @@ pub const Client = struct {
     }
 
     fn attempt(self: *Client, retry: *Transport.Retry, op: Exchange) ![]u8 {
+        try budgets.acquire(self.budget, self.http_client.io);
+        defer budgets.release(self.budget, self.http_client.io);
         var req = try self.request(op.target, op.body, true, op.range, op.shard_version != null);
         defer req.deinit();
         var res = try Transport.receive(&req);
@@ -1416,6 +1454,7 @@ pub const UploadSession = struct {
                 self.client.store(),
                 self.limits,
             );
+            self.pending.?.budget = self.client.budget;
         }
         // The packing writer and queue share the session allocator.
         if (owner != null and self.state == .open) {
@@ -1461,6 +1500,7 @@ pub const UploadSession = struct {
             if (self.dedup_source) |source| if (source.mayContain(hash)) continue;
             if (global.probeIndex(hash) != null) continue;
             try self.requestSlot();
+            if (!budgets.tryProbe(self.client.budget, global.io)) break;
             global.probes.appendAssumeCapacity(.{
                 .hash = hash,
                 .task = global.io.async(GlobalDedup.start, .{ self.client, hash }),
@@ -1491,7 +1531,7 @@ pub const UploadSession = struct {
             .callback = GlobalDedup.addXorb,
         };
         var opts = storage.PublisherOptions.fromPack(self.opts);
-        opts.io = self.client.compute orelse self.client.http_client.io;
+        opts.io = self.client.compute() orelse self.client.http_client.io;
         opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query, .may_contain_fn = GlobalDedup.mayContain };
         file.* = .{ .session = self, .id = id };
         try self.packing.beginInto(&file.publisher, opts);
@@ -1821,22 +1861,26 @@ const GlobalDedup = struct {
     };
 
     const Lookup = struct {
+        client: *Client,
         target: []u8,
         request: std.http.Client.Request,
 
         fn deinit(self: *Lookup) void {
-            const allocator = self.request.client.allocator;
             self.request.deinit();
-            allocator.free(self.target);
+            budgets.release(self.client.budget, self.client.http_client.io);
+            self.client.allocator.free(self.target);
         }
     };
 
     // Only send the GET in the worker. The session reads one shard at a time
     // and owns all index updates, even when several requests are in flight.
+    // Takes the slot reserved by prefetchChunks or fetch.
     fn start(client: *Client, hash: hashing.Hash) anyerror!Lookup {
+        errdefer budgets.release(client.budget, client.http_client.io);
         const target = try client.url("/v1/chunks/default-merkledb/{s}", .{hashing.toHex(hash)});
         errdefer client.allocator.free(target);
         return .{
+            .client = client,
             .target = target,
             .request = try client.request(target, null, true, null, true),
         };
@@ -1876,7 +1920,10 @@ const GlobalDedup = struct {
         var lookup = if (index) |i| blk: {
             var probe = self.probes.swapRemove(i);
             break :blk try probe.task.await(self.io);
-        } else try start(self.client, hash);
+        } else blk: {
+            try budgets.acquire(self.client.budget, self.io);
+            break :blk try start(self.client, hash);
+        };
         defer lookup.deinit();
         const req = &lookup.request;
         const sent = if (index == null) std.Io.Timestamp.now(self.io, .awake) else null;
@@ -2057,7 +2104,14 @@ const ResponseStream = struct {
         }
     }
 
+    fn disconnect(self: *ResponseStream) void {
+        self.request.deinit();
+        budgets.release(self.client.budget, self.client.http_client.io);
+    }
+
     fn connect(self: *ResponseStream) !void {
+        try budgets.acquire(self.client.budget, self.client.http_client.io);
+        errdefer budgets.release(self.client.budget, self.client.http_client.io);
         self.request = try self.client.request(self.url, null, false, self.range, true);
         errdefer self.request.deinit();
         var res = try Client.Transport.receive(&self.request);
@@ -2095,7 +2149,7 @@ const ResponseStream = struct {
                     error.ReadFailed => Client.Transport.bodyError(&self.request, err),
                 };
                 if (self.request.connection) |conn| conn.closing = true;
-                self.request.deinit();
+                self.disconnect();
                 self.start(cause) catch |failure| {
                     self.failure = failure;
                     return error.ReadFailed;
@@ -2114,7 +2168,7 @@ const ResponseStream = struct {
 
     fn close(reader: *std.Io.Reader) void {
         const self = fromReader(reader);
-        if (self.failure == null) self.request.deinit();
+        if (self.failure == null) self.disconnect();
         const a = self.client.allocator;
         a.free(self.url);
         a.destroy(self);
@@ -2375,22 +2429,26 @@ fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Obj
 }
 
 test "whole-file prefetch fits two maximum-size Xorbs and respects smaller windows" {
-    const wide = Client.DownloadOptions{ .window = 16 };
-    const bytes = 2 * constants.max_xorb_size;
+    var client = try Client.init(std.testing.allocator, std.testing.io, "", "");
+    defer client.deinit();
     var terms: [32]recon.Term = @splat(.{
         .hash = hashing.zero,
         .range = .{ .start = 0, .end = 1 },
         .unpacked_length = 8 << 20,
     });
-    try std.testing.expectEqual(1, wide.fileWindow(&.{}, bytes));
-    try std.testing.expectEqual(5, wide.fileWindow(terms[0..5], bytes));
-    try std.testing.expectEqual(16, wide.fileWindow(&terms, bytes));
-    try std.testing.expectEqual(3, wide.fileWindow(&terms, 24 << 20));
-    try std.testing.expectEqual(1, wide.fileWindow(&terms, 0));
+    try std.testing.expectEqual(1, client.fileWindow(&.{}, 16).count);
+    try std.testing.expectEqual(5, client.fileWindow(terms[0..5], 16).count);
+    try std.testing.expectEqual(16, client.fileWindow(&terms, 16).count);
+    client.prefetch_bytes = 24 << 20;
+    try std.testing.expectEqual(3, client.fileWindow(&terms, 16).count);
+    client.prefetch_bytes = 0;
+    try std.testing.expectEqual(1, client.fileWindow(&terms, 16).count);
     terms[31].unpacked_length = 64 << 20;
-    try std.testing.expectEqual(1, wide.fileWindow(&terms, 32 << 20));
-    try std.testing.expectEqual(2, wide.fileWindow(&terms, bytes));
-    try std.testing.expectEqual(1, (Client.DownloadOptions{ .window = 1 }).fileWindow(&terms, bytes));
+    client.prefetch_bytes = 32 << 20;
+    try std.testing.expectEqual(1, client.fileWindow(&terms, 16).count);
+    client.prefetch_bytes = 128 << 20;
+    try std.testing.expectEqual(2, client.fileWindow(&terms, 16).count);
+    try std.testing.expectEqual(1, client.fileWindow(&terms, 1).count);
 }
 
 test "parsePlan releases terms locations and URLs after final validation failure" {
@@ -2493,6 +2551,8 @@ test "the HTTP queue charges compressed bytes and honors both limits" {
     try server.start();
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var budget: budgets.Budget = .{};
+    client.budget = &budget;
     const item: storage.Object = .{
         .kind = .xorb,
         .hash = hashing.data("object"),
@@ -2514,7 +2574,10 @@ test "the HTTP queue charges compressed bytes and honors both limits" {
     var session = try client.uploadSession(a, .{ .limits = .{ .max_bytes = item.data.len } });
     defer session.deinit();
     try session.sendData(item, null);
+    try std.testing.expectEqual(item.data.len, budget.staged);
     try std.testing.expectError(error.Forbidden, session.finish());
+    try std.testing.expectEqual(0, budget.staged);
+    try std.testing.expectEqual(0, budget.active);
     try server.finish();
 }
 
@@ -3734,4 +3797,112 @@ test "indexed scratch is borrowed for one file and never replaces session storag
     try server.finish();
     try std.testing.expectEqual(3, session.results().len);
     try std.testing.expectEqual(result, session.results()[0]);
+}
+
+test "shared budget holds a response slot until close and cancels a waiting upload" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{ .{ .body = "data" }, .{} });
+    defer server.deinit();
+    try server.start();
+    var budget: budgets.Budget = .{ .requests = 1 };
+    var reader = try Client.init(a, io, server.origin, "");
+    defer reader.deinit();
+    var writer = try Client.init(a, io, server.origin, "");
+    defer writer.deinit();
+    reader.budget = &budget;
+    writer.budget = &budget;
+    {
+        const opener = reader.opener();
+        const source = try opener.open(.{ .hash = hashing.zero, .url = server.origin, .byte_range = null });
+        defer opener.close(source);
+        try std.testing.expectEqual(1, budget.active);
+        var task = try io.concurrent(Client.putXorb, .{ &writer, hashing.zero, "pending" });
+        try std.testing.expectError(error.Canceled, task.cancel(io));
+        try std.testing.expectEqual(1, budget.active);
+    }
+    try writer.putXorb(hashing.zero, "finished");
+    try server.finish();
+    try std.testing.expectEqualStrings("finished", server.exchanges.items[1].body);
+    try std.testing.expectEqual(0, budget.active);
+}
+
+test "shared budget leaves a foreground slot when another session holds unread probes" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{ .{ .status = .not_found }, .{ .status = .forbidden } });
+    defer server.deinit();
+    try server.start();
+    var budget: budgets.Budget = .{ .requests = 2 };
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.budget = &budget;
+    var first = try client.uploadSession(a, .{ .limits = .{ .max_requests = 8 } });
+    defer first.deinit();
+    var second = try client.uploadSession(a, .{});
+    defer second.deinit();
+    try std.testing.expectEqual(2, first.limits.max_requests);
+    try first.prefetchChunks(&.{ hashing.data("one"), hashing.data("two") });
+    try std.testing.expectEqual(1, first.global.probes.items.len);
+    _ = try first.global.probes.items[0].task.await(io);
+    try second.prefetchChunks(&.{hashing.data("three")});
+    try std.testing.expectEqual(0, second.global.probes.items.len);
+    try std.testing.expectError(error.Forbidden, client.getPlan(hashing.zero, null));
+    try std.testing.expectEqual(1, budget.active);
+    try first.prefetchChunks(&.{});
+    try std.testing.expectEqual(0, budget.active);
+    try server.finish();
+}
+
+test "shared budget divides staging between upload queues and download windows" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var client = try Client.init(a, io, "", "");
+    defer client.deinit();
+    var budget: budgets.Budget = .{ .staging_bytes = 12, .requests = 6, .compute = .failing };
+    client.budget = &budget;
+    try std.testing.expectEqual(std.Io.failing.vtable, client.compute().?.vtable);
+    var upload = try client.uploadSession(a, .{});
+    defer upload.deinit();
+    try std.testing.expectEqual(6, upload.limits.max_requests);
+    try std.testing.expectEqual(12, upload.limits.max_bytes);
+    const item: storage.Object = .{ .kind = .xorb, .hash = hashing.zero, .data = "12345", .raw_size = 100 };
+    {
+        var queue = try concurrent.UploadStore.init(a, io, storage.noStore(), upload.limits);
+        defer queue.deinit();
+        queue.budget = &budget;
+        try queue.enqueue(item, null);
+        try std.testing.expectEqual(5, budget.staged);
+        const window = client.prefetch(10, 3);
+        defer budgets.releaseBytes(&budget, io, window.bytes);
+        try std.testing.expectEqual(2, window.count);
+        try std.testing.expectEqual(11, budget.staged);
+        try std.testing.expectEqual(1, client.prefetch(10, 1).count);
+        var other = try concurrent.UploadStore.init(a, io, storage.noStore(), upload.limits);
+        defer other.deinit();
+        other.budget = &budget;
+        try other.enqueue(item, null);
+        try std.testing.expectEqual(0, other.in_flight);
+        try std.testing.expectEqual(11, budget.staged);
+    }
+    try std.testing.expectEqual(0, budget.staged);
+    const full = client.prefetch(10, 2);
+    try std.testing.expectEqual(6, full.count);
+    budgets.releaseBytes(&budget, io, full.bytes);
+    try std.testing.expectEqual(0, budget.staged);
+}
+
+test "shared budget rejects zero requests before touching inputs" {
+    const a = std.testing.allocator;
+    var budget: budgets.Budget = .{ .requests = 0 };
+    var client = try Client.init(a, std.testing.io, "", "");
+    defer client.deinit();
+    client.budget = &budget;
+    var out: std.Io.Writer = .fixed(&.{});
+    try std.testing.expectError(error.InvalidConcurrency, client.uploadSession(a, .{}));
+    try std.testing.expectError(error.InvalidConcurrency, client.download(hashing.zero, &out, .{}));
+    try std.testing.expectError(error.InvalidConcurrency, client.downloadManyConcurrent(&.{}, null));
+    try std.testing.expectError(error.InvalidConcurrency, client.getPlan(hashing.zero, null));
 }

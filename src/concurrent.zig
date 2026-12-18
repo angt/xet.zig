@@ -2,6 +2,7 @@
 //! runtime. Verification can use a separate compute runtime.
 
 const std = @import("std");
+const budgets = @import("budget.zig");
 const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
 const chunker = @import("chunker.zig");
@@ -62,6 +63,7 @@ pub const UploadStore = struct {
     /// Encoded Xorb bytes in flight. An oversized Xorb goes straight to the store.
     max_bytes: usize,
     pending_bytes: usize = 0,
+    budget: ?*budgets.Budget = null,
     /// First error a task reported
     first_error: ?anyerror = null,
 
@@ -98,6 +100,7 @@ pub const UploadStore = struct {
     /// Call `finish` first to observe write failures.
     pub fn deinit(self: *UploadStore) void {
         self.select.cancelDiscard();
+        budgets.releaseBytes(self.budget, self.io, self.pending_bytes);
         for (self.pool) |*task| task.releaseBuffer(self.allocator);
         self.allocator.free(self.pool);
         self.allocator.free(self.completions);
@@ -117,13 +120,9 @@ pub const UploadStore = struct {
     /// on success and eventually frees them through that allocator. Shards are written
     /// synchronously after pending Xorbs finish.
     pub fn enqueue(self: *UploadStore, object: storage.Object, owner: ?std.mem.Allocator) !void {
-        if (object.kind == .shard or object.data.len > self.max_bytes) {
-            try self.finish();
-            try self.downstream.put(object);
-            if (owner) |a| a.free(object.data);
-            return;
-        }
-        const task = try self.acquire(object.data.len);
+        if (object.kind == .shard) return self.direct(object, owner);
+        const task = try self.acquire(object.data.len) orelse return self.direct(object, owner);
+        errdefer budgets.releaseBytes(self.budget, self.io, object.data.len);
         var staged = object;
         if (owner) |a| {
             task.releaseBuffer(self.allocator);
@@ -138,8 +137,7 @@ pub const UploadStore = struct {
     /// upload can supply the empty output buffer for packing the next Xorb.
     pub fn enqueueXorb(self: *UploadStore, object: storage.Object, output: *std.ArrayList(u8)) !void {
         std.debug.assert(object.kind == .xorb and output.capacity == 0);
-        if (object.data.len > self.max_bytes) return self.enqueue(object, self.allocator);
-        const task = try self.acquire(object.data.len);
+        const task = try self.acquire(object.data.len) orelse return self.direct(object, self.allocator);
         output.* = .fromOwnedSlice(task.buffer);
         output.clearRetainingCapacity();
         task.buffer = @constCast(object.data);
@@ -153,10 +151,18 @@ pub const UploadStore = struct {
         if (self.first_error) |err| return err;
     }
 
-    fn acquire(self: *UploadStore, size: usize) !*UploadTask {
+    fn direct(self: *UploadStore, object: storage.Object, owner: ?std.mem.Allocator) !void {
+        try self.finish();
+        try self.downstream.put(object);
+        if (owner) |a| a.free(object.data);
+    }
+
+    fn acquire(self: *UploadStore, size: usize) !?*UploadTask {
+        if (size > self.max_bytes) return null;
         if (self.in_flight != 0) try self.reap(self.in_flight == self.pool.len);
         while (size > self.max_bytes - self.pending_bytes) try self.reap(true);
         if (self.first_error) |err| return err;
+        if (budgets.reserve(self.budget, self.io, size, 1) == 0) return null;
         return self.free_head.?;
     }
 
@@ -182,6 +188,7 @@ pub const UploadStore = struct {
             const task = done.result;
             if (self.first_error == null) self.first_error = task.err;
             self.pending_bytes -= task.size;
+            budgets.releaseBytes(self.budget, self.io, task.size);
             task.releaseOwned();
             // Keep at most one completed buffer for the next enqueue.
             if (self.free_head) |idle| idle.releaseBuffer(self.allocator);
