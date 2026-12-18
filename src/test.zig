@@ -3,6 +3,7 @@
 
 pub const Client = @import("http.zig").Client;
 pub const Budget = @import("root.zig").Budget;
+pub const Stats = @import("root.zig").Stats;
 pub const Cache = @import("cache.zig");
 pub const Download = @import("root.zig").Download;
 pub const Manifest = @import("root.zig").Manifest;

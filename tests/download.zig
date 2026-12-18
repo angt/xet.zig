@@ -847,6 +847,8 @@ test "downloadMany shares a covering range across files and verifies each root" 
         try server.start();
         var client = try xet.Client.init(a, io, server.origin, "");
         defer client.deinit();
+        var stats: xet.Stats = .{};
+        client.stats = &stats;
         var cache = try xet.Cache.init(a, io, .{ .max_entries = 2 });
         defer cache.deinit();
         if (i >= 2) client.cache = &cache;
@@ -880,6 +882,10 @@ test "downloadMany shares a covering range across files and verifies each root" 
             try std.testing.expectError(error.HashMismatch, result);
             try std.testing.expect(try cache.get(id, null) == null);
         }
+        const totals = stats.snapshot();
+        try std.testing.expectEqual(@as(u64, if (i == 2) 12 else if (i == 0) 6 else 3), totals.logical);
+        try std.testing.expectEqual(totals.logical, totals.verified);
+        try std.testing.expectEqual(@as(u64, if (i == 2) 6 else 0), totals.reused);
         server.exchange_mutex.lockUncancelable(io);
         defer server.exchange_mutex.unlock(io);
         try std.testing.expectEqual(@as(usize, 2), server.exchanges.items.len);
@@ -971,6 +977,8 @@ test "duplicate outputs append separate manifests even when they share a list" {
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     var list: std.ArrayList(xet.hash.Node) = .empty;
     defer list.deinit(a);
     try list.append(a, node);
@@ -982,6 +990,10 @@ test "duplicate outputs append separate manifests even when they share a list" {
         .{ .id = id, .writer = &output.writer, .chunks = &list },
     });
     try server.finish();
+    try std.testing.expectEqual(9, stats.snapshot().logical);
+    try std.testing.expectEqual(9, stats.snapshot().verified);
+    try std.testing.expectEqual(6, stats.snapshot().reused);
+    try std.testing.expectEqual(wire.len, stats.snapshot().received);
     try std.testing.expectEqualStrings("AAAAAAAAA", output.written());
     try std.testing.expectEqualSlices(xet.hash.Node, &.{ node, node, node }, list.items);
 }
@@ -1036,6 +1048,8 @@ test "a GET-only reconstruction endpoint is remembered across batches" {
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     var sink: std.Io.Writer = .fixed(&.{});
     const outputs: [2]xet.Client.Output = @splat(.{ .id = xet.hash.zero, .writer = &sink });
     try client.downloadMany(&outputs);
@@ -1049,7 +1063,7 @@ test "a GET-only reconstruction endpoint is remembered across batches" {
     try std.testing.expect(std.mem.startsWith(u8, req[2].target, "/v1/reconstructions?file_id="));
     try std.testing.expectEqualStrings(req[2].target, req[3].target);
     try std.testing.expectEqualStrings(req[2].body, req[3].body);
-    try std.testing.expectEqual(0, client.uploadedBytes());
+    try std.testing.expectEqual(0, stats.snapshot().sent);
 }
 
 test "equal concurrent outputs share one transfer across batch boundaries" {
@@ -1072,6 +1086,8 @@ test "equal concurrent outputs share one transfer across batch boundaries" {
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     var outputs: [51]xet.Client.Output = undefined;
     var writers: [outputs.len]std.Io.Writer = undefined;
     var bufs: [outputs.len][data.len]u8 = undefined;
@@ -1085,6 +1101,11 @@ test "equal concurrent outputs share one transfer across batch boundaries" {
     outputs[2].chunks = &lists[0];
     outputs[50].chunks = &lists[1];
     try client.downloadManyConcurrent(&outputs, 4);
+    const totals = stats.snapshot();
+    try std.testing.expectEqual(outputs.len * data.len, totals.logical);
+    try std.testing.expectEqual(totals.logical, totals.verified);
+    try std.testing.expectEqual((outputs.len - 1) * data.len, totals.reused);
+    try std.testing.expectEqual(0, totals.active_requests);
     try server.finish();
     for (&writers) |*w| try std.testing.expectEqualStrings(data, w.buffered());
     try std.testing.expectEqualSlices(xet.hash.Node, &.{ node, node }, lists[0].items);
@@ -1116,6 +1137,8 @@ test "readRanges joins adjacent, overlapping and nested reads and detects short 
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     var buf: [12]u8 = @splat('!');
     var overlap: [14]u8 = undefined;
     const ranges = [_]xet.Client.ReadRange{
@@ -1131,6 +1154,8 @@ test "readRanges joins adjacent, overlapping and nested reads and detects short 
     };
     try std.testing.expectError(error.InvalidConcurrency, client.readRanges(&ranges, 0));
     try client.readRanges(&ranges, 4);
+    try std.testing.expectEqual(7, stats.snapshot().logical);
+    try std.testing.expectEqual(0, stats.snapshot().verified);
     try std.testing.expectEqualStrings("3456!7!!12!!", &buf);
     try std.testing.expectEqualStrings("23452345473456", &overlap);
     try std.testing.expectError(error.InvalidRange, client.readRanges(&.{.{ .id = id, .start = std.math.maxInt(u64), .dest = buf[0..2] }}, 1));
@@ -1436,6 +1461,8 @@ test "client borrows a cold HTTP file and serves a verified subrange without a s
     defer cache.deinit();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     client.recon_version.store(1, .monotonic);
     try std.testing.expect(try client.borrow(id, .{}) == null);
     client.cache = &cache;
@@ -1459,6 +1486,11 @@ test "client borrows a cold HTTP file and serves a verified subrange without a s
         try std.testing.expectEqual(file.buffers()[0].ptr + 1, sub.buffers()[0].ptr);
     }
     try std.testing.expectEqual(0, cache.stats().entries);
+    const totals = stats.snapshot();
+    try std.testing.expectEqual(5, totals.logical);
+    try std.testing.expectEqual(5, totals.verified);
+    try std.testing.expectEqual(2, totals.reused);
+    try std.testing.expectEqual(object.bytes.len, totals.received);
 }
 
 test "mixed batches send only the missing middle file and preserve ordered writes" {
@@ -1696,6 +1728,8 @@ test "HTTP retry recovers an interrupted plan and resumes the original signed ra
     var budget: xet.Budget = .{ .requests = 1 };
     client.budget = &budget;
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     var plan = try client.getPlan(xet.hash.data("file"), null);
     defer plan.deinit(a);
     const op = client.opener();
@@ -1704,6 +1738,8 @@ test "HTTP retry recovers an interrupted plan and resumes the original signed ra
     var bytes: [6]u8 = undefined;
     try reader.readSliceAll(&bytes);
     try std.testing.expectEqualStrings("abcdef", &bytes);
+    try std.testing.expectEqual(12, stats.snapshot().received);
+    try std.testing.expectEqual(1, stats.snapshot().active_requests);
     try std.testing.expectError(error.EndOfStream, reader.takeByte());
     try server.finish();
     for (server.exchanges.items[2..]) |item| try std.testing.expectEqualStrings("bytes=3-8", item.range.?);

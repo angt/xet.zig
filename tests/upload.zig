@@ -87,12 +87,16 @@ test "canceled dedup lookup aborts the upload before publishing" {
     defer support.stopCanceling();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     try std.testing.expectError(error.Canceled, support.uploadBytes(
         &client,
         "AAA",
         .{ .compression = .none },
     ));
-    try std.testing.expectEqual(@as(u64, 0), client.uploadedBytes());
+    try std.testing.expectEqual(0, stats.snapshot().active_requests);
+    try std.testing.expectEqual(0, stats.snapshot().logical);
+    try std.testing.expectEqual(@as(u64, 0), stats.snapshot().sent);
 }
 
 test "canceled dedup lookup write aborts the upload before publishing" {
@@ -109,13 +113,17 @@ test "canceled dedup lookup write aborts the upload before publishing" {
     defer support.stopCanceling();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     try std.testing.expectError(error.Canceled, support.uploadBytes(
         &client,
         "AAA",
         .{ .compression = .none },
     ));
     try std.testing.expectEqual(@as(usize, 0), server.exchanges.items.len);
-    try std.testing.expectEqual(@as(u64, 0), client.uploadedBytes());
+    try std.testing.expectEqual(0, stats.snapshot().active_requests);
+    try std.testing.expectEqual(0, stats.snapshot().logical);
+    try std.testing.expectEqual(@as(u64, 0), stats.snapshot().sent);
 }
 
 test "HTTP upload byte counts match transmitted xorb and shard bodies" {
@@ -131,15 +139,19 @@ test "HTTP upload byte counts match transmitted xorb and shard bodies" {
     try server.start();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
-    try std.testing.expectEqual(@as(u64, 0), client.uploadedBytes());
-    const before = client.uploadedBytes();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
+    try std.testing.expectEqual(0, stats.snapshot().active_requests);
+    try std.testing.expectEqual(0, stats.snapshot().logical);
+    try std.testing.expectEqual(@as(u64, 0), stats.snapshot().sent);
+    const before = stats.snapshot().sent;
     _ = try support.uploadBytes(&client, "AAA", .{ .compression = .none });
     try server.finish();
     var expected: u64 = 0;
     for (server.exchanges.items) |exchange| {
         if (!std.mem.startsWith(u8, exchange.target, "/v1/chunks/")) expected += exchange.body.len;
     }
-    try std.testing.expectEqual(expected, client.uploadedBytes() - before);
+    try std.testing.expectEqual(expected, stats.snapshot().sent - before);
 }
 
 fn captureUpload(
@@ -1164,10 +1176,14 @@ test "HTTP retry sends identical Xorb bytes after a lost response and a busy ser
     var budget: xet.Budget = .{ .requests = 1 };
     client.budget = &budget;
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     const hash = xet.hash.data("xorb");
     try client.putXorb(hash, "xorb");
-    try std.testing.expectEqual(12, client.uploadedBytes());
+    try std.testing.expectEqual(12, stats.snapshot().sent);
     try std.testing.expectError(error.Forbidden, client.putXorb(hash, "xorb"));
+    try std.testing.expectEqual(16, stats.snapshot().sent);
+    try std.testing.expectEqual(0, stats.snapshot().active_requests);
     try server.finish();
     for (server.exchanges.items) |item| {
         try std.testing.expectEqualStrings(server.exchanges.items[0].target, item.target);

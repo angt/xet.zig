@@ -360,6 +360,7 @@ test "Xorb cache borrows a clipped vector, pins every run and releases after wri
         defer full.release();
         try std.testing.expect(full.verified);
         try std.testing.expectEqual(9, full.len);
+        try std.testing.expectEqual(0, full.reused);
         try std.testing.expectEqual(2, full.buffers().len);
         var view = (try c.borrow(id, .{ .start = 2, .end = 7 })).?;
         try std.testing.expectEqual(full.buffers()[0].ptr + 2, view.buffers()[0].ptr);
@@ -391,6 +392,7 @@ test "Xorb cache borrows a clipped vector, pins every run and releases after wri
         try short.writer.writeVecAll(sub.buffers());
         try std.testing.expectEqualStrings("aBBBBc", &short.bytes);
         try std.testing.expectEqual(6, sub.len);
+        try std.testing.expectEqual(6, sub.reused);
         try std.testing.expectEqualStrings("a", sub.buffers()[0]);
         try std.testing.expectEqualStrings("BBBBc", sub.buffers()[1]);
     }

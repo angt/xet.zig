@@ -182,9 +182,13 @@ fn exerciseFreshClientDedup(comptime streaming: bool) !void {
 
     var first = try xet.Client.init(allocator, io, server.origin, "");
     defer first.deinit();
+    var first_stats: xet.Stats = .{};
+    first.stats = &first_stats;
     const first_result = try uploadRepeatedAbc(&first, allocator, streaming);
     var second = try xet.Client.init(allocator, io, server.origin, "");
     defer second.deinit();
+    var second_stats: xet.Stats = .{};
+    second.stats = &second_stats;
     const second_result = try uploadRepeatedAbc(&second, allocator, streaming);
     try server.finish();
     try std.testing.expectEqual(@as(usize, 5), server.exchanges.items.len);
@@ -205,11 +209,16 @@ fn exerciseFreshClientDedup(comptime streaming: bool) !void {
     try std.testing.expectEqual(@as(usize, 0), server.exchanges.items[3].body.len);
     try std.testing.expectEqualStrings("/v2/shards", server.exchanges.items[2].target);
     try std.testing.expectEqualStrings("/v2/shards", server.exchanges.items[4].target);
+    try std.testing.expectEqual(3, first_stats.snapshot().logical);
+    try std.testing.expectEqual(0, first_stats.snapshot().deduplicated);
+    try std.testing.expectEqual(3, second_stats.snapshot().logical);
+    try std.testing.expectEqual(3, second_stats.snapshot().deduplicated);
+    try std.testing.expectEqual(global_shard.len, second_stats.snapshot().received);
     const first_bytes = server.exchanges.items[1].body.len + server.exchanges.items[2].body.len;
-    try std.testing.expectEqual(@as(u64, @intCast(first_bytes)), first.uploadedBytes());
+    try std.testing.expectEqual(@as(u64, @intCast(first_bytes)), first_stats.snapshot().sent);
     try std.testing.expectEqual(
         @as(u64, @intCast(server.exchanges.items[4].body.len)),
-        second.uploadedBytes(),
+        second_stats.snapshot().sent,
     );
     var uploads: usize = 0;
     for (server.exchanges.items) |exchange| {
@@ -505,12 +514,16 @@ test "adaptive uploads reuse earlier files discovered by a later probe" {
     try server.start();
     var client = try xet.Client.init(a, std.testing.io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
     session.first_chunk_probe = .adaptive;
     _ = try session.addBytes("AAA");
     for (chunks) |chunk| _ = try session.addBytes(chunk.data);
     try session.finish();
+    try std.testing.expectEqual(35, stats.snapshot().logical);
+    try std.testing.expectEqual(32, stats.snapshot().deduplicated);
     try server.finish();
     try std.testing.expectEqual(4, server.exchanges.items.len);
     try std.testing.expect(std.mem.endsWith(u8, server.exchanges.items[1].target, &xet.hash.toHex(chunks[15].hash)));

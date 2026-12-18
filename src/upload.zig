@@ -2,6 +2,7 @@
 //! `init` to dispatch each operation yourself.
 
 const std = @import("std");
+const Stats = @import("stats.zig").Stats;
 const constants = @import("constants.zig");
 const module = @This();
 const builtin = @import("builtin");
@@ -110,6 +111,8 @@ pub const Session = struct {
     /// A contiguous run in a stored Xorb. Its nodes are borrowed during `File.reuse`.
     pub const Run = storage.ReferenceOperation;
 
+    /// Optional packing and deduplication counters. Set before the first file.
+    stats: ?*Stats = null,
     /// Allocator for queued payloads and metadata
     allocator: std.mem.Allocator,
     /// Caller-owned index consulted after the session index. Keep it alive during use.
@@ -225,6 +228,7 @@ pub const Session = struct {
         errdefer self.rollback(id);
         file.* = .{ .session = self, .id = id };
         try self.packing.beginInto(&file.publisher, pub_opts);
+        file.publisher.progress.stats = self.stats;
     }
 
     /// Streams a file from a reader and queues its plan for publication.
@@ -848,6 +852,32 @@ test "invalid prepared chunks release the file and an empty manifest is valid" {
     try std.testing.expectEqual(streamed, empty);
 }
 
+test "aborting one upload rolls back only its own progress" {
+    const a = std.testing.allocator;
+    var stats: Stats = .{};
+    var first = Session.init(a, storage.noStore(), .{});
+    defer first.deinit();
+    var second = Session.init(a, storage.noStore(), .{});
+    defer second.deinit();
+    first.stats = &stats;
+    second.stats = &stats;
+
+    var file: File = undefined;
+    try first.beginFile(&file, 0, .{});
+    {
+        defer file.deinit();
+        const node = hashing.Node{ .hash = hashing.data("abc"), .size = 3 };
+        try file.reuse(.{ .xorb_hash = hashing.data("xorb"), .chunk_index_start = 0, .nodes = &.{node} });
+        try std.testing.expectEqual(3, stats.snapshot().logical);
+        _ = try second.addBytes(0, "data", .{});
+        try std.testing.expectEqual(7, stats.snapshot().logical);
+    }
+    const totals = stats.snapshot();
+    try std.testing.expectEqual(4, totals.logical);
+    try std.testing.expectEqual(0, totals.deduplicated);
+    try std.testing.expectEqual(0, totals.sent);
+}
+
 test "indexed writes only read gaps and reject changed source bytes" {
     const support = @import("test_support");
     const a = std.testing.allocator;
@@ -856,6 +886,8 @@ test "indexed writes only read gaps and reject changed source bytes" {
     defer destination.deinit();
     var session = try Session.initConcurrent(a, io, destination.store(), .{ .max_requests = 1 });
     defer session.deinit();
+    var stats: Stats = .{};
+    session.stats = &stats;
     _ = try session.addBytes(0, "abc", .{});
     try session.flushBatch();
     var tmp = std.testing.tmpDir(.{});
@@ -880,6 +912,8 @@ test "indexed writes only read gaps and reject changed source bytes" {
     defer short.deinit();
     try std.testing.expectError(error.SizeMismatch, short.writeIndexed(io, data, 3, &nodes));
 
+    try std.testing.expectEqual(3, stats.snapshot().logical);
+    try std.testing.expectEqual(0, stats.snapshot().deduplicated);
     var file: File = undefined;
     try session.beginFile(&file, 3, opts);
     defer file.deinit();
@@ -889,6 +923,8 @@ test "indexed writes only read gaps and reject changed source bytes" {
     try std.testing.expectEqual(nodes.len, checks.len);
     for (checks, nodes) |check, node| try std.testing.expectEqual(hashing.verificationNodes(&.{node}), check);
     try session.finish();
+    try std.testing.expectEqual(12, stats.snapshot().logical);
+    try std.testing.expectEqual(6, stats.snapshot().deduplicated);
     try std.testing.expectEqual(2, destination.count(.xorb));
 }
 

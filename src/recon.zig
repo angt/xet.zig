@@ -2,6 +2,7 @@
 //! for each object request.
 
 const std = @import("std");
+const metrics = @import("stats.zig");
 const module = @This();
 const chunker = @import("chunker.zig");
 const constants = @import("constants.zig");
@@ -382,7 +383,7 @@ pub fn consumeWith(
     sink: *std.Io.Writer,
     strategy: ?chunker.Strategy,
 ) !u64 {
-    return consumeRecording(allocator, plan, opener, sink, strategy, null);
+    return consumeRecording(allocator, plan, opener, sink, strategy, null, null);
 }
 
 /// Appends chunks using `allocator` during whole-file verification. Discard appended
@@ -394,6 +395,7 @@ pub fn consumeRecording(
     sink: *std.Io.Writer,
     strategy: ?chunker.Strategy,
     chunks: ?*std.ArrayList(hashing.Node),
+    progress: ?*metrics.Progress,
 ) !u64 {
     if (plan.file_hash) |expected| {
         var verifier = verify.Verifier.initWith(allocator, sink, strategy);
@@ -405,12 +407,13 @@ pub fn consumeRecording(
             opener.verified(),
             if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else &verifier.interface,
             null,
+            progress,
         ) catch |err|
             return verifier.failure(err);
         try verifier.finish(expected);
         return written;
     }
-    return consumeUnverified(allocator, plan, opener, sink, null);
+    return consumeUnverified(allocator, plan, opener, sink, null, progress);
 }
 
 /// Decodes one opened term and checks every chunk against `expected`.
@@ -561,6 +564,7 @@ fn consumeUnverified(
     opener: Opener,
     sink: *std.Io.Writer,
     chunks: ?[]const ExpectedChunk,
+    progress: ?*metrics.Progress,
 ) !u64 {
     var locator = Locator.init(allocator, plan.locations);
     defer locator.deinit();
@@ -592,6 +596,7 @@ fn consumeUnverified(
             .written = &written,
         };
         context.borrow();
+        defer if (progress) |p| p.update(written);
         defer context.commit();
         const count = try termChunkCount(term);
         const term_chunks = takeTermChunks(chunks, &next_chunk, count);
@@ -852,7 +857,7 @@ pub fn consumeVerified(
     if (plan.offset_into_first_range != 0 or plan.output_length != null) return error.UnsupportedRange;
     var verifier = ChunkVerifier{ .allocator = allocator, .expected = expected, .output = sink };
     defer verifier.pending.deinit(allocator);
-    const count = consumeUnverified(allocator, plan, opener.verified(), &verifier.writer, expected) catch |err|
+    const count = consumeUnverified(allocator, plan, opener.verified(), &verifier.writer, expected, null) catch |err|
         return verifier.error_value orelse err;
     if (verifier.index != expected.len or verifier.pending.items.len != 0) return error.SizeMismatch;
     return count;
@@ -2522,7 +2527,7 @@ test "a complete file can decode and verify in the writer without allocation" {
     var buf: [8]u8 = @splat('!');
     var sink: std.Io.Writer = .fixed(&buf);
     try sink.writeByte('>');
-    const n = try consumeRecording(std.testing.failing_allocator, plan, source.opener(), &sink, null, &chunks);
+    const n = try consumeRecording(std.testing.failing_allocator, plan, source.opener(), &sink, null, &chunks, null);
     try std.testing.expectEqual(6, n);
     try std.testing.expectEqualStrings(">abcdef", sink.buffered());
     try std.testing.expectEqualSlices(hashing.Node, &.{node}, chunks.items);

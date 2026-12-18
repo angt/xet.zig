@@ -422,6 +422,8 @@ test "V2 shard upload falls back to V1 and caches the choice" {
     try server.start();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
     try client.putShard(package.shard_bytes);
     try client.putShard(package.shard_bytes);
     try server.finish();
@@ -431,7 +433,7 @@ test "V2 shard upload falls back to V1 and caches the choice" {
     try std.testing.expectEqualStrings("/v1/shards", server.exchanges.items[2].target);
     var expected: u64 = 0;
     for (server.exchanges.items) |exchange| expected += exchange.body.len;
-    try std.testing.expectEqual(expected, client.uploadedBytes());
+    try std.testing.expectEqual(expected, stats.snapshot().sent);
 }
 
 test "publication splits wire shards at 64 MiB without losing metadata or order" {

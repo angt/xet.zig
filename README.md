@@ -95,6 +95,7 @@ disable them.
 | ------------------- | ----------------------------------------------------------------- |
 | `xet.Client`        | HTTP transport for one CAS endpoint                               |
 | `xet.Budget`        | shares request slots, a compute runtime and staging space         |
+| `xet.Stats`         | tracks file progress, reuse and CAS traffic                       |
 | `xet.Scan`          | hashes a local file and optionally retains chunks or an index     |
 | `xet.Upload`        | packs files and schedules writes or returns work to the caller    |
 | `xet.Download`      | shares active byte ranges across concurrent reads                 |
@@ -842,6 +843,47 @@ or pass `.compute` to `Upload.init`. This leaves storage scheduling with
 its original runtime. `std.Io.async` may execute inline. Joining a
 threaded job can block the caller. Keep blocking work off a
 latency-sensitive event loop.
+
+## Observe transfers
+
+Attach counters before starting work. Share them across clients for one
+total, or give each client its own. Leave `client.stats` null to disable
+accounting. The counters need no allocator or cleanup.
+
+```zig
+var stats: xet.Stats = .{};
+client.stats = &stats;
+
+_ = try client.download(id, writer, .{});
+const bytes = stats.snapshot();
+std.debug.print("{d} verified, {d} reused, {d} received\n", .{
+    bytes.verified, bytes.reused, bytes.received,
+});
+```
+
+A UI can call `stats.snapshot()` from another task. Fields are sampled
+independently. On threaded targets, read an individual counter with
+`stats.logical.load(.monotonic)`. Keep the counters alive at the same
+address until all operations finish.
+
+- `logical` tracks bytes packed or restored. A failed file can roll back
+  its progress. Finishing an upload file precedes shard publication.
+  Duplicate whole-file destinations count separately. Overlapping range
+  requests count the intervals passed to the client after merging.
+
+- `reused` counts downloads served from local bases, cached runs or
+  other outputs. `verified` counts bytes covered by a verified file ID,
+  including cached slices. An ordinary range response does not establish
+  a file ID.
+
+- `deduplicated` counts upload bytes referenced instead of newly packed,
+  including matches found before sealing a batch. For custom stores set
+  `upload.stats` on an `xet.Upload` to track packing and deduplication.
+
+- `sent` counts flushed Xorb and shard bodies. `received` counts
+  consumed Xorb data and successful shard lookup bodies. Retries count
+  again. These exclude JSON, headers and transport overhead.
+  `active_requests` includes metadata requests and open responses.
 
 ## Development
 

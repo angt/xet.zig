@@ -2,6 +2,7 @@
 //! Reuse a Scan between files. Results borrow its lists until the next scan.
 const Scan = @This();
 const std = @import("std");
+const metrics = @import("stats.zig");
 const Io = std.Io;
 const chunker = @import("chunker.zig");
 const hash = @import("hash.zig");
@@ -79,13 +80,7 @@ pub fn file(s: *Scan, io: Io, source: Io.File, size: u64, buffer: []u8, opts: Op
             if (opts.retain == .chunks) try s.chunks.append(s.allocator, chunk);
         }
         if (work) |*job| try job.await(io);
-        if (opts.progress) |p| {
-            if (@import("builtin").single_threaded) {
-                p.raw +%= part.len;
-            } else {
-                _ = p.fetchAdd(part.len, .monotonic);
-            }
-        }
+        if (opts.progress) |p| metrics.add(p, part.len);
         spare = part;
         part = next;
     }

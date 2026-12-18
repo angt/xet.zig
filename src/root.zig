@@ -6,6 +6,8 @@
 pub const Client = @import("http.zig").Client;
 /// Request, compute and staging limits shared by one or more clients.
 pub const Budget = @import("budget.zig").Budget;
+/// Optional transfer counters shared by one or more clients.
+pub const Stats = @import("stats.zig").Stats;
 /// Bounded cache of decoded Xorb ranges. Borrowed bytes stay pinned until release.
 pub const Cache = @import("cache.zig");
 /// Reusable scratch for hashing local files and preparing uploads.

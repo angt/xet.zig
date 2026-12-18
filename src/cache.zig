@@ -220,6 +220,8 @@ pub fn getPrefix(c: *Cache, ids: []const Hash, views: []View) ![]View {
 pub const Read = struct {
     cache: *Cache,
     len: u64 = 0,
+    /// Bytes borrowed from runs already present or being filled.
+    reused: u64 = 0,
     /// True when checked against the file ID, including hits on verified subranges.
     verified: bool,
     first: Segment = undefined,
@@ -263,7 +265,8 @@ pub const Read = struct {
         r.len += bytes.len;
     }
 
-    fn write(r: *Read, sink: *Io.Writer) !u64 {
+    /// Writes all buffers and releases this read, including on failure.
+    pub fn write(r: *Read, sink: *Io.Writer) !u64 {
         defer r.release();
         if (r.many.len == 0) try sink.writeAll(r.first.bytes) else try sink.writeVecAll(r.buffers());
         return r.len;
@@ -283,6 +286,7 @@ pub fn borrow(c: *Cache, id: Hash, range: ?stream.ByteRange) !?Read {
     };
     const start = if (range) |r| r.start else 0;
     const end = if (range) |r| @min(r.end +| 1, first.file_size) else first.file_size;
+    result.reused = end - start;
     if (start + result.len == end) return result;
     defer if (start + result.len < end) result.release();
     try c.mutex.lock(c.io);
@@ -742,6 +746,7 @@ pub fn borrowPlan(
         const bytes = part.entry.slice(term)[@intCast(skip)..];
         const n: usize = @intCast(@min(bytes.len, length - result.len));
         try result.append(part.entry, bytes[0..n]);
+        if (part.location == null) result.reused += n;
         skip = 0;
     }
     batch.publish(terms, plan.file_hash, length);

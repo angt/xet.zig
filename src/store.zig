@@ -2,6 +2,7 @@
 //! supplies the destination for both object types.
 
 const std = @import("std");
+const metrics = @import("stats.zig");
 const constants = @import("constants.zig");
 const chunker = @import("chunker.zig");
 const hashing = @import("hash.zig");
@@ -1052,6 +1053,9 @@ pub const Packing = struct {
             try self.batch.append(&plan);
         } else try self.batch.append(&plan);
         try file.acceptPlan();
+        if (file.progress.stats) |s| {
+            if (file.progress.reused != 0) metrics.add(&s.deduplicated, file.progress.reused);
+        }
         return result;
     }
 
@@ -1187,6 +1191,7 @@ pub const Publisher = struct {
     checks: std.ArrayList(hashing.Hash) = .empty,
     /// File size in bytes
     size: u64 = 0,
+    progress: metrics.Progress = .{},
     /// True once the plan has been built
     finished: bool = false,
     /// True once the file is terminal
@@ -1361,6 +1366,7 @@ pub const Publisher = struct {
     /// Performs deferred rollback once the canceled callback has stopped reading.
     fn leave(self: *Publisher) void {
         self.depth -= 1;
+        if (!self.failed) self.progress.update(self.size);
         if (self.depth != 0 or !self.pending_drop) return;
         self.pending_drop = false;
         self.rollback(self.keep_stored);
@@ -1382,6 +1388,7 @@ pub const Publisher = struct {
     }
 
     fn rollback(self: *Publisher, keep_stored: bool) void {
+        self.progress.rollback();
         if (self.shared_writer) |writer| {
             writer.rollbackOwned(self.publisher_gen, keep_stored);
         } else {
@@ -1694,6 +1701,7 @@ pub const Publisher = struct {
         }
         const last = self.reuse_index.?;
         self.size += byte_total;
+        self.progress.reused += byte_total;
         self.held_index = null;
         self.open_index = null;
         if (hashes) |run| {
@@ -1904,6 +1912,7 @@ pub const Publisher = struct {
             self.open_index = null;
         }
         self.size = size;
+        self.progress.reused += chunk.data.len;
         self.segment_verification.update(&node.hash);
         self.segments.items[index].unpacked_segment_bytes = @intCast(bytes);
         self.segments.items[index].chunk_index_end = position + 1;
@@ -1917,6 +1926,7 @@ pub const Publisher = struct {
         self.held_index = null;
         const writer = self.xorbWriter();
         if (writer.count() == 0) return;
+        self.progress.update(self.size);
         const hash = try writer.flushActive();
         try self.requireLive();
         const first = self.first_unresolved orelse return;

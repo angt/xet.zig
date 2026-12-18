@@ -2,6 +2,7 @@
 
 const constants = @import("constants.zig");
 const std = @import("std");
+const metrics = @import("stats.zig");
 const budgets = @import("budget.zig");
 const module = @This();
 const chunker = @import("chunker.zig");
@@ -94,6 +95,8 @@ pub const Client = struct {
     cache: ?*Cache = null,
     /// Optional shared limits. Set before the first request and keep alive through deinit.
     budget: ?*budgets.Budget = null,
+    /// Optional caller-owned counters. Configure before sharing the client.
+    stats: ?*metrics.Stats = null,
     /// Per-file target for decoded read-ahead outside the cache. Zero streams
     /// one term at a time. Reuse, transport and verification use separate memory.
     prefetch_bytes: usize = 2 * constants.max_xorb_size,
@@ -107,10 +110,6 @@ pub const Client = struct {
     batch_post: std.atomic.Value(bool) = .init(true),
     /// Shard API version, lowered to 1 when the server answers 404 or 501
     shard_version: std.atomic.Value(u8) = .init(2),
-    /// Guards the uploaded byte count
-    upload_bytes_mutex: std.Io.Mutex = .init,
-    /// Bytes sent by uploads so far
-    upload_bytes: u64 = 0,
 
     /// Copies the endpoint and token. Pass the origin with an optional `/v1` or `/v2`
     /// suffix and the token without the Bearer scheme.
@@ -159,14 +158,6 @@ pub const Client = struct {
 
     fn requestLimit(self: *const Client, limit: usize) usize {
         return if (self.budget) |b| @min(limit, b.requests) else limit;
-    }
-
-    /// Counts flushed binary request bodies, including attempts later rejected by the
-    /// server.
-    pub fn uploadedBytes(self: *Client) u64 {
-        self.upload_bytes_mutex.lockUncancelable(self.http_client.io);
-        defer self.upload_bytes_mutex.unlock(self.http_client.io);
-        return self.upload_bytes;
     }
 
     /// Returns a store that borrows this client.
@@ -261,7 +252,10 @@ pub const Client = struct {
         try opts.validate(self);
         if (self.cache) |cache| {
             if (opts.strategy == null and opts.chunks == null) {
-                if (try cache.write(id, opts.range, sink)) |n| return n;
+                if (try cache.write(id, opts.range, sink)) |n| {
+                    metrics.download(self.stats, n, n, true);
+                    return n;
+                }
             }
         }
         const io = self.http_client.io;
@@ -313,12 +307,17 @@ pub const Client = struct {
         const cache = self.cache orelse return null;
         if (opts.strategy != null) return null;
         if (opts.chunks == null) {
-            if (try cache.borrow(id, opts.range)) |hit| return hit;
+            if (try cache.borrow(id, opts.range)) |hit| {
+                metrics.download(self.stats, hit.len, hit.len, true);
+                return hit;
+            }
         }
         if (opts.base != null) return null;
         var plan = try self.getPlan(id, opts.range);
         defer plan.deinit(self.allocator);
-        return cache.borrowPlan(self.allocator, &plan, self.opener(), opts.cacheOptions(self));
+        const read = try cache.borrowPlan(self.allocator, &plan, self.opener(), opts.cacheOptions(self)) orelse return null;
+        metrics.download(self.stats, read.len, read.reused, read.verified);
+        return read;
     }
 
     /// A byte offset and a caller-owned destination for one file.
@@ -457,7 +456,7 @@ pub const Client = struct {
             if (g.manifest) |list| g.start = list.items.len;
         }
         try self.downloadUnique(unique, max_requests);
-        for (groups) |*g| try g.finish(self.allocator);
+        for (groups) |*g| try g.finish(self);
     }
 
     fn downloadUnique(self: *Client, outputs: []const Output, max_requests: usize) !void {
@@ -505,26 +504,35 @@ pub const Client = struct {
     ) !u64 {
         if (self.cache) |cache| {
             if (local == null and opts.strategy == null) {
-                if (try cache.tryConsume(self.allocator, plan, self.opener(), sink, opts.cacheOptions(self))) |n| return n;
+                if (try cache.borrowPlan(self.allocator, plan, self.opener(), opts.cacheOptions(self))) |result| {
+                    var read = result;
+                    const n = try read.write(sink);
+                    metrics.download(self.stats, n, result.reused, result.verified);
+                    return n;
+                }
             }
         }
+        var progress: metrics.Progress = .{ .stats = self.stats };
+        errdefer progress.rollback();
+        var options: concurrent.ConsumeOptions = .{
+            .progress = if (self.stats != null) &progress else null,
+            .compute = self.compute(),
+            .local = local,
+            .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
+            .strategy = opts.strategy,
+            .chunks = opts.chunks,
+        };
         const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
         const io = self.http_client.io;
         if (opts.range == null and opts.strategy == null and plan.terms.len > 1) {
             if (fileWriter(sink)) |out| {
                 const slots = self.prefetch(@min(opts.window, plan.terms.len), concurrent.frame_buffer_size);
                 defer budgets.releaseBytes(self.budget, io, slots.bytes);
-                if (try concurrent.writeFile(
-                    self.allocator,
-                    io,
-                    self.compute() orelse io,
-                    plan,
-                    opener_,
-                    out,
-                    slots.count,
-                    local,
-                    opts.chunks,
-                )) |n| return n;
+                options.window = slots.count;
+                if (try concurrent.writeFile(self.allocator, io, plan, opener_, out, options)) |n| {
+                    progress.finish(n, true);
+                    return n;
+                }
             }
         }
         // A single large term can overlap decoding and hashing using two half buffers.
@@ -534,14 +542,10 @@ pub const Client = struct {
         else
             self.fileWindow(plan.terms, if (local != null) @min(opts.window, 4) else opts.window);
         defer budgets.releaseBytes(self.budget, io, window.bytes);
-        return concurrent.consumeFile(self.allocator, io, plan, opener_, sink, .{
-            .compute = self.compute(),
-            .local = local,
-            .window = window.count,
-            .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
-            .strategy = opts.strategy,
-            .chunks = opts.chunks,
-        });
+        options.window = window.count;
+        const n = try concurrent.consumeFile(self.allocator, io, plan, opener_, sink, options);
+        progress.finish(n, plan.file_hash != null);
+        return n;
     }
 
     fn openObject(raw: *anyopaque, item: stream.Request) !*std.Io.Reader {
@@ -645,6 +649,8 @@ pub const Client = struct {
             inline else => |data| data,
         } else null;
         const method: std.http.Method = if (body == null) .GET else .POST;
+        if (self.stats) |s| metrics.add(&s.active_requests, 1);
+        errdefer self.endRequest();
         const req = try self.transport.send(&self.http_client, method, uri, .{
             .extra_headers = if (range != null) &headers else &.{},
             .redirect_behavior = .unhandled,
@@ -657,12 +663,19 @@ pub const Client = struct {
                 .accept_encoding = if (identity_only) .{ .override = "identity" } else .default,
             },
         }, bytes);
-        if (body != null and body.? == .binary) {
-            self.upload_bytes_mutex.lockUncancelable(self.http_client.io);
-            defer self.upload_bytes_mutex.unlock(self.http_client.io);
-            self.upload_bytes += bytes.?.len;
+        if (self.stats) |s| {
+            if (body != null and body.? == .binary) metrics.add(&s.sent, bytes.?.len);
         }
         return req;
+    }
+
+    fn endRequest(self: *Client) void {
+        if (self.stats) |s| metrics.sub(&s.active_requests, 1);
+    }
+
+    fn closeRequest(self: *Client, req: *std.http.Client.Request) void {
+        req.deinit();
+        self.endRequest();
     }
 
     // Only replay complete, repeatable requests. Version negotiation belongs to
@@ -688,7 +701,7 @@ pub const Client = struct {
         try budgets.acquire(self.budget, self.http_client.io);
         defer budgets.release(self.budget, self.http_client.io);
         var req = try self.request(op.target, op.body, true, op.range, op.shard_version != null);
-        defer req.deinit();
+        defer self.closeRequest(&req);
         var res = try Transport.receive(&req);
         try retry.status(&res);
         if (res.head.status != .ok) {
@@ -842,6 +855,7 @@ const Checkpoint = union(enum) {
                 }
             },
             .fan => |f| {
+                f.size = 0;
                 var i = f.head;
                 while (i < f.outs.len) : (i = f.links[i].next)
                     try f.links[i].mark.restore(f.outs[i].writer);
@@ -856,6 +870,7 @@ const Fan = struct {
     outs: []const Client.Output,
     links: []Link,
     head: usize,
+    size: u64 = 0,
     base: ?Download.Base = null,
     manifest: ?*std.ArrayList(hashing.Node) = null,
     start: usize = 0,
@@ -870,16 +885,21 @@ const Fan = struct {
             var tail = [_][]const u8{data[data.len - 1]};
             try dst.writeSplatAll(&tail, splat);
         }
-        return std.Io.Writer.countSplat(data, splat);
+        const n = std.Io.Writer.countSplat(data, splat);
+        self.size += n;
+        return n;
     }
 
-    fn finish(self: *const @This(), a: std.mem.Allocator) !void {
-        const list = self.manifest orelse return;
+    fn finish(self: *const @This(), client: *Client) !void {
+        if (self.manifest == null and client.stats == null) return;
         var i = self.head;
         while (i < self.outs.len) : (i = self.links[i].next) {
-            if (self.outs[i].chunks) |other| {
-                if (other != list) try other.appendSlice(a, list.items[self.start..]);
+            if (self.manifest) |list| {
+                if (self.outs[i].chunks) |other| {
+                    if (other != list) try other.appendSlice(client.allocator, list.items[self.start..]);
+                }
             }
+            if (i != self.head) metrics.download(client.stats, self.size, self.size, true);
         }
     }
 };
@@ -1037,7 +1057,8 @@ pub const DownloadBatch = struct {
         return .{ .ok = bytes };
     }
 
-    fn writeCached(cache: *Cache, outputs: []const Client.Output, comptime reverse: bool) !usize {
+    fn writeCached(client: *Client, outputs: []const Client.Output, comptime reverse: bool) !usize {
+        const cache = client.cache.?;
         var ids: [limit]hashing.Hash = undefined;
         var n: usize = 0;
         while (n < outputs.len) : (n += 1) {
@@ -1051,6 +1072,7 @@ pub const DownloadBatch = struct {
         for (views, 0..) |view, i| {
             const out = outputs[if (reverse) outputs.len - 1 - i else i];
             try out.writer.writeAll(view.bytes);
+            metrics.download(client.stats, view.bytes.len, view.bytes.len, true);
         }
         return views.len;
     }
@@ -1058,11 +1080,11 @@ pub const DownloadBatch = struct {
     fn run(client: *Client, batch: []const Client.Output, spare: *Budget) anyerror!void {
         var outputs = batch;
         if (batch.len > 1) {
-            if (client.cache) |cache| {
-                outputs = outputs[try writeCached(cache, outputs, false)..];
+            if (client.cache != null) {
+                outputs = outputs[try writeCached(client, outputs, false)..];
                 if (outputs.len == 0) return;
                 if (!spare.ordered and outputs.len > 1) {
-                    const tail = try writeCached(cache, outputs[1..], true);
+                    const tail = try writeCached(client, outputs[1..], true);
                     outputs = outputs[0 .. outputs.len - tail];
                 }
             }
@@ -1222,9 +1244,10 @@ pub const DownloadBatch = struct {
         } else {
             _ = try client.downloadPlan(&first.plan, &sink, .{ .chunks = capture, .window = window }, null);
         }
-        for (files) |f| {
+        for (files, 0..) |f, i| {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
             try f.out.writer.writeAll(sink.buffered());
+            if (i != 0) metrics.download(client.stats, sink.end, sink.end, true);
         }
     }
 
@@ -1303,7 +1326,10 @@ pub const DownloadBatch = struct {
         if (client.cache) |cache| {
             const consumed = cache.tryConsumeOpened(client.allocator, output.id, term, base, reader, output.writer, output.chunks) catch |err|
                 return if (err == error.ReadFailed) ResponseStream.readError(response) orelse err else err;
-            if (consumed) return;
+            if (consumed) {
+                metrics.download(client.stats, term.unpacked_length, 0, true);
+                return;
+            }
         }
         var verifier = verify.Verifier.initWith(client.allocator, output.writer, null);
         verifier.chunks = output.chunks;
@@ -1321,6 +1347,7 @@ pub const DownloadBatch = struct {
         };
         if (n != term.unpacked_length) return error.SizeMismatch;
         try verifier.finish(output.id);
+        metrics.download(client.stats, n, 0, true);
     }
 
     fn readJoined(
@@ -1535,6 +1562,7 @@ pub const UploadSession = struct {
         opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query, .may_contain_fn = GlobalDedup.mayContain };
         file.* = .{ .session = self, .id = id };
         try self.packing.beginInto(&file.publisher, opts);
+        file.publisher.progress.stats = self.client.stats;
     }
 
     fn rollback(self: *UploadSession, id: u64) void {
@@ -1723,7 +1751,9 @@ pub const UploadSession = struct {
         self.state = .publishing;
         if (final) self.global.cancelProbes();
         if (self.global.recheck != 0) {
+            const before = self.packing.writer.rawSize();
             self.packing.reuseBuffered(&self.global.index.global, self.global.recheck);
+            if (self.client.stats) |s| metrics.add(&s.deduplicated, before - self.packing.writer.rawSize());
             self.global.recheck = 0;
         }
         try self.packing.seal();
@@ -1866,7 +1896,7 @@ const GlobalDedup = struct {
         request: std.http.Client.Request,
 
         fn deinit(self: *Lookup) void {
-            self.request.deinit();
+            self.client.closeRequest(&self.request);
             budgets.release(self.client.budget, self.client.http_client.io);
             self.client.allocator.free(self.target);
         }
@@ -1939,7 +1969,9 @@ const GlobalDedup = struct {
             return null;
         }
         if (response.head.status != .ok) return statusError(response.head.status);
-        return try Client.readResponse(self.index.allocator, &response, 80 * 1024 * 1024);
+        const bytes = try Client.readResponse(self.index.allocator, &response, 80 * 1024 * 1024);
+        if (self.client.stats) |s| metrics.add(&s.received, bytes.len);
+        return bytes;
     }
 };
 
@@ -2105,7 +2137,7 @@ const ResponseStream = struct {
     }
 
     fn disconnect(self: *ResponseStream) void {
-        self.request.deinit();
+        self.client.closeRequest(&self.request);
         budgets.release(self.client.budget, self.client.http_client.io);
     }
 
@@ -2113,20 +2145,25 @@ const ResponseStream = struct {
         try budgets.acquire(self.client.budget, self.client.http_client.io);
         errdefer budgets.release(self.client.budget, self.client.http_client.io);
         self.request = try self.client.request(self.url, null, false, self.range, true);
-        errdefer self.request.deinit();
+        errdefer self.client.closeRequest(&self.request);
         var res = try Client.Transport.receive(&self.request);
         try self.retry.status(&res);
         const prefix = try responsePrefix(&res, self.range, self.verify_file);
         self.body = res.reader(&self.transfer_buffer);
         // Keep the original signed range. Skip exactly what this reader
         // already delivered, including bytes buffered by its caller.
-        self.body.discardAll64(prefix.skip + self.offset) catch |err| switch (err) {
-            error.ReadFailed => return Client.Transport.bodyError(res.request, err),
-            error.EndOfStream => {
-                try Client.Transport.checkBody(&res);
-                return error.InvalidResponse;
-            },
-        };
+        var skip = prefix.skip + self.offset;
+        while (skip != 0) {
+            const n = self.body.discard(.limited64(skip)) catch |err| switch (err) {
+                error.ReadFailed => return Client.Transport.bodyError(res.request, err),
+                error.EndOfStream => {
+                    try Client.Transport.checkBody(&res);
+                    return error.InvalidResponse;
+                },
+            };
+            if (self.client.stats) |s| metrics.add(&s.received, n);
+            skip -= n;
+        }
         self.remaining = prefix.remaining - self.offset;
     }
 
@@ -2156,6 +2193,7 @@ const ResponseStream = struct {
                 };
                 continue;
             };
+            if (self.client.stats) |s| metrics.add(&s.received, n);
             self.offset += n;
             self.remaining -= n;
             return n;
@@ -3184,6 +3222,8 @@ test "local reconstruction retries stale or short bases without appending twice"
     try server.start();
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: metrics.Stats = .{};
+    client.stats = &stats;
     client.recon_version.store(1, .monotonic);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3230,6 +3270,12 @@ test "local reconstruction retries stale or short bases without appending twice"
     out.end = 0;
     try std.testing.expectError(error.HashMismatch, client.download(id, &out, .{ .base = .{ .file = old, .id = id } }));
     try server.finish();
+    const totals = stats.snapshot();
+    try std.testing.expectEqual(21, totals.logical);
+    try std.testing.expectEqual(21, totals.verified);
+    try std.testing.expectEqual(9, totals.reused);
+    try std.testing.expectEqual(55, totals.received);
+    try std.testing.expectEqual(0, totals.active_requests);
     try std.testing.expectEqual(server.responses.len, server.exchanges.items.len);
 }
 
@@ -3277,6 +3323,8 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
     try server.start();
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: metrics.Stats = .{};
+    client.stats = &stats;
     client.recon_version.store(1, .monotonic);
 
     const other_data = try a.alloc(u8, data.len + 1);
@@ -3344,6 +3392,11 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
         }
     }
     try server.finish();
+    const totals = stats.snapshot();
+    try std.testing.expectEqual(14 * data.len, totals.logical);
+    try std.testing.expectEqual(totals.logical, totals.verified);
+    try std.testing.expectEqual(6 * data.len, totals.reused);
+    try std.testing.expectEqual(8 * obj.body_length, totals.received);
     try std.testing.expectEqual(server.responses.len, server.exchanges.items.len);
     for (server.exchanges.items, server.responses) |exchange, reply| {
         if (reply.body.ptr == remote.body.ptr) try std.testing.expectEqualStrings("/object", exchange.target);
@@ -3714,6 +3767,8 @@ test "a prepared prefix resumes at its unfinished chunk and can discard result h
     try server.startGlobalDedup(null);
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: metrics.Stats = .{};
+    client.stats = &stats;
     var captured: std.ArrayList(hashing.Node) = .empty;
     defer captured.deinit(a);
     var session = try client.uploadSession(a, .{ .pack = .{ .chunks = &captured, .compression = .none } });
@@ -3745,6 +3800,7 @@ test "a prepared prefix resumes at its unfinished chunk and can discard result h
     }
     try std.testing.expectEqual(try hashing.file(a, captured.items), result.file_hash);
     try session.finish();
+    try std.testing.expectEqual(data.len, stats.snapshot().logical);
     try server.finish();
     try std.testing.expectEqual(0, session.results().len);
     try std.testing.expectEqual(0, session.results_list.capacity);
@@ -3809,10 +3865,13 @@ test "shared budget holds a response slot until close and cancels a waiting uplo
     var budget: budgets.Budget = .{ .requests = 1 };
     var reader = try Client.init(a, io, server.origin, "");
     defer reader.deinit();
+    var stats: metrics.Stats = .{};
+    reader.stats = &stats;
     var writer = try Client.init(a, io, server.origin, "");
     defer writer.deinit();
     reader.budget = &budget;
     writer.budget = &budget;
+    writer.stats = &stats;
     {
         const opener = reader.opener();
         const source = try opener.open(.{ .hash = hashing.zero, .url = server.origin, .byte_range = null });
@@ -3821,9 +3880,12 @@ test "shared budget holds a response slot until close and cancels a waiting uplo
         var task = try io.concurrent(Client.putXorb, .{ &writer, hashing.zero, "pending" });
         try std.testing.expectError(error.Canceled, task.cancel(io));
         try std.testing.expectEqual(1, budget.active);
+        try std.testing.expectEqual(1, stats.snapshot().active_requests);
     }
     try writer.putXorb(hashing.zero, "finished");
     try server.finish();
+    try std.testing.expectEqual(0, stats.snapshot().active_requests);
+    try std.testing.expectEqual(8, stats.snapshot().sent);
     try std.testing.expectEqualStrings("finished", server.exchanges.items[1].body);
     try std.testing.expectEqual(0, budget.active);
 }
@@ -3838,6 +3900,8 @@ test "shared budget leaves a foreground slot when another session holds unread p
     var budget: budgets.Budget = .{ .requests = 2 };
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
+    var stats: metrics.Stats = .{};
+    client.stats = &stats;
     client.budget = &budget;
     var first = try client.uploadSession(a, .{ .limits = .{ .max_requests = 8 } });
     defer first.deinit();
@@ -3851,8 +3915,10 @@ test "shared budget leaves a foreground slot when another session holds unread p
     try std.testing.expectEqual(0, second.global.probes.items.len);
     try std.testing.expectError(error.Forbidden, client.getPlan(hashing.zero, null));
     try std.testing.expectEqual(1, budget.active);
+    try std.testing.expectEqual(1, stats.snapshot().active_requests);
     try first.prefetchChunks(&.{});
     try std.testing.expectEqual(0, budget.active);
+    try std.testing.expectEqual(0, stats.snapshot().active_requests);
     try server.finish();
 }
 
