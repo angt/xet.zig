@@ -42,6 +42,11 @@ pub const Client = struct {
     pub const Transport = @import("transport.zig");
     /// One producer can pack several files and share deduplication metadata.
     pub const UploadSession = module.UploadSession;
+    /// Packing and scheduling are independent for each upload.
+    pub const UploadOptions = struct {
+        pack: storage.PackOptions = .{},
+        limits: uploading.Session.Limits = .{},
+    };
     /// A shared range scheduler bound to this client.
     pub const DownloadSession = Download;
     /// Whole-file downloads check the file ID. Partial reads use inclusive byte
@@ -184,9 +189,10 @@ pub const Client = struct {
     pub fn uploadSession(
         self: *Client,
         allocator: std.mem.Allocator,
-        opts: storage.PackOptions,
+        opts: UploadOptions,
     ) !Client.UploadSession {
-        try opts.validate();
+        try opts.pack.validate();
+        if (opts.limits.max_requests == 0) return error.InvalidConcurrency;
         var index = dedup.SessionIndex.init(allocator);
         errdefer index.deinit();
         index.global.io = self.http_client.io;
@@ -194,13 +200,14 @@ pub const Client = struct {
         return .{
             .client = self,
             .allocator = allocator,
-            .opts = opts,
+            .opts = opts.pack,
+            .limits = opts.limits,
             .global = .{
                 .client = self,
                 .io = self.http_client.io,
                 .index = index,
             },
-            .packing = .init(allocator, self.store(), self.store(), opts.compression),
+            .packing = .init(allocator, self.store(), self.store(), opts.pack.compression),
         };
     }
 
@@ -208,7 +215,7 @@ pub const Client = struct {
     pub fn upload(
         self: *Client,
         reader: *std.Io.Reader,
-        opts: storage.PackOptions,
+        opts: UploadOptions,
     ) !storage.PublishResult {
         var session = try self.uploadSession(self.allocator, opts);
         defer session.deinit();
@@ -1345,9 +1352,8 @@ pub const UploadSession = struct {
     /// Optional first chunk of a later file. On the first per-file miss,
     /// its shard may identify the unchanged suffix of the current file.
     fallback_chunk: ?hashing.Hash = null,
-    /// Maximum outstanding Xorb uploads. Set before the first file. One disables
-    /// overlap.
-    upload_window: usize = 2,
+    /// Shared by Xorb writes and lookups.
+    limits: uploading.Session.Limits,
     /// Optional check on the caller before each Xorb is sent or queued.
     /// The session borrows the context. An error stops the upload.
     before_upload: ?struct {
@@ -1384,12 +1390,22 @@ pub const UploadSession = struct {
         return self.sendData(item, owner);
     }
 
+    // Only the producer starts requests. A speculative GET holds its slot until
+    // consumed or canceled, even after its worker has sent the headers.
+    fn requestSlot(self: *UploadSession) !void {
+        const limit = self.limits.max_requests;
+        const global = &self.global;
+        if (global.probes.items.len == limit) global.cancelLast();
+        if (self.pending) |*queue| try queue.waitBelow(limit - global.probes.items.len);
+    }
+
     fn sendData(self: *UploadSession, item: storage.Object, owner: ?std.mem.Allocator) !void {
         if (self.before_upload) |check| try check.call(check.context);
+        if (self.global.probes.items.len != 0) try self.requestSlot();
         if (self.pending == null) {
             // Compression can shrink a full Xorb below the threshold for concurrent uploads.
             const small = @max(item.raw_size, item.data.len) < 4 * 1024 * 1024;
-            if (self.state != .open or self.upload_window == 1 or small) {
+            if (self.state != .open or self.limits.max_requests == 1 or small or item.data.len > self.limits.max_bytes) {
                 try self.client.store().put(item);
                 if (owner) |a| a.free(item.data);
                 return;
@@ -1398,7 +1414,7 @@ pub const UploadSession = struct {
                 self.allocator,
                 self.client.http_client.io,
                 self.client.store(),
-                self.upload_window,
+                self.limits,
             );
         }
         // The packing writer and queue share the session allocator.
@@ -1428,8 +1444,8 @@ pub const UploadSession = struct {
         return global.min_wait;
     }
 
-    /// Start up to `upload_window` distinct first-chunk lookups in per-file mode.
-    /// A window of one disables prefetch. The limit is independent of Xorb posts.
+    /// Start distinct first-chunk lookups in per-file mode. They share slots
+    /// with writes. A limit of one disables prefetch.
     /// Call between files with a thread-safe client allocator. Replaces unused probes.
     /// Normal deduplication still decides whether to read each response.
     pub fn prefetchChunks(self: *UploadSession, hashes: []const hashing.Hash) !void {
@@ -1437,17 +1453,19 @@ pub const UploadSession = struct {
         if (self.active != null) return error.ActiveFile;
         const global = &self.global;
         global.cancelProbes();
-        if (self.upload_window <= 1 or self.first_chunk_probe != .per_file) return;
-        try global.probes.ensureTotalCapacity(self.allocator, @min(self.upload_window, hashes.len));
+        const window = self.limits.max_requests;
+        if (window == 1 or self.first_chunk_probe != .per_file) return;
+        try global.probes.ensureTotalCapacity(self.allocator, @min(window, hashes.len));
         for (hashes) |hash| {
             if (global.missed_remote.contains(hash) or global.index.contains(hash)) continue;
             if (self.dedup_source) |source| if (source.mayContain(hash)) continue;
             if (global.probeIndex(hash) != null) continue;
+            try self.requestSlot();
             global.probes.appendAssumeCapacity(.{
                 .hash = hash,
                 .task = global.io.async(GlobalDedup.start, .{ self.client, hash }),
             });
-            if (global.probes.items.len == self.upload_window) break;
+            if (global.probes.items.len == window) break;
         }
     }
 
@@ -1459,7 +1477,6 @@ pub const UploadSession = struct {
         if (self.active != null) return error.ActiveFile;
         const id = self.next_file_id;
         self.next_file_id +%= 1;
-        if (self.upload_window == 0) return error.InvalidConcurrency;
         self.active = id;
         errdefer self.active = null;
         self.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
@@ -1630,6 +1647,7 @@ pub const UploadSession = struct {
             plan.deinit(self.client.allocator);
         }
         if (self.global.index.global.coversFile(id)) return null;
+        try self.requestSlot();
         return self.client.fetchPlan(id, null, .none) catch |err| switch (err) {
             error.OutOfMemory, error.SystemResources, error.Canceled => return err,
             else => null,
@@ -1670,6 +1688,7 @@ pub const UploadSession = struct {
         }
         try self.packing.seal();
         if (self.pending) |*pending| try pending.finish();
+        if (self.global.probes.items.len != 0) try self.requestSlot();
         try self.packing.publish();
     }
 
@@ -1766,6 +1785,9 @@ const GlobalDedup = struct {
         // Back off before I/O so failures also limit probes. A useful shard
         // restores probing for the next file the local index cannot resolve.
         self.probe_stride *|= 16;
+        // An existing probe already owns a slot. A fallback reuses the first
+        // request's slot. Propagate write failures outside the optional lookup.
+        if (!self.missed_remote.contains(hashes[0]) and self.probeIndex(hashes[0]) == null) try session.requestSlot();
         const bytes = self.fetchWithFallback(hashes[0], fallback) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,
@@ -1827,14 +1849,16 @@ const GlobalDedup = struct {
         return null;
     }
 
+    fn cancelLast(self: *GlobalDedup) void {
+        var probe = self.probes.pop().?;
+        var lookup = probe.task.cancel(self.io) catch return;
+        // A connection with an unread response cannot return to the idle pool.
+        lookup.request.connection.?.closing = true;
+        lookup.deinit();
+    }
+
     fn cancelProbes(self: *GlobalDedup) void {
-        for (self.probes.items) |*probe| {
-            var lookup = probe.task.cancel(self.io) catch continue;
-            // A connection with an unread response cannot return to the idle pool.
-            lookup.request.connection.?.closing = true;
-            lookup.deinit();
-        }
-        self.probes.clearRetainingCapacity();
+        while (self.probes.items.len != 0) self.cancelLast();
     }
 
     fn fetchWithFallback(self: *GlobalDedup, hash: hashing.Hash, fallback: ?hashing.Hash) !?[]u8 {
@@ -2445,11 +2469,10 @@ test "upload check can stop both direct and queued Xorbs" {
     const a = std.testing.allocator;
     var client = try Client.init(a, std.testing.io, "http://localhost", "");
     defer client.deinit();
-    var session = try client.uploadSession(a, .{});
-    defer session.deinit();
-    session.before_upload = .{ .context = &client, .call = Check.reject };
     for ([_]usize{ 1, 2 }) |window| {
-        session.upload_window = window;
+        var session = try client.uploadSession(a, .{ .limits = .{ .max_requests = window } });
+        defer session.deinit();
+        session.before_upload = .{ .context = &client, .call = Check.reject };
         try std.testing.expectError(error.Rejected, session.sendData(.{
             .kind = .xorb,
             .hash = hashing.data("object"),
@@ -2460,11 +2483,11 @@ test "upload check can stop both direct and queued Xorbs" {
     }
 }
 
-test "large Xorbs still use the upload window after compression" {
+test "the HTTP queue charges compressed bytes and honors both limits" {
     const support = @import("test_support");
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const responses: [2]support.HttpResponse = @splat(.{ .status = .forbidden });
+    const responses: [3]support.HttpResponse = @splat(.{ .status = .forbidden });
     var server = try support.Loopback.init(a, io, &responses);
     defer server.deinit();
     try server.start();
@@ -2477,31 +2500,57 @@ test "large Xorbs still use the upload window after compression" {
         .raw_size = constants.target_xorb_size,
     };
 
-    var serial = try client.uploadSession(a, .{});
+    var serial = try client.uploadSession(a, .{ .limits = .{ .max_requests = 1 } });
     defer serial.deinit();
-    serial.upload_window = 1;
+    try serial.prefetchChunks(&.{item.hash});
+    try std.testing.expectEqual(0, serial.global.probes.items.len);
     try std.testing.expectError(error.Forbidden, serial.sendData(item, null));
 
-    var session = try client.uploadSession(a, .{});
+    var small = try client.uploadSession(a, .{ .limits = .{ .max_bytes = item.data.len - 1 } });
+    defer small.deinit();
+    try std.testing.expectError(error.Forbidden, small.sendData(item, null));
+    try std.testing.expect(small.pending == null);
+
+    var session = try client.uploadSession(a, .{ .limits = .{ .max_bytes = item.data.len } });
     defer session.deinit();
     try session.sendData(item, null);
     try std.testing.expectError(error.Forbidden, session.finish());
     try server.finish();
 }
 
-test "an invalid upload window leaves the session available for a file" {
+test "reject a zero request limit before reading upload data" {
     const a = std.testing.allocator;
     var client = try Client.init(a, std.testing.io, "http://localhost", "");
     defer client.deinit();
+    var reader = std.Io.Reader.fixed("unchanged");
+    const opts: Client.UploadOptions = .{ .limits = .{ .max_requests = 0 } };
+    try std.testing.expectError(error.InvalidConcurrency, client.upload(&reader, opts));
+    try std.testing.expectError(error.InvalidConcurrency, client.uploadSession(a, opts));
+    try std.testing.expectEqualStrings("unchanged", reader.buffered());
+}
+
+test "a full probe window yields a slot for a required request" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var client = try Client.init(a, io, "http://localhost", "");
+    defer client.deinit();
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
-    session.upload_window = 0;
-    var rejected: UploadFile = undefined;
-    try std.testing.expectError(error.InvalidConcurrency, session.beginFile(&rejected));
-    session.upload_window = 1;
-    var file: UploadFile = undefined;
-    try session.beginFile(&file);
-    defer file.deinit();
+    const probes = &session.global.probes;
+    for ([_][]const u8{ "first", "later" }) |key| try probes.append(a, .{
+        .hash = hashing.data(key),
+        .task = .{ .any_future = null, .result = error.Canceled },
+    });
+    try session.requestSlot();
+    try std.testing.expectEqual(1, probes.items.len);
+    try std.testing.expectEqual(hashing.data("first"), probes.items[0].hash);
+
+    session.pending = try .init(a, io, storage.noStore(), session.limits);
+    const queue = &session.pending.?;
+    try queue.store().put(.{ .kind = .xorb, .hash = hashing.zero, .data = "abc", .raw_size = 3 });
+    try session.requestSlot();
+    try std.testing.expectEqual(0, queue.in_flight);
+    try std.testing.expectEqual(1, probes.items.len);
 }
 
 const empty_plan_json =
@@ -3345,7 +3394,7 @@ test "indexed upload publishes the verified tail after a prepend" {
     try server.start();
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
-    var session = try client.uploadSession(a, .{ .compression = .none });
+    var session = try client.uploadSession(a, .{ .pack = .{ .compression = .none } });
     defer session.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3398,7 +3447,7 @@ test "rewrite probing replaces a skipped plan and streams only after both alignm
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
     client.recon_version.store(1, .monotonic);
-    var session = try client.uploadSession(a, .{ .sha256 = false });
+    var session = try client.uploadSession(a, .{ .pack = .{ .sha256 = false } });
     defer session.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3437,7 +3486,7 @@ test "new files stream starting at the target Xorb size" {
     try server.startGlobalDedup(null);
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
-    var session = try client.uploadSession(a, .{ .compression = .none });
+    var session = try client.uploadSession(a, .{ .pack = .{ .compression = .none } });
     defer session.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3491,7 +3540,7 @@ test "rewrites publish the full SHA-256 with a warm shard or a missing plan" {
         var client = try Client.init(a, io, server.origin, "");
         defer client.deinit();
         client.recon_version.store(1, .monotonic);
-        var session = try client.uploadSession(a, .{ .sha256 = true });
+        var session = try client.uploadSession(a, .{ .pack = .{ .sha256 = true } });
         defer session.deinit();
         if (warm) {
             try std.testing.expect(try session.global.index.addGlobalOwned(try a.dupe(u8, old.shard_bytes), 0));
@@ -3564,7 +3613,7 @@ fn sampledRewrite(hit: bool) !void {
     var client = try Client.init(a, io, server.origin, "");
     defer client.deinit();
     client.recon_version.store(1, .monotonic);
-    var session = try client.uploadSession(a, .{ .compression = .none, .sha256 = false });
+    var session = try client.uploadSession(a, .{ .pack = .{ .compression = .none, .sha256 = false } });
     defer session.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3604,7 +3653,7 @@ test "a prepared prefix resumes at its unfinished chunk and can discard result h
     defer client.deinit();
     var captured: std.ArrayList(hashing.Node) = .empty;
     defer captured.deinit(a);
-    var session = try client.uploadSession(a, .{ .chunks = &captured, .compression = .none });
+    var session = try client.uploadSession(a, .{ .pack = .{ .chunks = &captured, .compression = .none } });
     defer session.deinit();
     session.retain_results = false;
     const data = try a.alloc(u8, 3 * constants.max_chunk_size + 47);

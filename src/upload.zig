@@ -94,6 +94,8 @@ pub const Session = struct {
     pub const Operation = module.Operation;
     /// Options for caller-managed uploads.
     pub const Options = module.Options;
+    /// Request and memory limits for concurrent uploads.
+    pub const Limits = concurrent.UploadStore.Limits;
     /// Packing limits and compression for one file
     pub const FileOptions = storage.PackOptions;
     /// Encoding selected by `FileOptions.compression`
@@ -165,17 +167,17 @@ pub const Session = struct {
         };
     }
 
-    /// Writes up to `window` Xorbs concurrently as files arrive.
+    /// Writes Xorbs concurrently within the request and byte limits.
     /// The destination and allocator must be thread-safe. Keep the session at a
     /// stable address. `finish` and `flushBatch` drain the writes before publishing.
     pub fn initConcurrent(
         allocator: std.mem.Allocator,
         io: std.Io,
         destination: storage.Store,
-        window: usize,
+        limits: Limits,
     ) !Session {
         var session = init(allocator, destination, .{ .compute = io, .report_references = false });
-        session.writes = try .init(allocator, io, destination, window);
+        session.writes = try .init(allocator, io, destination, limits);
         return session;
     }
 
@@ -852,7 +854,7 @@ test "indexed writes only read gaps and reject changed source bytes" {
     const io = std.testing.io;
     var destination = support.MemoryStore{ .allocator = a };
     defer destination.deinit();
-    var session = try Session.initConcurrent(a, io, destination.store(), 1);
+    var session = try Session.initConcurrent(a, io, destination.store(), .{ .max_requests = 1 });
     defer session.deinit();
     _ = try session.addBytes(0, "abc", .{});
     try session.flushBatch();
@@ -910,7 +912,7 @@ test "indexed gaps query each miss once and respect newly closed Xorbs" {
     var counter = Counter{};
     var dst = @import("test_support").MemoryStore{ .allocator = a };
     defer dst.deinit();
-    var session = try Session.initConcurrent(a, io, dst.store(), 1);
+    var session = try Session.initConcurrent(a, io, dst.store(), .{ .max_requests = 1 });
     defer session.deinit();
     session.external_source = .{ .context = &counter, .query_fn = Counter.miss };
     var tmp = std.testing.tmpDir(.{});
@@ -941,7 +943,7 @@ test "parallel indexed reads verify every slice before publishing" {
     const io = std.testing.io;
     var destination = @import("test_support").MemoryStore{ .allocator = a };
     defer destination.deinit();
-    var session = try Session.initConcurrent(a, io, destination.store(), 1);
+    var session = try Session.initConcurrent(a, io, destination.store(), .{ .max_requests = 1 });
     defer session.deinit();
     const bytes = try a.alloc(u8, 2 * 1024 * 1024 + 19);
     defer a.free(bytes);
@@ -1015,7 +1017,7 @@ test "file read-ahead preserves canonical boundaries across buffers and dense cu
     defer src.close(io);
     var dst = @import("test_support").MemoryStore{ .allocator = a };
     defer dst.deinit();
-    var session = try Session.initConcurrent(a, io, dst.store(), 1);
+    var session = try Session.initConcurrent(a, io, dst.store(), .{ .max_requests = 1 });
     defer session.deinit();
     const block = constants.target_xorb_size / 2;
     const bytes = try a.alloc(u8, 2 * block + 37);
@@ -1066,7 +1068,7 @@ test "duplicate indexed nodes still verify every source byte" {
     try src.writePositionalAll(io, &.{1}, 2 * n - 1);
     var dst = @import("test_support").MemoryStore{ .allocator = a };
     defer dst.deinit();
-    var session = try Session.initConcurrent(a, io, dst.store(), 1);
+    var session = try Session.initConcurrent(a, io, dst.store(), .{ .max_requests = 1 });
     defer session.deinit();
     var file: File = undefined;
     try session.beginFile(&file, 0, .{});

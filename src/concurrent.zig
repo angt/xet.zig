@@ -32,9 +32,17 @@ pub fn runWorkers(a: std.mem.Allocator, io: std.Io, count: usize, comptime worke
     for (0..count) |_| try (try jobs.await()).done;
 }
 
-/// Queues up to `window` Xorb writes. Shards wait for preceding writes. The allocator
-/// and downstream store must support concurrent use.
+/// Queues Xorb writes. Shards wait for preceding writes. The allocator and
+/// downstream store must support concurrent use.
 pub const UploadStore = struct {
+    /// One budget per upload session.
+    pub const Limits = struct {
+        /// Simultaneous requests, including HTTP deduplication lookups.
+        max_requests: usize = 2,
+        /// Encoded Xorb bytes in flight. Zero sends every Xorb synchronously.
+        max_bytes: usize = 64 << 20,
+    };
+
     /// Allocator for the task pool and the staged copies
     allocator: std.mem.Allocator,
     /// Runtime for storage writes.
@@ -51,16 +59,20 @@ pub const UploadStore = struct {
     select: std.Io.Select(UploadCompletion),
     /// Tasks that are still running
     in_flight: usize = 0,
+    /// Encoded Xorb bytes in flight. An oversized Xorb goes straight to the store.
+    max_bytes: usize,
+    pending_bytes: usize = 0,
     /// First error a task reported
     first_error: ?anyerror = null,
 
-    /// Creates a store that keeps up to `window` uploads in flight
+    /// Creates a store that bounds both requests and encoded bytes in flight.
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
         downstream: storage.Store,
-        window: usize,
+        limits: Limits,
     ) !UploadStore {
+        const window = limits.max_requests;
         if (window == 0) return error.InvalidConcurrency;
         const completions = try allocator.alloc(UploadCompletion, window);
         errdefer allocator.free(completions);
@@ -75,6 +87,7 @@ pub const UploadStore = struct {
             .io = io,
             .downstream = downstream,
             .completions = completions,
+            .max_bytes = limits.max_bytes,
             .pool = pool,
             .free_head = free_head,
             .select = .init(io, completions),
@@ -104,15 +117,16 @@ pub const UploadStore = struct {
     /// on success and eventually frees them through that allocator. Shards are written
     /// synchronously after pending Xorbs finish.
     pub fn enqueue(self: *UploadStore, object: storage.Object, owner: ?std.mem.Allocator) !void {
-        if (object.kind == .shard) {
+        if (object.kind == .shard or object.data.len > self.max_bytes) {
             try self.finish();
             try self.downstream.put(object);
             if (owner) |a| a.free(object.data);
             return;
         }
-        const task = try self.acquire();
+        const task = try self.acquire(object.data.len);
         var staged = object;
         if (owner) |a| {
+            task.releaseBuffer(self.allocator);
             task.owned = .{ .allocator = a, .bytes = object.data };
         } else {
             staged.data = try task.copyData(self.allocator, object.data);
@@ -124,15 +138,24 @@ pub const UploadStore = struct {
     /// upload can supply the empty output buffer for packing the next Xorb.
     pub fn enqueueXorb(self: *UploadStore, object: storage.Object, output: *std.ArrayList(u8)) !void {
         std.debug.assert(object.kind == .xorb and output.capacity == 0);
-        const task = try self.acquire();
+        if (object.data.len > self.max_bytes) return self.enqueue(object, self.allocator);
+        const task = try self.acquire(object.data.len);
         output.* = .fromOwnedSlice(task.buffer);
         output.clearRetainingCapacity();
         task.buffer = @constCast(object.data);
         self.submit(task, object);
     }
 
-    fn acquire(self: *UploadStore) !*UploadTask {
+    /// The producer also uses the request window for lookups.
+    pub fn waitBelow(self: *UploadStore, limit: usize) !void {
+        std.debug.assert(limit != 0);
+        while (self.in_flight >= limit) try self.reap(true);
+        if (self.first_error) |err| return err;
+    }
+
+    fn acquire(self: *UploadStore, size: usize) !*UploadTask {
         if (self.in_flight != 0) try self.reap(self.in_flight == self.pool.len);
+        while (size > self.max_bytes - self.pending_bytes) try self.reap(true);
         if (self.first_error) |err| return err;
         return self.free_head.?;
     }
@@ -140,6 +163,8 @@ pub const UploadStore = struct {
     fn submit(self: *UploadStore, task: *UploadTask, staged: storage.Object) void {
         self.free_head = task.next_free;
         self.in_flight += 1;
+        task.size = staged.data.len;
+        self.pending_bytes += task.size;
         self.select.concurrent(.result, upload, .{ self.downstream, task, staged }) catch |err| switch (err) {
             error.ConcurrencyUnavailable => self.select.async(.result, upload, .{ self.downstream, task, staged }),
         };
@@ -156,7 +181,10 @@ pub const UploadStore = struct {
         for (ready[0..n]) |done| {
             const task = done.result;
             if (self.first_error == null) self.first_error = task.err;
+            self.pending_bytes -= task.size;
             task.releaseOwned();
+            // Keep at most one completed buffer for the next enqueue.
+            if (self.free_head) |idle| idle.releaseBuffer(self.allocator);
             task.next_free = self.free_head;
             self.free_head = task;
         }
@@ -172,6 +200,7 @@ pub const UploadStore = struct {
 };
 
 const UploadTask = struct {
+    size: usize = 0,
     buffer: []u8 = &.{},
     owned: ?struct { allocator: std.mem.Allocator, bytes: []const u8 } = null,
     next_free: ?*UploadTask,
@@ -2249,7 +2278,7 @@ test "upload slots survive allocation failure and release staging at finish" {
     var uploader = try UploadStore.init(tracked.allocator(), std.testing.io, .{
         .context = &receiver,
         .put_fn = Receiver.put,
-    }, 1);
+    }, .{ .max_requests = 1 });
     defer uploader.deinit();
     const metadata_bytes = tracked.allocated_bytes;
     const item = storage.Object{ .kind = .xorb, .hash = hashing.zero, .data = "xorb", .raw_size = 4 };
@@ -2268,7 +2297,7 @@ test "upload slots survive allocation failure and release staging at finish" {
 
 test "Xorb packing reuses only completed queue buffers" {
     const a = std.testing.allocator;
-    var queue = try UploadStore.init(a, std.testing.io, storage.noStore(), 1);
+    var queue = try UploadStore.init(a, std.testing.io, storage.noStore(), .{ .max_requests = 1 });
     defer queue.deinit();
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
@@ -2286,9 +2315,36 @@ test "Xorb packing reuses only completed queue buffers" {
     try std.testing.expectEqualStrings("reused", out.items);
 }
 
+test "upload byte limit charges encoded bytes and drains before oversized writes" {
+    const a = std.testing.allocator;
+    var queue = try UploadStore.init(a, std.testing.io, storage.noStore(), .{ .max_requests = 4, .max_bytes = 7 });
+    defer queue.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    for ([_][]const u8{ "1234567", "abcd", "oversize" }) |payload| {
+        const bytes = try a.dupe(u8, payload);
+        queue.enqueueXorb(.{
+            .kind = .xorb,
+            .hash = hashing.zero,
+            .data = bytes,
+            .raw_size = 100,
+        }, &out) catch |err| {
+            a.free(bytes);
+            return err;
+        };
+        try std.testing.expectEqual(if (payload.len > 7) 0 else payload.len, queue.pending_bytes);
+        try std.testing.expect(queue.in_flight <= 1);
+        if (payload.len == 4) try std.testing.expectEqual(7, out.capacity);
+        out.deinit(a);
+        out = .empty;
+    }
+    try std.testing.expectEqual(0, queue.in_flight);
+    try queue.finish();
+}
+
 test "ready uploads release owned bytes before the window fills" {
     const a = std.testing.allocator;
-    var queue = try UploadStore.init(a, std.testing.io, storage.noStore(), 8);
+    var queue = try UploadStore.init(a, std.testing.io, storage.noStore(), .{ .max_requests = 8 });
     defer queue.deinit();
     for (0..3) |_| {
         const data = try a.dupe(u8, "payload");
@@ -2316,7 +2372,7 @@ test "upload errors drain outstanding tasks before finish returns" {
     var uploader = try UploadStore.init(allocator, std.testing.io, .{
         .context = &test_store,
         .put_fn = TestStore.put,
-    }, 3);
+    }, .{ .max_requests = 3 });
     defer uploader.deinit();
     const destination = uploader.store();
     for (0..3) |_| destination.put(.{
@@ -2350,7 +2406,7 @@ test "concurrent upload completes every xorb before storing the shard" {
     var uploader = try UploadStore.init(allocator, std.testing.io, .{
         .context = &test_store,
         .put_fn = TestStore.put,
-    }, 3);
+    }, .{ .max_requests = 3 });
     defer uploader.deinit();
     const destination = uploader.store();
     for (0..8) |_| try destination.put(.{
@@ -2570,7 +2626,7 @@ test "queued upload takes the original bytes and frees them on completion or can
     };
     for ([_]bool{ true, false }) |finish_queue| {
         var receiver: Receiver = .{ .bytes = try a.dupe(u8, "payload") };
-        var queue = try UploadStore.init(a, std.testing.io, .{ .context = &receiver, .put_fn = Receiver.put }, 1);
+        var queue = try UploadStore.init(a, std.testing.io, .{ .context = &receiver, .put_fn = Receiver.put }, .{ .max_requests = 1 });
         defer queue.deinit();
         try queue.enqueue(.{ .kind = .xorb, .hash = hashing.zero, .data = receiver.bytes, .raw_size = 7 }, a);
         if (finish_queue) {

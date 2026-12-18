@@ -89,8 +89,8 @@ test "concurrent upload bounds Xorbs and publishes after the writes" {
     };
     var sink = Sink{};
     const store = xet.store.Store{ .context = &sink, .put_fn = Sink.put };
-    try std.testing.expectError(error.InvalidConcurrency, xet.upload.Session.initConcurrent(a, std.testing.io, store, 0));
-    var upload = try xet.upload.Session.initConcurrent(a, std.testing.io, store, 2);
+    try std.testing.expectError(error.InvalidConcurrency, xet.upload.Session.initConcurrent(a, std.testing.io, store, .{ .max_requests = 0 }));
+    var upload = try xet.upload.Session.initConcurrent(a, std.testing.io, store, .{ .max_requests = 2 });
     defer upload.deinit();
 
     var fixed = try xet.chunker.Fixed.init(1);
@@ -115,11 +115,24 @@ test "a failed concurrent Xorb prevents shard publication" {
     const a = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = a, .fail_on_put = 0 };
     defer destination.deinit();
-    var upload = try xet.upload.Session.initConcurrent(a, std.testing.io, destination.store(), 1);
+    var upload = try xet.upload.Session.initConcurrent(a, std.testing.io, destination.store(), .{ .max_requests = 1 });
     defer upload.deinit();
     _ = try upload.addBytes(0, "tail", .{});
     try std.testing.expectError(error.InjectedStoreFailure, upload.finish());
     try std.testing.expectError(error.InjectedStoreFailure, upload.finish());
+    try std.testing.expectEqual(1, destination.puts);
+    try std.testing.expectEqual(0, destination.count(.shard));
+}
+
+test "an oversized Xorb is sent directly and its failure prevents publication" {
+    const a = std.testing.allocator;
+    var destination = support.MemoryStore{ .allocator = a, .fail_on_put = 0 };
+    defer destination.deinit();
+    var upload = try xet.upload.Session.initConcurrent(a, std.testing.io, destination.store(), .{ .max_requests = 4, .max_bytes = 0 });
+    defer upload.deinit();
+    _ = try upload.addBytes(0, "tail", .{});
+    try std.testing.expectError(error.InjectedStoreFailure, upload.finish());
+    try std.testing.expectError(error.OperationFailed, upload.finish());
     try std.testing.expectEqual(1, destination.puts);
     try std.testing.expectEqual(0, destination.count(.shard));
 }

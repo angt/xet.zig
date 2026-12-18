@@ -147,7 +147,7 @@ fn uploadRepeatedAbc(
     comptime streaming: bool,
 ) !xet.store.PublishResult {
     if (!streaming) return support.uploadBytes(client, "AAA", .{ .compression = .none });
-    var session = try client.uploadSession(allocator, .{ .compression = .none });
+    var session = try client.uploadSession(allocator, .{ .pack = .{ .compression = .none } });
     defer session.deinit();
     var file: xet.Client.UploadSession.File = undefined;
     try session.beginFile(&file);
@@ -445,7 +445,7 @@ test "directory uploads probe once per session and still look up sampled chunks"
     try server.startGlobalDedup(null);
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
-    var session = try client.uploadSession(a, .{ .max_xorb_chunks = 1 });
+    var session = try client.uploadSession(a, .{ .pack = .{ .max_xorb_chunks = 1 } });
     defer session.deinit();
     session.first_chunk_probe = .per_session;
 

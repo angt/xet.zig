@@ -727,7 +727,7 @@ pub fn uploadBytes(
     options: xet.store.PackOptions,
 ) !xet.store.PublishResult {
     var source: std.Io.Reader = .fixed(bytes);
-    return client.upload(&source, options);
+    return client.upload(&source, .{ .pack = options });
 }
 
 /// Adds one buffer to a session

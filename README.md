@@ -151,10 +151,32 @@ If you use each file ID as soon as the add call returns, set
 deduplication index across flushes and leaves `results()` empty. Wait for
 a successful flush or finish before publishing the IDs.
 
-Set `session.upload_window` before the first file to cap outstanding
-Xorb uploads. The default is two. A value of one sends them synchronously.
-The queue releases completed owned buffers as new objects arrive. A failed
-upload can surface on a subsequent write, at `flushBatch` or at `finish`.
+### Tune uploads
+
+Use `client.upload(reader, .{})` for one file. Both `upload` and
+`uploadSession` accept the same options. Each call owns its limits, so
+sessions can share a client and use different budgets.
+
+```zig
+const file = try client.upload(reader, .{
+    .limits = .{ .max_requests = 8, .max_bytes = 24 << 20 },
+    .pack = .{ .sha256 = false },
+});
+```
+
+- `max_requests` defaults to two concurrent CAS requests per session.
+  Xorb writes, deduplication lookups and base plans share it. One makes
+  requests serial and disables speculative probes. Zero is invalid.
+- `max_bytes` bounds queued Xorb data after compression. The default is
+  64 MiB. An oversized Xorb drains outstanding writes and goes straight
+  to the store. Zero sends every Xorb synchronously. The current Xorb,
+  input buffer, index, metadata and transport use separate memory.
+- Set `.pack` to choose a chunking strategy, compression or Xorb size.
+  Use `client.compute` to run parallel chunking and hashing on a separate
+  runtime.
+
+A failed upload can surface on a subsequent write, at `flushBatch` or at
+`finish`. Always check the result before publishing the file IDs.
 
 Set `session.dedup_source` to consult a caller index after the session index
 and shard hints, before a network probe. Keep the index alive through the
@@ -453,13 +475,12 @@ var chunks: std.ArrayList(xet.hash.Node) = .empty;
 defer chunks.deinit(gpa);
 
 const file = try client.upload(reader, .{
-    .chunks = &chunks,
-    .sha256 = false,
+    .pack = .{ .chunks = &chunks, .sha256 = false },
 });
 try saveManifest(file.file_hash, chunks.items);
 ```
 
-Set `.sha256 = false` when the destination needs only the Xet ID. Requesting
+Set `.pack.sha256 = false` when the destination needs only the Xet ID. Requesting
 chunk hashes on download requires reconstruction even on a verified file hit.
 For offline scans, use `xet.chunker.Chunker` or `xet.chunker.Iterator`.
 A normal HTTP reconstruction does not include expected chunk hashes.
@@ -543,14 +564,19 @@ storage writes with ingestion. Use `xet.Store.Kind` for `item.kind` and
 `xet.Upload.Compression` for the file's `compression` option.
 
 ```zig
-var upload = try xet.Upload.initConcurrent(gpa, io, destination, 2);
+var upload = try xet.Upload.initConcurrent(gpa, io, destination, .{
+    .max_requests = 4,
+    .max_bytes = 16 << 20,
+});
 defer upload.deinit();
 
 for (readers, 0..) |reader, i| _ = try upload.addFile(i, reader, .{});
 try upload.finish();
 ```
 
-The window limits outstanding Xorb writes in addition to the open Xorb.
+The last argument is the same `xet.Upload.Limits` used by HTTP uploads.
+The limits bound queued Xorb writes in addition to the open Xorb.
+With manual dispatch, the caller controls when to drain the queue.
 Writes may finish out of order. `finish` and `flushBatch` wait for them before
 publishing shards. A failure can leave unreferenced Xorbs at the destination.
 Set `upload.external_source` before adding files to supply a deduplication index.
@@ -653,7 +679,7 @@ const Lines = struct {
 
 var lines: Lines = .{};
 const strategy = xet.chunker.Strategy.init(&lines);
-const file = try client.upload(reader, .{ .strategy = strategy });
+const file = try client.upload(reader, .{ .pack = .{ .strategy = strategy } });
 _ = try client.download(file.file_hash, writer, .{ .strategy = strategy });
 try writer.flush();
 ```
