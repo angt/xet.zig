@@ -740,5 +740,5 @@ pub fn uploadBytes(
 /// Adds one buffer to a session
 pub fn addBytes(session: *xet.Client.UploadSession, bytes: []const u8) !void {
     var source: std.Io.Reader = .fixed(bytes);
-    _ = try session.addFile(&source);
+    _ = try session.addReader(&source);
 }

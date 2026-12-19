@@ -287,8 +287,8 @@ pub const Session = struct {
         self.file_id = file_id;
     }
 
-    /// Streams a file from a reader and queues its plan for publication.
-    pub fn addFile(
+    /// Consume the reader from its current position to EOF and queue one file.
+    pub fn addReader(
         self: *Session,
         file_id: FileId,
         reader: *std.Io.Reader,
@@ -527,7 +527,7 @@ pub fn indexed(
 pub const File = struct {
     session: *Core,
     point: dedup.SessionIndex.Checkpoint,
-    /// Scratch borrowed only by this file for indexed reads.
+    /// Scratch borrowed only while reading this file.
     scratch: []u8 = &.{},
     /// Packs the file bytes
     publisher: storage.Publisher = undefined,
@@ -629,7 +629,7 @@ pub const File = struct {
     }
 
     fn readMisses(self: *File, io: std.Io, file: std.Io.File, at: u64, nodes: []const hashing.Node, len: usize) !void {
-        const buf = if (len <= self.scratch.len) self.scratch else try readBuffer(self.session);
+        const buf = try readBuffer(self, len);
         if (len > buf.len) return error.InvalidChunkSize;
         const compute = self.publisher.opts.compute orelse Compute{ .io = io };
         var batch: [storage.dedup_window]chunker.Chunk = undefined;
@@ -727,10 +727,21 @@ pub const File = struct {
     }
 };
 
-fn readBuffer(session: *Core) ![]u8 {
+fn readBuffer(file: *File, min: usize) ![]u8 {
+    if (file.scratch.len >= min) return file.scratch[0..@min(file.scratch.len, constants.target_xorb_size)];
+    const session = file.session;
     if (session.read_buffer.len == 0)
         session.read_buffer = try session.allocator.alloc(u8, constants.target_xorb_size);
     return session.read_buffer;
+}
+
+// A local upload reads exactly the advertised extent, even if the file grows.
+fn readFile(reader: *std.Io.File.Reader, buffer: []u8) !usize {
+    const left = (try reader.getSize()) - reader.logicalPos();
+    const dst = buffer[0..@min(left, buffer.len)];
+    const n = reader.interface.readSliceShort(dst) catch |err| return reader.err orelse err;
+    if (n != dst.len) return error.UnexpectedEndOfFile;
+    return n;
 }
 
 // Cut the next block while packing the previous one. Only the unfinished
@@ -744,7 +755,7 @@ const Block = struct {
     fn read(b: *Block, reader: *std.Io.File.Reader, tail: []const u8, compute: Compute) !void {
         @memcpy(b.buffer[0..tail.len], tail);
         const dst = b.buffer[tail.len..];
-        const n = reader.interface.readSliceShort(dst) catch |err| return reader.err orelse err;
+        const n = try readFile(reader, dst);
         b.tail = b.buffer[0 .. tail.len + n];
         b.chunks = if (n == dst.len) b.batch.collectMore(compute, b.tail) else &.{};
         for (b.chunks) |chunk| b.tail = b.tail[chunk.data.len..];
@@ -773,8 +784,7 @@ fn probeBlock(file: *File, chunks: []const chunker.Chunk) !?usize {
 pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !storage.PublishResult {
     const io = reader.io;
     const compute = file.publisher.opts.compute orelse Compute{ .io = io };
-    const buffer = try readBuffer(file.session);
-    if (buffer.len < 2 * constants.max_chunk_size) return finishReader(file, &reader.interface);
+    const buffer = try readBuffer(file, 2 * constants.max_chunk_size);
     const block = buffer.len / 2;
     var blocks = [2]Block{ .{ .buffer = buffer[0..block] }, .{ .buffer = buffer[block..][0..block] } };
     var slot: u1 = 0;
@@ -783,7 +793,7 @@ pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !sto
         // The shard can cover the rest. Use the full buffer for matching.
         try file.publisher.writePrepared(blocks[0].chunks);
         try file.write(blocks[0].tail);
-        return finishReader(file, &reader.interface);
+        return finishReader(file, reader);
     } else 0;
     while (blocks[slot].chunks.len != 0) {
         const cur = &blocks[slot];
@@ -799,7 +809,7 @@ pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !sto
     if (tail.len == block) {
         // Too many candidate cuts. Let the ordinary chunker resume here.
         try file.write(tail);
-        return finishReader(file, &reader.interface);
+        return finishReader(file, reader);
     }
     if (tail.len != 0) try file.publisher.writeLast(tail);
     return file.finish();
@@ -809,26 +819,25 @@ pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !sto
 pub fn finishPrefixed(file: *File, source: *std.Io.Reader, chunks: []const chunker.Chunk, tail: []const u8) !storage.PublishResult {
     if (chunks.len != 0) try file.publisher.writePrepared(chunks);
     if (tail.len != 0) try file.write(tail);
-    return finishReader(file, source);
-}
-
-fn finishReader(file: *File, source: *std.Io.Reader) !storage.PublishResult {
-    const self = file.session;
     const buffered = source.buffered();
     if (buffered.len != 0) {
         try file.write(buffered);
         source.toss(buffered.len);
     }
-    var first: [128 * 1024]u8 = undefined;
-    var buffer: []u8 = &first;
+    return finishReader(file, source);
+}
+
+pub fn finishReader(file: *File, source: anytype) !storage.PublishResult {
+    var first: [constants.max_chunk_size]u8 = undefined;
+    var buffer: []u8 = if (file.scratch.len >= first.len) try readBuffer(file, first.len) else &first;
     while (true) {
-        const n = try source.readSliceShort(buffer);
+        const n = if (@TypeOf(source) == *std.Io.Reader) try source.readSliceShort(buffer) else try readFile(source, buffer);
         if (n < buffer.len) {
             if (n != 0) try file.publisher.writeLast(buffer[0..n]);
             break;
         }
         try file.write(buffer);
-        buffer = try readBuffer(self);
+        buffer = try readBuffer(file, first.len);
     }
     return file.finish();
 }

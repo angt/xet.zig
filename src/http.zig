@@ -3,6 +3,7 @@
 const constants = @import("constants.zig");
 const std = @import("std");
 const Compute = @import("compute.zig");
+const Scan = @import("scan.zig");
 const metrics = @import("stats.zig");
 const budgets = @import("budget.zig");
 const module = @This();
@@ -234,7 +235,7 @@ pub const Client = struct {
         var session = try self.uploadSession(self.allocator, opts);
         defer session.deinit();
         session.retain_results = false;
-        const result = try session.addFile(reader);
+        const result = try session.addReader(reader);
         try session.finish();
         return result;
     }
@@ -1526,28 +1527,23 @@ pub const UploadSession = struct {
         return file.finish();
     }
 
-    /// Stream a large file from disk. With a previous ID, decline when
-    /// indexed reuse looks promising. On null, nothing has been queued
-    /// and addIndexed can reuse any plan fetched here.
-    pub fn tryStream(self: *UploadSession, source: std.Io.File, size: u64, previous: ?hashing.Hash) !?storage.PublishResult {
-        if (self.opts.strategy != null or size < constants.target_xorb_size) return null;
-        if (previous) |id| if (size <= constants.max_xorb_size or hashing.eql(id, hashing.zero)) return null;
+    /// Try streaming a stable replacement before scanning. Scratch is borrowed
+    /// until return. On null, addFile can reuse the plan with scanned nodes.
+    pub fn tryRewrite(self: *UploadSession, source: std.Io.File, size: u64, base: hashing.Hash, scratch: []u8) !?storage.PublishResult {
+        if (self.opts.strategy != null or size <= constants.max_xorb_size or hashing.eql(base, hashing.zero)) return null;
         const io = self.client.http_client.io;
         var file: UploadFile = undefined;
         try self.beginFile(&file);
         defer file.deinit();
-        const base = previous orelse {
-            var reader = source.reader(io, &.{});
-            return try uploading.finishRewrite(&file, &reader, false);
-        };
+        file.scratch = scratch;
         const n = constants.max_chunk_size;
         const buf = try self.core.allocator.alloc(u8, 2 * n);
         defer self.core.allocator.free(buf);
         const warm = self.core.index.global.coversFile(base);
-        var reader = source.reader(io, if (warm) buf else buf[0..n]);
+        var reader = std.Io.File.Reader.initSize(source, io, if (warm) buf else buf[0..n], size);
         var chunks = chunker.Chunker.init();
         defer chunks.deinit(self.core.allocator);
-        const head = reader.interface.peek(reader.interface.buffer.len) catch |err| return reader.err orelse err;
+        const head = reader.interface.peek(reader.interface.buffer.len) catch return reader.err orelse error.UnexpectedEndOfFile;
         const first = (try chunks.next(self.core.allocator, head, false)).chunk.?;
         if (try file.publisher.opts.dedup_source.?.query(&.{first.node()}) != null) return null;
         var missing = false;
@@ -1576,28 +1572,35 @@ pub const UploadSession = struct {
         return try uploading.finishRewrite(&file, &reader, missing and self.dedup_source == null);
     }
 
-    /// Adds a scanned file. On a deduplication miss a previous file ID lets
-    /// the client verify and reuse complete Xorbs from its reconstruction.
-    /// The nodes follow the same contract as File.writeIndexed.
-    pub fn addIndexed(self: *UploadSession, source: std.Io.File, nodes: []const hashing.Node, base: ?hashing.Hash) !storage.PublishResult {
-        return self.addIndexedWithBuffer(source, nodes, base, &.{});
-    }
+    pub const AddFileOptions = struct {
+        /// Extent to read with .none. Defaults to the current file size.
+        size: ?u64 = null,
+        /// Borrow a scan with matching chunk boundaries until this call returns.
+        data: Scan.Data = .none,
+        /// Previous file ID for indexed reuse with .nodes.
+        base: ?hashing.Hash = null,
+        /// Borrowed for this call. Keep separate from nodes. Unused with .chunks.
+        scratch: []u8 = &.{},
+    };
 
-    /// Like addIndexed, borrowing scratch for missing ranges until this call returns.
-    /// Larger reads use the session buffer. Keep scratch disjoint from nodes.
-    pub fn addIndexedWithBuffer(
-        self: *UploadSession,
-        source: std.Io.File,
-        nodes: []const hashing.Node,
-        base: ?hashing.Hash,
-        scratch: []u8,
-    ) !storage.PublishResult {
+    /// Read a stable, seekable file from offset zero. A retained scan
+    /// defines the extent and can avoid some or all disk reads.
+    pub fn addFile(self: *UploadSession, source: std.Io.File, opts: AddFileOptions) !storage.PublishResult {
+        if (opts.data == .chunks) return self.addChunks(opts.data.chunks);
+        const io = self.client.http_client.io;
         var file: UploadFile = undefined;
         try self.beginFile(&file);
         defer file.deinit();
-        file.scratch = scratch;
-        const io = self.client.http_client.io;
-        const id = base orelse hashing.zero;
+        file.scratch = opts.scratch;
+        if (opts.data == .none) {
+            var reader = std.Io.File.Reader.initSize(source, io, &.{}, opts.size);
+            if (self.opts.strategy == null and try reader.getSize() >= constants.target_xorb_size)
+                return uploading.finishRewrite(&file, &reader, false);
+            return uploading.finishReader(&file, &reader);
+        }
+
+        const nodes = opts.data.nodes;
+        const id = opts.base orelse hashing.zero;
         if (hashing.eql(id, hashing.zero)) {
             try file.writeIndexed(io, source, 0, nodes);
             return file.finish();
@@ -1643,8 +1646,8 @@ pub const UploadSession = struct {
         };
     }
 
-    /// Reads a complete file and queues its metadata for `flushBatch` or `finish`.
-    pub fn addFile(self: *UploadSession, source: *std.Io.Reader) !storage.PublishResult {
+    /// Consume the reader from its current position to EOF and queue one file.
+    pub fn addReader(self: *UploadSession, source: *std.Io.Reader) !storage.PublishResult {
         return self.addPrefixed(source, &.{}, &.{});
     }
 
@@ -3343,9 +3346,9 @@ test "indexed upload fetches the base only after a genuine gap" {
     const empty = try tmp.dir.createFile(io, "empty", .{ .read = true });
     defer empty.close(io);
     const base = hashing.data("base");
-    _ = try session.addIndexed(empty, nodes[0..1], base);
+    _ = try session.addFile(empty, .{ .data = .{ .nodes = nodes[0..1] }, .base = base });
     try std.testing.expectEqual(0, server.exchanges.items.len);
-    const result = try session.addIndexed(empty, &nodes, base);
+    const result = try session.addFile(empty, .{ .data = .{ .nodes = &nodes }, .base = base });
     try std.testing.expectEqual(try hashing.file(a, &nodes), result.file_hash);
     try server.finish();
     try std.testing.expectEqual(1, server.exchanges.items.len);
@@ -3395,7 +3398,7 @@ test "indexed upload publishes the verified tail after a prepend" {
     try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = data });
     const file = try tmp.dir.openFile(io, "data", .{});
     defer file.close(io);
-    const result = try session.addIndexed(file, nodes, try tree.fileHash());
+    const result = try session.addFile(file, .{ .data = .{ .nodes = nodes }, .base = try tree.fileHash() });
     try session.finish();
     try server.finish();
 
@@ -3449,14 +3452,14 @@ test "rewrite probing replaces a skipped plan and streams only after both alignm
     defer file.close(io);
     const base = hashing.data("base");
     try file.setLength(io, size - 1);
-    // The caller can skip addIndexed when the scan finds a known file.
+    // The caller can skip addFile when the scan finds a known file.
     for ([_]hashing.Hash{ hashing.data("skipped"), base }) |id| {
-        try std.testing.expect(try session.tryStream(file, size - 1, id) == null);
+        try std.testing.expect(try session.tryRewrite(file, size - 1, id, &.{}) == null);
         try std.testing.expectEqual(id, session.pending_base.?.file_hash.?);
         try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
     }
     try file.setLength(io, size);
-    const result = (try session.tryStream(file, size, base)).?;
+    const result = (try session.tryRewrite(file, size, base, &.{})).?;
     try session.finish();
     try server.finish();
     try std.testing.expectEqual(5, server.exchanges.items.len);
@@ -3471,7 +3474,7 @@ test "rewrite probing replaces a skipped plan and streams only after both alignm
     try std.testing.expectEqual(try expected.fileHash(), result.file_hash);
 }
 
-test "new files stream starting at the target Xorb size" {
+test "local uploads honor the requested extent and borrow scratch only for this file" {
     const support = @import("test_support");
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -3488,10 +3491,15 @@ test "new files stream starting at the target Xorb size" {
     defer file.close(io);
     const size = constants.target_xorb_size;
     try file.setLength(io, size - 1);
-    try std.testing.expect(try session.tryStream(file, size - 1, null) == null);
+    const scratch = try a.alloc(u8, size);
+    defer a.free(scratch);
+    const opts: UploadSession.AddFileOptions = .{ .size = size, .scratch = scratch };
+    try std.testing.expectError(error.UnexpectedEndOfFile, session.addFile(file, opts));
     try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
-    try file.setLength(io, size);
-    const result = (try session.tryStream(file, size, null)).?;
+    try file.writePositionalAll(io, "extra", size);
+    const result = try session.addFile(file, opts);
+    try std.testing.expectEqual(0, session.core.read_buffer.len);
+    @memset(scratch, 0xab);
     try session.finish();
     try server.finish();
     const requests = server.exchanges.items;
@@ -3539,10 +3547,10 @@ test "rewrites publish the full SHA-256 with a warm shard or a missing plan" {
         if (warm) {
             try std.testing.expect(try session.core.index.addGlobalOwned(try a.dupe(u8, old.shard_bytes), 0));
             // Both a first-chunk hit and a shifted second-chunk hit keep the scan.
-            try std.testing.expect(try session.tryStream(file, data.len, old.file_hash) == null);
+            try std.testing.expect(try session.tryRewrite(file, data.len, old.file_hash, &.{}) == null);
             data[0] = 1;
             try file.writePositionalAll(io, data[0..1], 0);
-            try std.testing.expect(try session.tryStream(file, data.len, old.file_hash) == null);
+            try std.testing.expect(try session.tryRewrite(file, data.len, old.file_hash, &.{}) == null);
             try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
         }
         std.mem.writeInt(u16, data[0..2], 1160, .little);
@@ -3551,7 +3559,10 @@ test "rewrites publish the full SHA-256 with a warm shard or a missing plan" {
         var rng = std.Random.DefaultPrng.init(42);
         rng.random().bytes(data[n..][0..n]);
         try file.writePositionalAll(io, data[0 .. 2 * n], 0);
-        const result = try session.tryStream(file, data.len, old.file_hash) orelse return error.TestExpectedRewrite;
+        const scratch = try a.alloc(u8, 2 * n + 1);
+        defer a.free(scratch);
+        const result = try session.tryRewrite(file, data.len, old.file_hash, scratch) orelse return error.TestExpectedRewrite;
+        try std.testing.expectEqual(0, session.core.read_buffer.len);
         try session.finish();
         try server.finish();
         const requests = server.exchanges.items;
@@ -3618,7 +3629,7 @@ fn sampledRewrite(hit: bool) !void {
     try file.writePositionalAll(io, &.{1}, 0);
     // Two zero chunks precede the sampled chunk in the first block.
     try file.writePositionalAll(io, data, 2 * n);
-    const result = (try session.tryStream(file, size, old.file_hash)).?;
+    const result = (try session.tryRewrite(file, size, old.file_hash, &.{})).?;
     try session.finish();
     try server.finish();
     const requests = server.exchanges.items;
@@ -3665,7 +3676,7 @@ test "a prepared prefix resumes at its unfinished chunk and can discard result h
         .{ .data = "", .hash = hashing.zero },
     }, &.{}));
     try std.testing.expect(session.core.state == .open);
-    const prefix = try @import("scan.zig").prefix(a, .{ .io = io }, data[0..boundary], false);
+    const prefix = try Scan.prefix(a, .{ .io = io }, data[0..boundary], false);
     defer a.free(prefix.chunks);
     try std.testing.expectEqual(1, prefix.chunks.len);
     try std.testing.expectEqualSlices(u8, data[cut..boundary], prefix.tail);
@@ -3708,22 +3719,22 @@ test "indexed scratch is borrowed for one file and never replaces session storag
     const nodes = [_]hashing.Node{.{ .hash = hashing.data("abc"), .size = 3 }};
     var scratch: [3]u8 = undefined;
     try file.writePositionalAll(io, "xyz", 0);
-    try std.testing.expectError(error.HashMismatch, session.addIndexedWithBuffer(file, &nodes, null, &scratch));
+    try std.testing.expectError(error.HashMismatch, session.addFile(file, .{ .data = .{ .nodes = &nodes }, .scratch = &scratch }));
     try std.testing.expectEqualStrings("xyz", &scratch);
     try std.testing.expect(session.core.state == .open);
     try file.writePositionalAll(io, "abc", 0);
-    const result = try session.addIndexedWithBuffer(file, &nodes, null, &scratch);
+    const result = try session.addFile(file, .{ .data = .{ .nodes = &nodes }, .scratch = &scratch });
     try std.testing.expectEqualStrings("abc", &scratch);
     try std.testing.expectEqual(0, session.core.read_buffer.len);
     @memset(&scratch, 0);
     const other = [_]hashing.Node{.{ .hash = hashing.data("xyz"), .size = 3 }};
     try file.writePositionalAll(io, "xyz", 0);
-    _ = try session.addIndexedWithBuffer(file, &other, null, scratch[0..1]);
+    _ = try session.addFile(file, .{ .data = .{ .nodes = &other }, .scratch = scratch[0..1] });
     try std.testing.expect(session.core.read_buffer.len >= 3);
     const owned = session.core.read_buffer;
     try file.writePositionalAll(io, "uvw", 0);
     const last = [_]hashing.Node{.{ .hash = hashing.data("uvw"), .size = 3 }};
-    _ = try session.addIndexedWithBuffer(file, &last, null, &scratch);
+    _ = try session.addFile(file, .{ .data = .{ .nodes = &last }, .scratch = &scratch });
     try std.testing.expectEqualStrings("uvw", &scratch);
     try std.testing.expectEqual(owned.ptr, session.core.read_buffer.ptr);
     try std.testing.expectEqual(0, session.results().len);

@@ -104,7 +104,7 @@ test "concurrent upload bounds Xorbs and publishes after the writes" {
     try std.testing.expectEqual(1, sink.shards);
 
     var reader = std.Io.Reader.fixed("abcdefgh");
-    const second = try upload.addFile(1, &reader, opts);
+    const second = try upload.addReader(1, &reader, opts);
     try std.testing.expectEqual(first.file_hash, second.file_hash);
     try upload.finish();
     try std.testing.expectEqual(2, sink.shards);
@@ -2722,7 +2722,7 @@ test "manifest runs share chunk metadata between scheduled upload and download" 
     var rng = std.Random.DefaultPrng.init(772);
     rng.random().bytes(&data);
     var reader: std.Io.Reader = .fixed(&data);
-    const original = try first.addFile(1, &reader, .{ .max_xorb_chunks = 1 });
+    const original = try first.addReader(1, &reader, .{ .max_xorb_chunks = 1 });
     try uploadAll(&first, &objects);
     try first.finish();
     const count = objects.count(.xorb);

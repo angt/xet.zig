@@ -36,9 +36,11 @@ pub const Options = struct {
     strategy: ?chunker.Strategy = null,
 };
 
+pub const Data = union(enum) { none, chunks: []const chunker.Chunk, nodes: []const hash.Node };
+
 pub const Result = struct {
     id: hash.Hash,
-    data: union(enum) { none, chunks: []const chunker.Chunk, nodes: []const hash.Node },
+    data: Data,
 };
 
 /// Scan exactly size bytes from offset zero without moving the file cursor.

@@ -470,7 +470,7 @@ fn checkProbes(probes: xet.Client.Probes, sampled: []const u8, expected: []const
 
     for ([_][]const u8{ "", "AAA", "BBB", sampled, "AAA", sampled }) |input| {
         var reader = std.Io.Reader.fixed(input);
-        _ = try session.addFile(&reader);
+        _ = try session.addReader(&reader);
     }
     try session.finish();
     try server.finish();

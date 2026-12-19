@@ -130,14 +130,12 @@ const result = try scan.file(io, file, size, buffer, .{
 });
 if (xet.hash.eql(result.id, previous_id)) return;
 
-switch (result.data) {
-    .chunks => |chunks| _ = try session.addChunks(chunks),
-    .nodes => |nodes| _ = try session.addIndexedWithBuffer(file, nodes, previous_id, buffer),
-    .none => {
-        var reader = file.reader(io, &.{});
-        _ = try session.addFile(&reader.interface);
-    },
-}
+_ = try session.addFile(file, .{
+    .size = size,
+    .data = result.data,
+    .base = previous_id,
+    .scratch = buffer,
+});
 ```
 
 With `.{}` options, only the file ID is computed. A node limit caps the
@@ -177,16 +175,23 @@ var session = try client.uploadSession(gpa, .{
 });
 defer session.deinit();
 
-for (readers) |reader| _ = try session.addFile(reader);
+for (files) |file| _ = try session.addFile(file, .{});
 try session.finish();
 
 for (session.results()) |file|
     std.debug.print("{s}\n", .{xet.hash.toHex(file.file_hash)});
 ```
 
-- `addFile` reads a stream. `addBytes` accepts a complete slice.
-  `addChunks` accepts trusted chunks with matching hashes and
-  boundaries.
+- `addFile(file, .{})` reads a stable, seekable `std.Io.File` from
+  offset zero. Pass `.size` for an exact byte count or use a retained
+  [scan](#scan-a-local-file). Lend `.scratch` for the duration of the
+  call or let the session allocate a buffer.
+
+- `addReader(reader)` consumes a `*std.Io.Reader` from its current
+  position to EOF. Use it for pipes, network streams and file slices.
+
+- `addBytes` accepts a complete slice. `addChunks` accepts trusted
+  chunks with matching hashes and boundaries.
 
 - If you already scanned a prefix, call `session.addPrefixed(reader,
   chunks, tail)`. Pass the complete chunks and the unfinished bytes that
@@ -604,27 +609,18 @@ verified file hit. For offline scans, use `xet.chunker.Chunker` or
 `xet.chunker.Iterator`. A normal HTTP reconstruction does not include
 expected chunk hashes.
 
-Before scanning a large replacement, you can call `try
-session.tryStream(source_file, size, previous_id)`. Pass `null` as the
-previous ID for a new file. Supply a stable file and its current size. A
-result means the file was queued. On `null`, scan it and call
-`addIndexed` as usual. The session keeps at most one old plan for that
-call. Boundary checks only guide this choice. If the first chunk misses
-and the old plan is unavailable, the upload can still stream. The stream
-hashes the bytes it packs and uses normal chunk deduplication.
+For a large replacement, call `try session.tryRewrite(file, size,
+previous_id, scratch)` before scanning if you can upload immediately.
+Pass `&.{}` for session-managed scratch. A result means the file was
+queued. On `null`, scan the file and pass `.data = result.data` to
+`addFile`. The session keeps at most one old plan for that call.
 
-For a scanned file, pass its ordered chunk nodes to the HTTP session.
-The last argument is the previous file ID at this destination, or
-`null`.
-
-```zig
-const result = try session.addIndexed(source_file, nodes, previous_id);
-```
-
-To reuse a scan buffer, call `session.addIndexedWithBuffer(source_file,
-nodes, previous_id, scratch)`. Keep the mutable scratch slice separate
-from the nodes. Reads that fit use it until the call returns. Larger
-reads use the session's own buffer.
+With scanned data, `.chunks` supplies the complete trusted file in
+memory and `.nodes` reads only missing chunks. Use matching chunk
+boundaries and hashes. The scan determines the size in both cases. Only
+`.nodes` uses `.base`, the previous file ID at this destination. Keep
+scratch separate from nodes. It may overlap borrowed chunks, which need
+no scratch. With `.none`, Xet reads the file normally.
 
 If the first chunk lookup misses, the client can ask the CAS for the
 previous reconstruction. It compares complete Xorbs against local chunks
@@ -693,7 +689,7 @@ var upload = try xet.Upload.initConcurrent(gpa, io, destination, .{
 });
 defer upload.deinit();
 
-for (readers, 0..) |reader, i| _ = try upload.addFile(i, reader, .{});
+for (readers, 0..) |reader, i| _ = try upload.addReader(i, reader, .{});
 try upload.finish();
 ```
 
@@ -850,7 +846,7 @@ writer.budget = &budget;
 
 var upload = try writer.uploadSession(gpa, .{});
 defer upload.deinit();
-_ = try upload.addFile(source);
+_ = try upload.addReader(source);
 try reader.downloadManyConcurrent(outputs, null);
 for (outputs) |out| try out.writer.flush();
 try upload.finish();
