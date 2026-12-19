@@ -361,7 +361,7 @@ pub const Session = struct {
         try self.core.checkOpen();
         if (self.operation_failed.load(.acquire)) return error.OperationFailed;
         if (self.core.packing.writer.count() != 0) {
-            _ = self.core.packing.writer.installOperationListener(.{ .context = self, .callback = enqueueFinal });
+            self.core.packing.writer.op_listener = .{ .context = self, .callback = enqueueFinal };
             try self.core.packing.seal();
         }
         self.core.state = .closed;
@@ -944,7 +944,7 @@ test "indexed writes only read gaps and reject changed source bytes" {
     defer file.deinit();
     try file.writeIndexed(io, data, 2, &nodes);
     try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
-    const checks = session.core.packing.batch.plans.items[0].file.verification;
+    const checks = session.core.packing.batch.plans.keys()[0].file.verification;
     try std.testing.expectEqual(nodes.len, checks.len);
     for (checks, nodes) |check, node| try std.testing.expectEqual(hashing.verificationNodes(&.{node}), check);
     try session.finish();
@@ -992,7 +992,7 @@ test "indexed gaps query each miss once and respect newly closed Xorbs" {
     try std.testing.expectEqual(1, counter.reads);
     try std.testing.expectEqual(3, counter.queries);
     try std.testing.expectEqual(try hashing.file(a, &nodes), (try file.finish()).file_hash);
-    const checks = session.core.packing.batch.plans.items[0].file.verification;
+    const checks = session.core.packing.batch.plans.keys()[0].file.verification;
     try std.testing.expectEqual(2, checks.len);
     for (checks) |check| try std.testing.expectEqual(hashing.verificationNodes(nodes[0..3]), check);
     try session.finish();

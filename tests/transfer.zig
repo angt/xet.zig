@@ -190,7 +190,7 @@ test "flushBatch drains dependencies, drops plans and reuses chunks across batch
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
     try uploadAll(&session, &destination);
     try session.flushBatch();
-    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.capacity);
+    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.capacity());
     try std.testing.expectEqual(@as(usize, 0), session.core.packing.writer.xorbs.capacity);
     try session.flushBatch();
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
@@ -285,7 +285,7 @@ test "upload operations own deferred payloads and deduplicate multiple files" {
     try session.finish();
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
-    try std.testing.expectEqual(@as(usize, 3), session.core.packing.batch.plans.items.len);
+    try std.testing.expectEqual(@as(usize, 2), session.core.packing.batch.plans.count());
 
     const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
     const reader = try xet.shard.Reader.init(shard_bytes);
@@ -294,7 +294,7 @@ test "upload operations own deferred payloads and deduplicate multiple files" {
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[1].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
     );
     defer manifest.deinit(allocator);
     const reconstructed = try xet.recon.reconstruct(allocator, &manifest.plan, opener.opener());
@@ -326,12 +326,12 @@ test "small files pack into one xorb and reconstruct independently" {
     try session.finish();
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
-    try std.testing.expectEqual(inputs.len, session.core.packing.batch.plans.items.len);
+    try std.testing.expectEqual(inputs.len, session.core.packing.batch.plans.count());
 
     const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
     const reader = try xet.shard.Reader.init(shard_bytes);
     var shared: ?xet.Hash = null;
-    for (inputs, session.core.packing.batch.plans.items, 0..) |input, plan, index| {
+    for (inputs, session.core.packing.batch.plans.keys(), 0..) |input, plan, index| {
         const file = (try reader.findFile(plan.file.hash)).?;
         const segment = try file.segment(0);
         try std.testing.expectEqual(@as(u32, @intCast(index)), segment.chunk_index_start);
@@ -400,7 +400,7 @@ test "the final Xorb uses the operation queue instead of the session destination
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[0].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
     );
     defer manifest.deinit(allocator);
     const output = try xet.recon.reconstruct(allocator, &manifest.plan, opener.opener());
@@ -429,7 +429,7 @@ test "close ends the input stream and rejects later files" {
     try session.finish();
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
-    try std.testing.expectEqual(@as(usize, 1), session.core.packing.batch.plans.items.len);
+    try std.testing.expectEqual(@as(usize, 1), session.core.packing.batch.plans.count());
 }
 
 test "close queues nothing after a worker reports failure" {
@@ -494,7 +494,7 @@ test "many small files route every Xorb through the caller's worker" {
     try std.testing.expectEqual(@as(usize, 0), destination.xorbs);
     try std.testing.expectEqual(@as(usize, 1), worker.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.shards.count(.shard));
-    try std.testing.expectEqual(@as(usize, count), session.core.packing.batch.plans.items.len);
+    try std.testing.expectEqual(@as(usize, count), session.core.packing.batch.plans.count());
 
     const shard_bytes = destination.shards.objects.items[0].data;
     var opener = StoreOpener{ .store = &worker };
@@ -503,7 +503,7 @@ test "many small files route every Xorb through the caller's worker" {
         var manifest = try xet.recon.planFromShard(
             allocator,
             shard_bytes,
-            session.core.packing.batch.plans.items[i].file.hash,
+            session.core.packing.batch.plans.keys()[i].file.hash,
         );
         defer manifest.deinit(allocator);
         const output = try xet.recon.reconstruct(allocator, &manifest.plan, opener.opener());
@@ -544,7 +544,7 @@ test "deinitializing a finished file keeps the next file's upload listener" {
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[1].file.hash,
+        session.core.packing.batch.plans.keys()[1].file.hash,
     );
     defer manifest.deinit(allocator);
     const output = try xet.recon.reconstruct(allocator, &manifest.plan, opener.opener());
@@ -621,20 +621,20 @@ test "upload supports fixed chunks and canonical defaults simultaneously" {
     try session.close();
     try session.finish();
     try std.testing.expect(!xet.hash.eql(
-        session.core.packing.batch.plans.items[0].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
         expected_hash,
     ));
     try std.testing.expect(xet.hash.eql(
-        session.core.packing.batch.plans.items[1].file.hash,
+        session.core.packing.batch.plans.keys()[1].file.hash,
         expected_hash,
     ));
     try std.testing.expectEqual(
         @as(u32, 1),
-        session.core.packing.batch.plans.items[1].file.segments[0].chunk_index_start,
+        session.core.packing.batch.plans.keys()[1].file.segments[0].chunk_index_start,
     );
     try std.testing.expectEqual(
         @as(u32, 4),
-        session.core.packing.batch.plans.items[1].file.segments[0].chunk_index_end,
+        session.core.packing.batch.plans.keys()[1].file.segments[0].chunk_index_end,
     );
     var package = try xet.store.pack(
         allocator,
@@ -830,7 +830,7 @@ test "upload rejects external dedup matches whose sizes disagree with input" {
         session.addBytes(1, "A", .{ .compression = .none }),
     );
     try std.testing.expectEqual(@as(usize, 0), session.pending());
-    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.count());
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
 }
 
@@ -871,14 +871,14 @@ test "upload references a duplicate xorb instead of silently dropping it" {
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
     try std.testing.expectEqual(
         @as(usize, 2),
-        session.core.packing.batch.plans.items[0].file.segments.len,
+        session.core.packing.batch.plans.keys()[0].file.segments.len,
     );
 
     const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[0].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
     );
     defer manifest.deinit(allocator);
     var opener = StoreOpener{ .store = &destination };
@@ -915,7 +915,7 @@ test "duplicate files reference the open xorb instead of closing it" {
 
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
-    for (session.core.packing.batch.plans.items) |plan| {
+    for (session.core.packing.batch.plans.keys()) |plan| {
         for (plan.file.segments) |segment|
             try std.testing.expect(!xet.hash.eql(segment.xorb_hash, xet.hash.zero));
     }
@@ -927,7 +927,7 @@ test "duplicate files reference the open xorb instead of closing it" {
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[0].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
     );
     defer manifest.deinit(allocator);
     const output = try xet.recon.reconstruct(allocator, &manifest.plan, opener.opener());
@@ -954,7 +954,7 @@ test "a file references chunks the open xorb already holds" {
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
     const reader = try xet.shard.Reader.init(shard_bytes);
-    const file = (try reader.findFile(session.core.packing.batch.plans.items[1].file.hash)).?;
+    const file = (try reader.findFile(session.core.packing.batch.plans.keys()[1].file.hash)).?;
     try std.testing.expectEqual(@as(u32, 2), file.count);
     const repeated = try file.segment(0);
     const fresh = try file.segment(1);
@@ -968,7 +968,7 @@ test "a file references chunks the open xorb already holds" {
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[1].file.hash,
+        session.core.packing.batch.plans.keys()[1].file.hash,
     );
     defer manifest.deinit(allocator);
     manifest.plan.file_hash = null;
@@ -995,7 +995,7 @@ test "a repeated chunk keeps file order around a new chunk" {
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
     const reader = try xet.shard.Reader.init(shard_bytes);
-    const file = (try reader.findFile(session.core.packing.batch.plans.items[1].file.hash)).?;
+    const file = (try reader.findFile(session.core.packing.batch.plans.keys()[1].file.hash)).?;
     try std.testing.expectEqual(@as(u32, 3), file.count);
     const first = try file.segment(0);
     const middle = try file.segment(1);
@@ -1013,7 +1013,7 @@ test "a repeated chunk keeps file order around a new chunk" {
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[1].file.hash,
+        session.core.packing.batch.plans.keys()[1].file.hash,
     );
     defer manifest.deinit(allocator);
     manifest.plan.file_hash = null;
@@ -1039,7 +1039,7 @@ test "a repeat splits segments inside one file" {
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
     const reader = try xet.shard.Reader.init(shard_bytes);
-    const file = (try reader.findFile(session.core.packing.batch.plans.items[0].file.hash)).?;
+    const file = (try reader.findFile(session.core.packing.batch.plans.keys()[0].file.hash)).?;
     const first = try file.segment(0);
     const second = try file.segment(1);
     const third = try file.segment(2);
@@ -1053,7 +1053,7 @@ test "a repeat splits segments inside one file" {
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[0].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
     );
     defer manifest.deinit(allocator);
     manifest.plan.file_hash = null;
@@ -1147,7 +1147,7 @@ test "upload keeps the active file guard through plan finalization" {
     try uploadAll(&session, &destination);
     try session.close();
     try session.finish();
-    try std.testing.expectEqual(@as(usize, 1), session.core.packing.batch.plans.items.len);
+    try std.testing.expectEqual(@as(usize, 1), session.core.packing.batch.plans.count());
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
 }
 
@@ -1324,7 +1324,7 @@ test "a session cannot roll the writer back under the active file" {
     var manifest = try xet.recon.planFromShard(
         allocator,
         shard_bytes,
-        session.core.packing.batch.plans.items[0].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
     );
     defer manifest.deinit(allocator);
     var opener = StoreOpener{ .store = &destination };
@@ -1379,7 +1379,7 @@ test "a file aborted by its final boundary callback never reaches the shard" {
     try uploadAll(&session, &destination);
     try session.close();
     try session.finish();
-    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.items.len);
+    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.count());
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
 }
 
@@ -1412,7 +1412,7 @@ test "the append window keeps a finished file's chunks until the plan is accepte
     try reconstructUploaded(
         allocator,
         &destination,
-        session.core.packing.batch.plans.items[0].file.hash,
+        session.core.packing.batch.plans.keys()[0].file.hash,
         "a",
         fixed.strategy(),
     );
@@ -1443,7 +1443,7 @@ fn reconstructUploaded(
 
 /// Leaves the batch no spare capacity, so the next append must allocate
 fn exhaustBatch(session: *xet.upload.Session, allocator: std.mem.Allocator) void {
-    session.core.packing.batch.plans.shrinkAndFree(allocator, session.core.packing.batch.plans.items.len);
+    session.core.packing.batch.plans.shrinkAndFree(allocator, session.core.packing.batch.plans.count());
     session.core.packing.batch.waiting.shrinkAndFree(allocator, session.core.packing.batch.waiting.items.len);
 }
 
@@ -1501,10 +1501,10 @@ test "retrying a failed file finish publishes every Xorb the shard names" {
             try uploadAll(&session, &destination);
             try session.close();
             try session.finish();
-            try std.testing.expectEqual(@as(usize, 2), session.core.packing.batch.plans.items.len);
+            try std.testing.expectEqual(@as(usize, 2), session.core.packing.batch.plans.count());
 
             const expected = [_][]const u8{ first, retried };
-            for (session.core.packing.batch.plans.items, expected) |plan, input|
+            for (session.core.packing.batch.plans.keys(), expected) |plan, input|
                 try reconstructUploaded(
                     allocator,
                     &destination,
@@ -1550,13 +1550,13 @@ test "upload abandons a file that flushed a shared Xorb mid-write" {
         try session.finish();
         try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
         try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
-        try std.testing.expectEqual(@as(usize, 1), session.core.packing.batch.plans.items.len);
+        try std.testing.expectEqual(@as(usize, 1), session.core.packing.batch.plans.count());
 
         const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
         var manifest = try xet.recon.planFromShard(
             allocator,
             shard_bytes,
-            session.core.packing.batch.plans.items[0].file.hash,
+            session.core.packing.batch.plans.keys()[0].file.hash,
         );
         defer manifest.deinit(allocator);
         var opener = StoreOpener{ .store = &destination };
@@ -1634,7 +1634,7 @@ fn runCommittedFlushFailure(offset: ?usize) !usize {
             return allocations;
         };
 
-        const plans = session.core.packing.batch.plans.items;
+        const plans = session.core.packing.batch.plans.keys();
         try std.testing.expect(plans.len != 0 and plans.len <= inputs.len);
         const shard_bytes = destination.objects.items[destination.objects.items.len - 1].data;
         const reader = try xet.shard.Reader.init(shard_bytes);

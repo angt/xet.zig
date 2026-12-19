@@ -137,8 +137,6 @@ pub const XorbWriter = struct {
     destination: Store,
     /// Observer of every storage step
     op_listener: ?OperationListener = null,
-    /// Generation of the installed listener, so a stale file cannot clear a newer one
-    op_listener_gen: u64 = 0,
     /// Called with every Xorb this writer closes
     new_xorb_listener: ?NewXorbListener = null,
     /// Called after a flush resolves the open Xorb's hash
@@ -159,10 +157,8 @@ pub const XorbWriter = struct {
     lost: bool = false,
     /// Metadata count that survives abandonment because committed files need it
     retained: usize = 0,
-    /// Only the latest generation can hold the open Xorb.
+    /// Only one file may extend the open Xorb at a time
     claimed: bool = false,
-    /// Generation counter for publisher claims
-    publisher_gen: u64 = 0,
     /// True while an aborting file still owns the writer
     discarding: bool = false,
 
@@ -231,11 +227,9 @@ pub const XorbWriter = struct {
         self.advanceFloor();
     }
 
-    /// Commits the file's chunks as the new rollback point and releases the
-    /// publisher's claim.
-    fn acceptPlan(self: *XorbWriter, gen: u64) void {
-        if (!self.claimed or self.publisher_gen != gen) return;
-        self.advanceFloor();
+    fn release(self: *XorbWriter) void {
+        std.debug.assert(self.claimed);
+        self.op_listener = null;
         self.claimed = false;
     }
 
@@ -257,13 +251,6 @@ pub const XorbWriter = struct {
     pub fn discardBuffered(self: *XorbWriter) !void {
         try self.requireIdle();
         self.rollbackWith(true);
-    }
-
-    /// Rolls back the active publisher and releases its claim.
-    fn rollbackOwned(self: *XorbWriter, gen: u64, keep_stored: bool) void {
-        if (self.publisher_gen != gen) return;
-        self.claimed = false;
-        self.rollbackWith(keep_stored);
     }
 
     fn rollbackWith(self: *XorbWriter, keep_stored: bool) void {
@@ -385,45 +372,6 @@ pub const XorbWriter = struct {
         if (self.flush_listener) |listener| try listener.callback(listener.context, object.hash);
         return object.hash;
     }
-
-    /// Installs an observer and returns the token that removes it
-    pub fn installOperationListener(self: *XorbWriter, listener: ?OperationListener) u64 {
-        self.op_listener_gen +%= 1;
-        self.op_listener = listener;
-        return self.op_listener_gen;
-    }
-
-    /// Removes the observer installed under `gen`.
-    /// A stale file cannot disconnect the listener a newer file installed.
-    pub fn releaseOperationListener(self: *XorbWriter, gen: u64) void {
-        if (self.op_listener_gen != gen) return;
-        self.op_listener = null;
-    }
-
-    /// Interleaved publishers would describe overlapping ranges of one Xorb.
-    /// The checkpoint keeps an abandoned file from reaching past its start.
-    fn claimPublisher(self: *XorbWriter) !u64 {
-        try self.requireIdle();
-        self.publisher_gen +%= 1;
-        self.claimed = true;
-        self.advanceFloor();
-        return self.publisher_gen;
-    }
-
-    /// A stale token cannot release a newer publisher's claim.
-    fn releasePublisher(self: *XorbWriter, gen: u64) void {
-        if (self.publisher_gen == gen) self.claimed = false;
-    }
-
-    /// Hands over the stored Xorb metadata and returns the list.
-    /// Returns `error.ActivePublisher` while a file owns the Xorb.
-    pub fn takeXorbs(self: *XorbWriter) ![]shard.Xorb {
-        try self.requireIdle();
-        const owned = try self.xorbs.toOwnedSlice(self.allocator);
-        self.retained = 0;
-        self.stored.clearRetainingCapacity();
-        return owned;
-    }
 };
 
 /// Limits, compression and listeners for one file publisher
@@ -446,15 +394,10 @@ pub const PublisherOptions = struct {
     strategy: ?chunker.Strategy = null,
     /// Finder of chunks an earlier upload already stored
     dedup_source: ?DedupSource = null,
-    /// Called with every Xorb the publisher closes
-    new_xorb_listener: ?NewXorbListener = null,
     /// Observer of every storage step
     operation_listener: ?OperationListener = null,
-    /// Writer shared across publishers instead of one Xorb per file
-    xorb_writer: ?*XorbWriter = null,
 
-    /// Copies packing options without installing a writer, callbacks or a compute
-    /// runtime.
+    /// Copies packing options without callbacks or a compute runtime.
     pub fn fromPack(opts: PackOptions) PublisherOptions {
         return .{
             .chunks = opts.chunks,
@@ -684,25 +627,12 @@ pub const Plan = struct {
     file: shard.File = .{ .hash = hashing.zero, .segments = &.{} },
     /// Single-segment records held in the batch pool
     pooled: bool = false,
-    /// Xorb metadata this file created
-    new_xorbs: []shard.Xorb = &.{},
     /// File size in bytes
     size: u64 = 0,
 
-    /// Wraps a file record and the Xorbs it created
-    pub fn fromFile(file: shard.File, new_xorbs: []shard.Xorb, size: u64) Plan {
-        return .{
-            .file = file,
-            .new_xorbs = new_xorbs,
-            .size = size,
-        };
-    }
-
-    /// Releases the file record and the new Xorb metadata
+    /// Releases the file record unless the batch owns its storage
     pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
         if (!self.pooled) self.file.deinit(allocator);
-        for (self.new_xorbs) |object| object.deinit(allocator);
-        allocator.free(self.new_xorbs);
         self.* = undefined;
     }
 
@@ -713,35 +643,32 @@ pub const Plan = struct {
             .xorb_count = self.file.segments.len,
         };
     }
-
-    /// Publishes the plan and returns what it reports.
-    /// Consumes the plan metadata, even on failure.
-    pub fn publish(self: *Plan, allocator: std.mem.Allocator, destination: Store) !PublishResult {
-        const info = self.result();
-        defer self.deinit(allocator);
-        var batch = BatchPublisher.init(allocator, destination);
-        defer batch.deinit();
-        try batch.append(self);
-        try batch.finish();
-        return info;
-    }
 };
 
-/// Collects file and new Xorb metadata before one publish.
-/// Xorb payloads are stored separately by the writer.
+/// Collects file records for publication with the writer's Xorb metadata.
 pub const BatchPublisher = struct {
     /// Allocator for the collected plans
     allocator: std.mem.Allocator,
     /// Receives the shards
     destination: Store,
-    /// Plans added to this batch
-    plans: std.ArrayList(Plan) = .empty,
+    /// The first plan for each file hash, in insertion order.
+    plans: std.array_hash_map.Custom(Plan, void, FileContext, false) = .empty,
     /// Segments that still await the hash of an open Xorb
     waiting: std.ArrayList(*shard.Segment) = .empty,
     /// Writer that owns the segments in `waiting`
     waiting_writer: ?*const XorbWriter = null,
     /// True once the batch has been published
     finished: bool = false,
+
+    const FileContext = struct {
+        pub fn hash(_: @This(), plan: Plan) u32 {
+            return @truncate(hashing.truncated(plan.file.hash));
+        }
+
+        pub fn eql(_: @This(), a: Plan, b: Plan, _: usize) bool {
+            return hashing.eql(a.file.hash, b.file.hash);
+        }
+    };
 
     /// Creates an empty batch
     pub fn init(allocator: std.mem.Allocator, destination: Store) BatchPublisher {
@@ -750,7 +677,7 @@ pub const BatchPublisher = struct {
 
     /// Releases every collected plan
     pub fn deinit(self: *BatchPublisher) void {
-        for (self.plans.items) |*plan| plan.deinit(self.allocator);
+        for (self.plans.keys()) |*plan| plan.deinit(self.allocator);
         self.plans.deinit(self.allocator);
         self.waiting.deinit(self.allocator);
         self.* = undefined;
@@ -767,16 +694,17 @@ pub const BatchPublisher = struct {
         }
         if (count != 0 and self.waiting.items.len != 0 and self.waiting_writer != plan.origin)
             return error.WrongWriter;
-        try self.plans.ensureUnusedCapacity(self.allocator, 1);
-        if (count != 0) {
-            try self.waiting.ensureUnusedCapacity(self.allocator, count);
+        try self.waiting.ensureUnusedCapacity(self.allocator, count);
+        const entry = try self.plans.getOrPut(self.allocator, plan.*);
+        if (entry.found_existing) {
+            plan.deinit(self.allocator);
+        } else if (count != 0) {
             self.waiting_writer = plan.origin;
             for (@constCast(plan.file.segments)) |*segment| {
                 if (hashing.eql(segment.xorb_hash, hashing.zero))
                     self.waiting.appendAssumeCapacity(segment);
             }
         }
-        self.plans.appendAssumeCapacity(plan.*);
         plan.* = .{};
     }
 
@@ -792,45 +720,31 @@ pub const BatchPublisher = struct {
         self.waiting_writer = null;
     }
 
-    /// Publishes everything appended so far
-    pub fn finish(self: *BatchPublisher) !void {
-        return self.finishWith(&.{});
-    }
-
-    /// Publishes the batch together with borrowed Xorb metadata.
-    /// Returns `error.XorbLeftOpen` while a segment still awaits its open Xorb.
-    pub fn finishWith(self: *BatchPublisher, extra_xorbs: []const shard.Xorb) !void {
+    /// Publishes the batch with borrowed Xorb metadata once all segments are resolved.
+    pub fn finish(self: *BatchPublisher, xorbs: []const shard.Xorb) !void {
         if (self.finished) return error.AlreadyFinished;
         if (self.waiting.items.len != 0) return error.XorbLeftOpen;
         self.finished = true;
 
-        var files: std.ArrayList(shard.File) = .empty;
-        defer files.deinit(self.allocator);
-        var new_xorbs: std.ArrayList(*const shard.Xorb) = .empty;
-        defer new_xorbs.deinit(self.allocator);
-        var raw_size: u64 = 0;
-        {
-            var hashes: hashing.Map(void) = .empty;
-            defer hashes.deinit(self.allocator);
-            for (self.plans.items) |plan| {
-                for (plan.new_xorbs) |*object| try new_xorbs.append(self.allocator, object);
-                const entry = try hashes.getOrPut(self.allocator, plan.file.hash);
-                if (entry.found_existing) continue;
-                try files.append(self.allocator, plan.file);
-                raw_size = std.math.add(u64, raw_size, plan.size) catch return error.FileTooLarge;
-            }
+        const plans = self.plans.keys();
+        if (plans.len == 0) return;
+        const objects = try self.allocator.alloc(*const shard.Xorb, xorbs.len);
+        defer self.allocator.free(objects);
+        for (objects, xorbs) |*ptr, *object| ptr.* = object;
+
+        // A single record is already in shard order.
+        if (plans.len == 1) {
+            const plan = &plans[0];
+            return publishRecords(self.allocator, self.destination, (&plan.file)[0..1], objects, plan.size, max_shard_size);
         }
-        try new_xorbs.ensureUnusedCapacity(self.allocator, extra_xorbs.len);
-        for (extra_xorbs) |*object| new_xorbs.appendAssumeCapacity(object);
-        if (files.items.len == 0) return;
-        try publishRecords(
-            self.allocator,
-            self.destination,
-            files.items,
-            new_xorbs.items,
-            raw_size,
-            max_shard_size,
-        );
+        const files = try self.allocator.alloc(shard.File, plans.len);
+        defer self.allocator.free(files);
+        var raw_size: u64 = 0;
+        for (files, plans) |*file, plan| {
+            file.* = plan.file;
+            raw_size = std.math.add(u64, raw_size, plan.size) catch return error.FileTooLarge;
+        }
+        try publishRecords(self.allocator, self.destination, files, objects, raw_size, max_shard_size);
     }
 };
 
@@ -944,11 +858,8 @@ pub const Packing = struct {
         file: *Publisher,
         options: PublisherOptions,
     ) !void {
-        try self.writer.requireIdle();
-        var opts = options;
-        opts.xorb_writer = &self.writer;
+        try file.initInto(self.batch.allocator, &self.writer, options);
         self.writer.flush_listener = .{ .context = self, .callback = resolve };
-        try file.initInto(self.batch.allocator, self.writer.destination, opts);
         file.segments = self.segments;
         file.checks = self.checks;
         self.segments = .empty;
@@ -957,11 +868,11 @@ pub const Packing = struct {
 
     /// Finishes one file and adds its plan to the batch
     pub fn endFile(self: *Packing, file: *Publisher) !PublishResult {
-        if (file.shared_writer != &self.writer) return error.WrongWriter;
+        if (file.writer != &self.writer) return error.WrongWriter;
         var plan = try file.finishPlan();
         errdefer plan.deinit(self.batch.allocator);
         const result = plan.result();
-        if (plan.file.segments.len == 1 and self.batch.plans.items.len != 0 and self.segments.capacity == 0) {
+        if (plan.file.segments.len == 1 and self.batch.plans.count() != 0 and self.segments.capacity == 0) {
             const record = try self.records.create(self.batch.allocator);
             errdefer self.records.destroy(record);
             record.* = .{ .segment = .{plan.file.segments[0]}, .check = .{plan.file.verification[0]} };
@@ -1030,7 +941,7 @@ pub const Packing = struct {
     /// Publishes the batch and the shared Xorb metadata
     pub fn publish(self: *Packing) !void {
         if (self.writer.lost) return error.OperationFailed;
-        return self.batch.finishWith(self.writer.xorbs.items);
+        return self.batch.finish(self.writer.xorbs.items);
     }
 
     /// Releases per-batch metadata while keeping the writer
@@ -1065,31 +976,17 @@ pub const Publisher = struct {
     };
     /// Allocator for chunk tails and metadata
     allocator: std.mem.Allocator,
-    /// Receives the objects when the file is published on its own
-    destination: Store,
+    /// Borrowed until the session accepts the plan or the file rolls back
+    writer: *XorbWriter,
     /// Limits, compression and listeners
     opts: PublisherOptions,
     /// Splits the file into chunks
     chunker: chunker.Chunker,
-    /// Xorb owned by this file, used when no writer is shared
-    writer: XorbWriter = undefined,
-    /// Session writer that outlives this file
-    shared_writer: ?*XorbWriter = null,
-    /// Generation of this file's listener install on a shared writer
-    op_listener_gen: u64 = 0,
-    /// Generation of this file's claim on a shared writer
-    publisher_gen: u64 = 0,
-    /// True while this file still holds the shared writer's claim
-    claimed: bool = false,
-    /// True once a plan exists for the claim to hand over
-    plan_ready: bool = false,
-    /// True once the abort cleanup has run
-    dropped: bool = false,
+    /// Accepted and aborted files must never release a later file's claim.
+    state: enum { open, finishing, ready, accepted, failed, aborted } = .open,
     /// Nesting depth of calls that may run callbacks
     depth: u32 = 0,
-    /// True when a callback asked to abort while the file was still reading
-    pending_drop: bool = false,
-    /// Rollback mode requested by a pending drop
+    /// Keep stored Xorbs when rolling back a direct upload
     keep_stored: bool = false,
     /// Segment that newly added chunks still extend
     open_index: ?usize = null,
@@ -1112,10 +1009,6 @@ pub const Publisher = struct {
     /// File size in bytes
     size: u64 = 0,
     progress: metrics.Progress = .{},
-    /// True once the plan has been built
-    finished: bool = false,
-    /// True once the file is terminal
-    failed: bool = false,
     /// True while computing a complete whole-file SHA-256
     has_complete_sha256: bool = true,
     /// Index of the last segment extended by a reused run.
@@ -1132,61 +1025,40 @@ pub const Publisher = struct {
     /// Number of waiting chunks
     pending_len: usize = 0,
 
-    /// Creates a publisher for one file.
-    /// Borrows the dedup source, listeners, shared writer and callback metadata.
-    pub fn init(
-        allocator: std.mem.Allocator,
-        destination: Store,
-        opts: PublisherOptions,
-    ) !Publisher {
+    /// Borrows the writer, dedup source and callbacks for one file.
+    pub fn init(allocator: std.mem.Allocator, writer: *XorbWriter, opts: PublisherOptions) !Publisher {
         var file: Publisher = undefined;
-        try file.initInto(allocator, destination, opts);
+        try file.initInto(allocator, writer, opts);
         return file;
     }
 
     fn initInto(
-        publisher: *Publisher,
+        self: *Publisher,
         allocator: std.mem.Allocator,
-        destination: Store,
+        writer: *XorbWriter,
         opts: PublisherOptions,
     ) !void {
         try opts.validate();
-        publisher.* = .{
+        // Claim the writer before invoking a caller-supplied chunker.
+        try writer.mark();
+        writer.claimed = true;
+        writer.op_listener = opts.operation_listener;
+        writer.serializer.compression = opts.compression;
+        self.* = .{
             .allocator = allocator,
-            .destination = destination,
+            .writer = writer,
             .opts = opts,
             .has_complete_sha256 = opts.sha256,
-            .chunker = chunker.Chunker.init(),
+            .chunker = .init(),
         };
-        publisher.file_nodes.reset();
-        if (opts.xorb_writer) |writer| {
-            publisher.publisher_gen = try writer.claimPublisher();
-            publisher.claimed = true;
-            publisher.op_listener_gen = writer.installOperationListener(opts.operation_listener);
-            writer.serializer.compression = opts.compression;
-            publisher.shared_writer = writer;
-        } else {
-            publisher.writer = .init(allocator, destination, opts.compression);
-            publisher.writer.op_listener = opts.operation_listener;
-            publisher.writer.new_xorb_listener = opts.new_xorb_listener;
-        }
-        if (opts.strategy) |strategy| publisher.chunker = chunker.Chunker.initWith(strategy);
-    }
-
-    fn xorbWriter(self: *Publisher) *XorbWriter {
-        return self.shared_writer orelse &self.writer;
+        self.file_nodes.reset();
+        if (opts.strategy) |strategy| self.chunker = .initWith(strategy);
     }
 
     /// Releases the chunker and metadata and aborts an unfinished file
     pub fn deinit(self: *Publisher) void {
+        self.abort();
         self.chunker.deinit(self.allocator);
-        if (self.shared_writer) |writer| {
-            if (!self.dropped) self.abort();
-            writer.releaseOperationListener(self.op_listener_gen);
-            writer.releasePublisher(self.publisher_gen);
-        } else {
-            self.writer.deinit();
-        }
         self.segments.deinit(self.allocator);
         self.checks.deinit(self.allocator);
         self.dropPending(self.pending_len);
@@ -1222,8 +1094,7 @@ pub const Publisher = struct {
     }
 
     fn writeInput(self: *Publisher, input: anytype, comptime mode: enum { stream, last, prepared, misses }) !void {
-        if (self.failed) return error.WriteFailed;
-        if (self.finished) return error.AlreadyFinished;
+        try self.requireOpen();
         const misses = mode == .misses;
         const prepared = mode == .prepared or misses;
         if (prepared and self.chunker.pending.items.len != 0 and !self.chunker.returned_pending)
@@ -1285,47 +1156,43 @@ pub const Publisher = struct {
     /// Performs deferred rollback once the canceled callback has stopped reading.
     fn leave(self: *Publisher) void {
         self.depth -= 1;
-        if (!self.failed) self.progress.update(self.size);
-        if (self.depth != 0 or !self.pending_drop) return;
-        self.pending_drop = false;
-        self.rollback(self.keep_stored);
+        if (self.state == .aborted) {
+            if (self.depth == 0) self.rollback();
+        } else if (self.state != .failed) self.progress.update(self.size);
     }
 
-    /// Drops this file's buffered chunks and retires its claim
     fn drop(self: *Publisher, keep_stored: bool) void {
-        if (self.dropped) return;
-        self.dropped = true;
-        if (self.shared_writer != null and self.finished and !self.claimed) return;
-        self.failed = true;
-        if (self.depth != 0) {
-            self.pending_drop = true;
-            self.keep_stored = keep_stored;
-            if (!keep_stored) self.xorbWriter().discarding = true;
-            return;
-        }
-        self.rollback(keep_stored);
+        if (self.state == .accepted or self.state == .aborted) return;
+        self.state = .aborted;
+        self.keep_stored = keep_stored;
+        if (self.depth == 0) return self.rollback();
+        if (!keep_stored) self.writer.discarding = true;
     }
 
-    fn rollback(self: *Publisher, keep_stored: bool) void {
+    fn rollback(self: *Publisher) void {
         self.progress.rollback();
-        if (self.shared_writer) |writer| {
-            writer.rollbackOwned(self.publisher_gen, keep_stored);
-        } else {
-            self.writer.rollbackWith(keep_stored);
-        }
+        self.writer.rollbackWith(self.keep_stored);
+        self.writer.release();
     }
 
     /// A callback may abort this file, which must end the calling operation
     fn requireLive(self: *const Publisher) !void {
-        if (self.failed) return error.WriteFailed;
+        if (self.state == .aborted or self.state == .failed) return error.WriteFailed;
+    }
+
+    fn requireOpen(self: *const Publisher) !void {
+        try self.requireLive();
+        if (self.state != .open) return error.AlreadyFinished;
     }
 
     /// Commits this file's chunks after the session accepts its plan.
     pub fn acceptPlan(self: *Publisher) !void {
-        if (self.failed) return error.WriteFailed;
-        if (!self.plan_ready) return error.PlanNotFinished;
-        self.claimed = false;
-        if (self.shared_writer) |writer| writer.acceptPlan(self.publisher_gen);
+        try self.requireLive();
+        if (self.state == .accepted) return;
+        if (self.state != .ready) return error.PlanNotFinished;
+        self.state = .accepted;
+        self.writer.advanceFloor();
+        self.writer.release();
     }
 
     fn addNode(self: *Publisher, node: hashing.Node) !void {
@@ -1402,41 +1269,21 @@ pub const Publisher = struct {
         try self.requireLive();
     }
 
-    /// Finishes the file and publishes it on its own.
-    /// Returns `error.XorbLeftOpen` when the file uses a shared writer.
-    pub fn finish(self: *Publisher) !PublishResult {
-        if (self.shared_writer != null) return error.XorbLeftOpen;
-        var plan = try self.finishPlan();
-        return plan.publish(self.allocator, self.destination);
-    }
-
-    /// Finishes the file and returns its plan without publishing
+    /// Builds the file record. The writer stays claimed until acceptance or rollback.
     pub fn finishPlan(self: *Publisher) !Plan {
-        if (self.failed) return error.WriteFailed;
-        if (self.finished) return error.AlreadyFinished;
-        self.finished = true;
+        try self.requireOpen();
+        self.state = .finishing;
         self.enter();
         defer self.leave();
-        return self.finishOwned() catch |err| {
-            self.failed = true;
-            return err;
+        errdefer if (self.state == .finishing) {
+            self.state = .failed;
         };
-    }
-
-    fn finishOwned(self: *Publisher) !Plan {
         const final = try self.chunker.finish(self.allocator);
         try self.requireLive();
         if (final.chunk) |chunk| try self.queueChunk(chunk, true);
         try self.requireLive();
         try self.processPending();
         try self.requireLive();
-        if (self.shared_writer == null) {
-            try self.flushXorb();
-            try self.requireLive();
-        } else {
-            self.open_index = null;
-            self.held_index = null;
-        }
         const file_hash = try self.file_nodes.fileHash();
         const sha256: ?hashing.Hash = if (!self.has_complete_sha256)
             null
@@ -1448,21 +1295,17 @@ pub const Publisher = struct {
         const segments = try takePlanSlice(shard.Segment, &self.segments, self.allocator);
         errdefer self.allocator.free(segments);
         const checks = try takePlanSlice(hashing.Hash, &self.checks, self.allocator);
-        errdefer self.allocator.free(checks);
-        const xorbs: []shard.Xorb = if (self.shared_writer == null) try self.writer.takeXorbs() else &.{};
-        const plan: Plan = .{
-            .origin = self.shared_writer,
+        self.state = .ready;
+        return .{
+            .origin = self.writer,
             .file = .{
                 .hash = file_hash,
                 .segments = segments,
                 .verification = checks,
                 .sha256 = sha256,
             },
-            .new_xorbs = xorbs,
             .size = self.size,
         };
-        self.plan_ready = true;
-        return plan;
     }
 
     fn takePlanSlice(comptime T: type, list: *std.ArrayList(T), allocator: std.mem.Allocator) ![]T {
@@ -1474,8 +1317,7 @@ pub const Publisher = struct {
     /// and that its nodes match the stored range. Splice only at chunk boundaries of
     /// the new file. Computes the Xet ID and omits the optional whole-file SHA-256.
     pub fn reuse(self: *Publisher, run: dedup.Run) !void {
-        if (self.failed) return error.WriteFailed;
-        if (self.finished) return error.AlreadyFinished;
+        try self.requireOpen();
         const byte_total = try run.unpackedBytes();
         const tail = if (self.chunker.returned_pending) 0 else self.chunker.pending.items.len;
         var accepted = std.math.add(u64, self.size, tail) catch return error.FileTooLarge;
@@ -1635,7 +1477,7 @@ pub const Publisher = struct {
     }
 
     fn addNew(self: *Publisher, chunk: chunker.Chunk) !void {
-        const writer = self.xorbWriter();
+        const writer = self.writer;
         if (self.opts.dedup_source != null) {
             if (writer.find(chunk.hash)) |position| return self.referenceOpen(chunk, position);
         }
@@ -1726,7 +1568,7 @@ pub const Publisher = struct {
     fn flushXorb(self: *Publisher) !void {
         self.open_index = null;
         self.held_index = null;
-        const writer = self.xorbWriter();
+        const writer = self.writer;
         if (writer.count() == 0) return;
         self.progress.update(self.size);
         const hash = try writer.flushActive();
@@ -1755,52 +1597,31 @@ fn testPublisherFailure(
     };
     defer destination.deinit();
     if (stage == .store) destination.fail_on_put = 0;
-    const input = &test_publisher_input;
-    var publisher = try Publisher.init(
-        tracker.allocator(),
-        destination.store(),
-        .{ .compression = .none },
-    );
     var failed = false;
-    switch (stage) {
-        .chunk => {
-            publisher.write(input) catch |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
+    {
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        var publisher = try packing.begin(.{ .compression = .none });
+        defer publisher.deinit();
+        publisher.write(&test_publisher_input) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failed = true;
+        };
+        if (stage == .chunk) {
+            if (!failed) try std.testing.expectEqual(1, packing.writer.count());
+        } else if (!failed) {
+            _ = support.publishFile(&packing, &publisher) catch |err| {
+                const expected = if (stage == .store) error.InjectedStoreFailure else error.OutOfMemory;
+                try std.testing.expectEqual(expected, err);
                 failed = true;
             };
-        },
-        .metadata => {
-            publisher.write(input) catch |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                failed = true;
-            };
-            if (!failed) {
-                _ = publisher.finish() catch |err| {
-                    try std.testing.expectEqual(error.OutOfMemory, err);
-                    failed = true;
-                };
-            }
-        },
-        .store => {
-            publisher.write(input) catch |err| {
-                publisher.deinit();
-                return err;
-            };
-            _ = publisher.finish() catch |err| {
-                try std.testing.expectEqual(error.InjectedStoreFailure, err);
-                failed = true;
-            };
-        },
+        }
+        if (stage == .store) {
+            try std.testing.expectEqual(@as(usize, 1), destination.puts);
+            try std.testing.expectEqual(ObjectKind.xorb, destination.last_attempted_kind.?);
+            try std.testing.expectEqual(@as(u32, 0), packing.writer.count());
+        }
     }
-    if (stage == .chunk and fail_at == null and !failed) {
-        try std.testing.expectEqual(@as(u32, 1), publisher.xorbWriter().count());
-    }
-    if (stage == .store) {
-        try std.testing.expectEqual(@as(usize, 1), destination.puts);
-        try std.testing.expectEqual(ObjectKind.xorb, destination.last_attempted_kind.?);
-        try std.testing.expectEqual(@as(u32, 0), publisher.xorbWriter().count());
-    }
-    publisher.deinit();
     if (stage != .store)
         try std.testing.expectEqual(
             fail_at != null and fail_at.? == tracker.allocation_count,
@@ -1839,14 +1660,12 @@ fn testRingFailure(fail_at: ?usize) !usize {
     var dummy: u8 = 0;
     var failed = false;
     _ = blk: {
-        var publisher = Publisher.init(tracker.allocator(), destination.store(), .{
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        var publisher = try packing.begin(.{
             .compression = .none,
             .dedup_source = .{ .context = &dummy, .query_fn = Context.query },
-        }) catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            failed = true;
-            break :blk;
-        };
+        });
         defer publisher.deinit();
         for (0..100) |index| {
             publisher.queueChunk(.{
@@ -1858,12 +1677,10 @@ fn testRingFailure(fail_at: ?usize) !usize {
                 break :blk;
             };
         }
-        var plan = publisher.finishPlan() catch |err| {
+        _ = support.publishFile(&packing, &publisher) catch |err| {
             try std.testing.expectEqual(error.OutOfMemory, err);
             failed = true;
-            break :blk;
         };
-        plan.deinit(tracker.allocator());
     };
     try std.testing.expectEqual(fail_at != null, failed);
     try std.testing.expectEqual(@as(usize, 0), tracker.outstanding());
@@ -1878,47 +1695,28 @@ fn testBatchFailure(fail_at: ?usize) !usize {
     defer tracker.deinit();
     var destination = support.MemoryStore{ .allocator = std.testing.allocator };
     defer destination.deinit();
-    const allocator = tracker.allocator();
-    var failed = false;
-    _ = blk: {
-        var batch = BatchPublisher.init(allocator, destination.store());
-        defer batch.deinit();
-        for ([_][]const u8{ "AAA", "BBB" }) |input| {
-            var publisher = Publisher.init(
-                allocator,
-                destination.store(),
-                .{ .compression = .none },
-            ) catch |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                failed = true;
-                break :blk;
-            };
-            defer publisher.deinit();
-            publisher.write(input) catch |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                failed = true;
-                break :blk;
-            };
-            var plan = publisher.finishPlan() catch |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                failed = true;
-                break :blk;
-            };
-            defer plan.deinit(allocator);
-            batch.append(&plan) catch |err| {
-                try std.testing.expectEqual(error.OutOfMemory, err);
-                failed = true;
-                break :blk;
-            };
+    const Batch = struct {
+        fn run(packing: *Packing) !void {
+            for ([_][]const u8{ "AAA", "BBB" }) |input| {
+                var publisher = try packing.begin(.{ .compression = .none });
+                defer publisher.deinit();
+                try publisher.write(input);
+                _ = try packing.endFile(&publisher);
+                try packing.seal();
+            }
+            try packing.publish();
         }
-        batch.finish() catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            failed = true;
-            break :blk;
-        };
-        try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
     };
-    if (fail_at != null) try std.testing.expect(failed);
+    {
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        if (fail_at != null) {
+            try std.testing.expectError(error.OutOfMemory, Batch.run(&packing));
+        } else {
+            try Batch.run(&packing);
+            try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
+        }
+    }
     try std.testing.expectEqual(@as(usize, 0), tracker.outstanding());
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
     try std.testing.expectEqual(@as(usize, 0), tracker.invalid_frees);
@@ -1979,10 +1777,9 @@ test "Publisher flushes a shared Xorb that already exceeds its chunk limit" {
         defer allocator.free(data);
         try writer.add(.{ .data = data, .hash = hashing.data(data) });
     }
-    var publisher = try Publisher.init(allocator, destination.store(), .{
+    var publisher = try Publisher.init(allocator, &writer, .{
         .compression = .none,
         .max_xorb_chunks = 4,
-        .xorb_writer = &writer,
     });
     defer publisher.deinit();
     try publisher.write("overflow");
@@ -1993,20 +1790,22 @@ test "Publisher flushes a shared Xorb that already exceeds its chunk limit" {
     try std.testing.expectEqual(@as(usize, 10), writer.xorbs.items[0].chunks.len);
 }
 
-test "Publisher refuses to publish a shared Xorb on its own" {
-    const support = @import("test_support");
-    const allocator = std.testing.allocator;
-    var destination = support.MemoryStore{ .allocator = allocator };
-    defer destination.deinit();
-    var writer = XorbWriter.init(allocator, destination.store(), .none);
-    defer writer.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{
-        .compression = .none,
-        .xorb_writer = &writer,
-    });
-    defer publisher.deinit();
-    try publisher.write("payload");
-    try std.testing.expectError(error.XorbLeftOpen, publisher.finish());
+test "accepting an old file again cannot release the current writer" {
+    var packing = Packing.init(std.testing.allocator, noStore(), noStore(), .none);
+    defer packing.deinit();
+    var first = try packing.begin(.{});
+    defer first.deinit();
+    try first.write("first");
+    _ = try packing.endFile(&first);
+
+    var next = try packing.begin(.{});
+    defer next.deinit();
+    try next.writeLast("second");
+    try first.acceptPlan();
+    first.abort();
+    try std.testing.expectError(error.ActivePublisher, packing.begin(.{}));
+    next.abort();
+    try std.testing.expectEqual(1, packing.writer.count());
 }
 
 test "BatchPublisher rejects appends after completion" {
@@ -2016,7 +1815,7 @@ test "BatchPublisher rejects appends after completion" {
     defer destination.deinit();
     var batch = BatchPublisher.init(allocator, destination.store());
     defer batch.deinit();
-    try batch.finish();
+    try batch.finish(&.{});
 
     const segments = try allocator.alloc(shard.Segment, 1);
     segments[0] = .{
@@ -2030,7 +1829,6 @@ test "BatchPublisher rejects appends after completion" {
             .hash = hashing.data("file"),
             .segments = segments,
         },
-        .new_xorbs = &.{},
     };
     defer plan.deinit(allocator);
     try std.testing.expectError(error.AlreadyFinished, batch.append(&plan));
@@ -2079,7 +1877,9 @@ fn exerciseReuseAllocationFailure(comptime failure: ReuseAllocationFailure) !voi
     var destination = support.MemoryStore{ .allocator = std.testing.allocator };
     defer destination.deinit();
     {
-        var publisher = try Publisher.init(tracker.allocator(), destination.store(), .{});
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        var publisher = try packing.begin(.{});
         defer publisher.deinit();
         const a_hash = hashing.data("xorb A");
         const b_hash = hashing.data("xorb B");
@@ -2109,8 +1909,9 @@ fn exerciseReuseAllocationFailure(comptime failure: ReuseAllocationFailure) !voi
         tracker.fail_at = null;
         try publisher.reuse(.{ .xorb_hash = b_hash, .chunk_index_start = 1, .nodes = b_nodes[1..] });
 
-        var plan = try publisher.finishPlan();
-        defer plan.deinit(tracker.allocator());
+        _ = try packing.endFile(&publisher);
+        try packing.seal();
+        const plan = packing.batch.plans.keys()[0];
         try std.testing.expectEqual(segment_count + 1, plan.file.segments.len);
         try std.testing.expectEqual(plan.file.segments.len, plan.file.verification.len);
         for (
@@ -2133,7 +1934,7 @@ fn exerciseReuseAllocationFailure(comptime failure: ReuseAllocationFailure) !voi
             plan.file.verification[segment_count],
         );
         try std.testing.expectEqual(@as(u64, @intCast(segment_count + 1)) * 3, plan.size);
-        try std.testing.expectEqual(@as(usize, 0), plan.new_xorbs.len);
+        try std.testing.expectEqual(@as(usize, 0), packing.writer.xorbs.items.len);
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
     try std.testing.expectEqual(@as(usize, 0), tracker.invalid_frees);
@@ -2155,7 +1956,9 @@ test "reuse preflights a fresh segment before flushing pending input" {
     var destination = support.MemoryStore{ .allocator = std.testing.allocator };
     defer destination.deinit();
     {
-        var publisher = try Publisher.init(tracker.allocator(), destination.store(), .{});
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        var publisher = try packing.begin(.{});
         defer publisher.deinit();
         const object_hash = hashing.data("existing xorb");
         const node = hashing.Node{ .hash = hashing.data("AAA"), .size = 3 };
@@ -2191,7 +1994,9 @@ test "continued reuse rejects segment byte overflow without mutation" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{ .compression = .none });
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{ .compression = .none });
     defer publisher.deinit();
     const object_hash = hashing.data("existing xorb");
     const chunk_size = 128 * 1024;
@@ -2238,7 +2043,9 @@ test "reuse preflight preserves a fragmented dedup hit on segment overflow" {
         .serialized_size = 0,
     });
     var fixed = try chunker.Fixed.init(2);
-    var p = try Publisher.init(a, destination.store(), .{
+    var packing = destination.packing(a);
+    defer packing.deinit();
+    var p = try packing.begin(.{
         .strategy = fixed.strategy(),
         .dedup_source = index.source(),
     });
@@ -2255,7 +2062,7 @@ test "reuse preflight preserves a fragmented dedup hit on segment overflow" {
     @memset(extra, .{ .hash = hash, .size = constants.max_chunk_size });
     extra[0].size -= 1;
     try std.testing.expectError(error.InvalidDedupMatch, p.reuse(.{ .xorb_hash = id, .chunk_index_start = 1, .nodes = extra }));
-    try std.testing.expect(!p.failed);
+    try std.testing.expect(p.state == .open);
     try std.testing.expect(p.chunker.returned_pending);
     try p.reuse(.{
         .xorb_hash = id,
@@ -2271,7 +2078,9 @@ test "reuse rejects file size overflow without mutation" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{ .compression = .none });
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{ .compression = .none });
     defer publisher.deinit();
     const object_hash = hashing.data("existing xorb");
     const node = hashing.Node{ .hash = hashing.data("AAA"), .size = 3 };
@@ -2334,18 +2143,20 @@ test "prepared chunks cannot overtake a partial stream write" {
     const a = std.testing.allocator;
     var destination = @import("test_support").MemoryStore{ .allocator = a };
     defer destination.deinit();
-    var publisher = try Publisher.init(a, destination.store(), .{});
+    var packing = destination.packing(a);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{});
     defer publisher.deinit();
     try publisher.write("ab");
     try std.testing.expectError(error.InvalidChunkBoundary, publisher.writePrepared(&.{
         .{ .data = "cd", .hash = hashing.data("cd") },
     }));
     try publisher.write("cd");
-    const actual = try publisher.finish();
-    var whole = try Publisher.init(a, destination.store(), .{});
+    const actual = try packing.endFile(&publisher);
+    var whole = try packing.begin(.{});
     defer whole.deinit();
     try whole.writeLast("abcd");
-    try std.testing.expectEqual(try whole.finish(), actual);
+    try std.testing.expectEqual(try packing.endFile(&whole), actual);
 }
 
 test "reuse preflight preserves a short buffered tail" {
@@ -2353,7 +2164,9 @@ test "reuse preflight preserves a short buffered tail" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .max_xorb_size = 3,
     });
@@ -2368,7 +2181,9 @@ test "reuse preflight excludes an already counted returned chunk view" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .max_xorb_size = 256 * 1024,
     });
@@ -2408,7 +2223,9 @@ test "reuse preflight preserves pending dedup chunks" {
         }
     };
     var dummy: u8 = 0;
-    var publisher = try Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .max_xorb_size = 3,
         .dedup_source = .{ .context = &dummy, .query_fn = Context.query },
@@ -2441,7 +2258,8 @@ test "Publisher write-time xorb flush failure has clean ownership" {
         try std.testing.expectEqual(@as(usize, 1), chunks.len);
         break :blk chunks[0].data;
     };
-    var publisher = try Publisher.init(tracker.allocator(), destination.store(), .{
+    var packing = destination.packing(tracker.allocator());
+    var publisher = try packing.begin(.{
         .compression = .none,
         .max_xorb_size = @intCast(one_chunk.len),
     });
@@ -2449,6 +2267,7 @@ test "Publisher write-time xorb flush failure has clean ownership" {
     try std.testing.expectEqual(@as(usize, 1), destination.puts);
     try std.testing.expectEqual(ObjectKind.xorb, destination.last_attempted_kind.?);
     publisher.deinit();
+    packing.deinit();
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
     try std.testing.expectEqual(@as(usize, 0), tracker.invalid_frees);
     try std.testing.expectEqual(@as(usize, 0), tracker.outstanding());
@@ -2461,7 +2280,9 @@ test "Publisher rejects every operation after a failed write" {
     var destination = support.MemoryStore{ .allocator = std.testing.allocator };
     defer destination.deinit();
     {
-        var publisher = try Publisher.init(tracker.allocator(), destination.store(), .{});
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        var publisher = try packing.begin(.{});
         defer publisher.deinit();
         tracker.fail_at = tracker.allocation_count;
         try std.testing.expectError(error.OutOfMemory, publisher.write("AAA"));
@@ -2470,7 +2291,7 @@ test "Publisher rejects every operation after a failed write" {
         const node = hashing.Node{ .hash = hashing.data("AAA"), .size = 3 };
         try std.testing.expectError(error.WriteFailed, publisher.reuse(.{ .xorb_hash = hashing.data("existing"), .chunk_index_start = 0, .nodes = &.{node} }));
         try std.testing.expectError(error.WriteFailed, publisher.finishPlan());
-        try std.testing.expectError(error.WriteFailed, publisher.finish());
+        try std.testing.expectError(error.WriteFailed, publisher.acceptPlan());
         try std.testing.expectEqual(@as(usize, 0), destination.puts);
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
@@ -2484,7 +2305,9 @@ test "writes after reuse skip whole-file SHA-256 and honor the chunk strategy" {
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     var fixed = try chunker.Fixed.init(3);
-    var publisher = try Publisher.init(allocator, destination.store(), .{ .strategy = fixed.strategy() });
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{ .strategy = fixed.strategy() });
     defer publisher.deinit();
 
     const nodes = [_]hashing.Node{
@@ -2519,7 +2342,9 @@ test "direct reuse flushes pending input before the reused segment" {
     });
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{ .compression = .none });
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{ .compression = .none });
     defer publisher.deinit();
     try publisher.write("BBB");
     try publisher.reuse(.{
@@ -2527,14 +2352,15 @@ test "direct reuse flushes pending input before the reused segment" {
         .chunk_index_start = 0,
         .nodes = &nodes,
     });
-    var plan = try publisher.finishPlan();
-    defer plan.deinit(allocator);
+    _ = try packing.endFile(&publisher);
+    try packing.seal();
+    const plan = packing.batch.plans.keys()[0];
     try std.testing.expectEqual(file_hash, plan.file.hash);
     try std.testing.expectEqual(@as(usize, 2), plan.file.segments.len);
     try std.testing.expectEqual(@as(u64, 6), plan.size);
-    try std.testing.expectEqual(@as(usize, 1), plan.new_xorbs.len);
-    try std.testing.expectEqual(hashing.data("BBB"), plan.new_xorbs[0].chunks[0].hash);
-    try std.testing.expectEqual(@as(u32, 3), plan.new_xorbs[0].chunks[0].size);
+    try std.testing.expectEqual(@as(usize, 1), packing.writer.xorbs.items.len);
+    try std.testing.expectEqual(hashing.data("BBB"), packing.writer.xorbs.items[0].chunks[0].hash);
+    try std.testing.expectEqual(@as(u32, 3), packing.writer.xorbs.items[0].chunks[0].size);
 }
 
 test "adjacent reuse ranges continue from a nonzero chunk offset" {
@@ -2542,7 +2368,9 @@ test "adjacent reuse ranges continue from a nonzero chunk offset" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{ .compression = .none });
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{ .compression = .none });
     defer publisher.deinit();
     const object_hash = hashing.data("existing xorb");
     const nodes = [_]hashing.Node{
@@ -2571,13 +2399,15 @@ test "Publisher releases BG4 scratch after multiple successful xorbs" {
     for (&data, 0..) |*byte, index| byte.* = @truncate(index *% 31 +% index / 97);
 
     _ = {
-        var publisher = try Publisher.init(tracker.allocator(), destination.store(), .{
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        var publisher = try packing.begin(.{
             .compression = .bg4_lz4,
             .max_xorb_size = 128 * 1024,
         });
         defer publisher.deinit();
         try publisher.write(&data);
-        const result = try publisher.finish();
+        const result = try support.publishFile(&packing, &publisher);
         try std.testing.expect(result.xorb_count > 1);
         try std.testing.expect(destination.count(.xorb) > 1);
     };
@@ -2600,7 +2430,9 @@ test "Publisher borrows chunk input only while compressing" {
 
     var destination = @import("test_support").MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .max_xorb_size = chunks[0].data.len,
     });
@@ -2609,7 +2441,8 @@ test "Publisher borrows chunk input only while compressing" {
     defer allocator.free(scratch);
     try publisher.write(scratch);
     @memset(scratch, 0);
-    _ = try publisher.finish();
+    _ = try packing.endFile(&publisher);
+    try packing.seal();
     for (destination.objects.items) |object| {
         if (object.kind == .xorb) {
             try std.testing.expectEqualSlices(u8, expected.bytes, object.data);
@@ -2716,7 +2549,7 @@ test "a batch cannot resolve two independent writers' outstanding file terms" {
     try left.seal();
     try std.testing.expectEqual(
         hashing.zero,
-        right.batch.plans.items[0].file.segments[0].xorb_hash,
+        right.batch.plans.keys()[0].file.segments[0].xorb_hash,
     );
     try right.seal();
     try std.testing.expect(!hashing.eql(
@@ -2725,7 +2558,7 @@ test "a batch cannot resolve two independent writers' outstanding file terms" {
     ));
     try std.testing.expectEqual(
         right.writer.xorbs.items[0].hash,
-        right.batch.plans.items[0].file.segments[0].xorb_hash,
+        right.batch.plans.keys()[0].file.segments[0].xorb_hash,
     );
 }
 
@@ -2814,7 +2647,7 @@ test "late shard reuse compacts encoded frames and preserves pending references"
     var decoded = try xorb.decodeRange(a, store.objects.items[0].data, 0, 2);
     defer decoded.deinit(a);
     try std.testing.expectEqualSlices(u8, before ++ after, decoded.bytes);
-    const plans = packing.batch.plans.items;
+    const plans = packing.batch.plans.keys();
     try std.testing.expectEqual(obj.hash, plans[1].file.segments[0].xorb_hash);
     try std.testing.expectEqual(plans[0].file.segments[0].xorb_hash, plans[2].file.segments[0].xorb_hash);
     try std.testing.expectEqual(1, plans[2].file.segments[0].chunk_index_start);

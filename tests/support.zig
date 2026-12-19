@@ -184,6 +184,13 @@ pub const CapturedObject = struct {
     raw_size: u64,
 };
 
+pub fn publishFile(packing: *xet.store.Packing, file: *xet.store.Publisher) !xet.store.PublishResult {
+    const result = try packing.endFile(file);
+    try packing.seal();
+    try packing.publish();
+    return result;
+}
+
 /// Store that copies every object into memory
 pub const MemoryStore = struct {
     /// Allocator for the copies
@@ -204,6 +211,10 @@ pub const MemoryStore = struct {
     /// Returns this memory store as a `Store`
     pub fn store(self: *MemoryStore) xet.store.Store {
         return .{ .context = self, .put_fn = put };
+    }
+
+    pub fn packing(self: *MemoryStore, allocator: std.mem.Allocator) xet.store.Packing {
+        return .init(allocator, self.store(), self.store(), .none);
     }
 
     /// Releases every copy

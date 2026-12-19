@@ -285,12 +285,14 @@ test "Publisher includes independent SHA-256 file metadata" {
     std.crypto.hash.sha2.Sha256.hash(payload, &expected, .{});
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{});
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{});
     defer publisher.deinit();
     try publisher.write(payload[0..7]);
     try publisher.write(payload[7..23]);
     try publisher.write(payload[23..]);
-    const result = try publisher.finish();
+    const result = try support.publishFile(&packing, &publisher);
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
     for (destination.objects.items) |object| {
         if (object.kind == .shard) try checkSha256Extension(
@@ -731,16 +733,14 @@ fn exerciseUploadedSha256(comptime streaming: bool) !void {
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
     if (streaming) {
-        var publisher = try xet.store.Publisher.init(
-            allocator,
-            client.store(),
-            .{ .compression = .none },
-        );
+        var packing = xet.store.Packing.init(allocator, client.store(), client.store(), .none);
+        defer packing.deinit();
+        var publisher = try packing.begin(.{ .compression = .none });
         defer publisher.deinit();
         try publisher.write("a");
         try publisher.write("b");
         try publisher.write("c");
-        _ = try publisher.finish();
+        _ = try support.publishFile(&packing, &publisher);
     } else {
         var package = try xet.store.pack(allocator, "abc", .{ .compression = .none });
         defer package.deinit(allocator);

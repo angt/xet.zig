@@ -12,12 +12,14 @@ test "streaming publisher matches contiguous hashes with tiny xorbs" {
     defer package.deinit(allocator);
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .max_xorb_size = 128 * 1024,
     });
     defer publisher.deinit();
     for (data) |byte| try publisher.write(&.{byte});
-    const result = try publisher.finish();
+    const result = try support.publishFile(&packing, &publisher);
     try std.testing.expectEqual(package.file_hash, result.file_hash);
     try std.testing.expectEqual(package.objects.len, result.xorb_count);
     try std.testing.expectEqual(package.objects.len, destination.count(.xorb));
@@ -42,13 +44,16 @@ test "a releasing operation listener still stores xorbs" {
     };
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .operation_listener = .{ .context = undefined, .callback = Observer.callback },
+        .max_xorb_chunks = 1,
     });
     defer publisher.deinit();
     try publisher.write("AAA");
-    _ = try publisher.finish();
+    _ = try support.publishFile(&packing, &publisher);
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
 }
@@ -84,12 +89,11 @@ test "a retained payload is freed through its owning allocator" {
     defer writer.deinit();
     var publisher = try xet.store.Publisher.init(
         publisher_tracker.allocator(),
-        destination.store(),
+        &writer,
         .{
             .compression = .none,
             .max_xorb_chunks = 1,
             .operation_listener = .{ .context = &retain, .callback = Retainer.callback },
-            .xorb_writer = &writer,
         },
     );
     defer publisher.deinit();
@@ -113,12 +117,14 @@ test "repeated xorbs upload once and retain every file segment" {
 
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .max_xorb_size = 1024 * 1024,
     });
     defer publisher.deinit();
     try publisher.write(data);
-    const result = try publisher.finish();
+    const result = try support.publishFile(&packing, &publisher);
     try std.testing.expectEqual(@as(usize, 1), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
     try std.testing.expectEqual(@as(u64, 4), result.xorb_count);
@@ -144,7 +150,7 @@ test "repeated xorbs upload once and retain every file segment" {
     try std.testing.expectEqual(result.file_hash, package.file_hash);
 }
 
-test "low-level reuse publishes an owned UploadPlan" {
+test "publishing a reused run needs only file metadata" {
     const allocator = std.testing.allocator;
     const nodes = [_]xet.hash.Node{
         .{ .hash = xet.hash.data("AAA"), .size = 3 },
@@ -153,20 +159,17 @@ test "low-level reuse publishes an owned UploadPlan" {
     const file_hash = try xet.hash.file(allocator, &nodes);
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(
-        allocator,
-        destination.store(),
-        .{ .compression = .none },
-    );
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{ .compression = .none });
     defer publisher.deinit();
     var recorded: std.ArrayList(xet.hash.Node) = .empty;
     defer recorded.deinit(allocator);
     publisher.opts.chunks = &recorded;
     try publisher.reuse(.{ .xorb_hash = xet.hash.data("existing xorb"), .chunk_index_start = 4, .nodes = &nodes });
     try std.testing.expectEqualSlices(xet.hash.Node, &nodes, recorded.items);
-    var plan = try publisher.finishPlan();
-    try std.testing.expect(plan.file.sha256 == null);
-    const result = try plan.publish(allocator, destination.store());
+    const result = try support.publishFile(&packing, &publisher);
+    try std.testing.expect(packing.batch.plans.keys()[0].file.sha256 == null);
     try std.testing.expectEqual(file_hash, result.file_hash);
     try std.testing.expectEqual(@as(u64, 6), result.size);
     try std.testing.expectEqual(@as(usize, 0), destination.count(.xorb));
@@ -188,35 +191,33 @@ test "BatchPublisher takes plans and publishes combined metadata through any Sto
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var batch = xet.store.BatchPublisher.init(allocator, destination.store());
-    defer batch.deinit();
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
 
     const inputs = [_][]const u8{ "AAA", "BBB" };
     var hashes: [inputs.len]xet.Hash = undefined;
     for (inputs, &hashes, 0..) |input, *file_hash, index| {
-        var publisher = try xet.store.Publisher.init(
-            allocator,
-            destination.store(),
-            .{ .compression = .none },
-        );
+        var publisher = try packing.begin(.{ .compression = .none });
         defer publisher.deinit();
         try publisher.write(input);
         var plan = try publisher.finishPlan();
         defer plan.deinit(allocator);
         file_hash.* = plan.file.hash;
         const segments = plan.file.segments.ptr;
-        try batch.append(&plan);
+        try packing.batch.append(&plan);
+        try publisher.acceptPlan();
+        try packing.seal();
         try std.testing.expectEqual(@as(usize, 0), plan.file.segments.len);
-        try std.testing.expectEqual(@as(usize, 0), plan.new_xorbs.len);
-        try std.testing.expectEqual(index + 1, batch.plans.items.len);
-        try std.testing.expectEqual(segments, batch.plans.items[index].file.segments.ptr);
+        try std.testing.expectEqual(index + 1, packing.writer.xorbs.items.len);
+        try std.testing.expectEqual(index + 1, packing.batch.plans.count());
+        try std.testing.expectEqual(segments, packing.batch.plans.keys()[index].file.segments.ptr);
         try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
     }
 
-    try batch.finish();
+    try packing.publish();
     try std.testing.expectEqual(@as(usize, 2), destination.count(.xorb));
     try std.testing.expectEqual(@as(usize, 1), destination.count(.shard));
-    try std.testing.expectError(error.AlreadyFinished, batch.finish());
+    try std.testing.expectError(error.AlreadyFinished, packing.publish());
 
     for (destination.objects.items) |object| {
         if (object.kind != .shard) continue;
@@ -232,23 +233,19 @@ test "BatchPublisher publishes each unique file once" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var batch = xet.store.BatchPublisher.init(allocator, destination.store());
-    defer batch.deinit();
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
 
-    for ([_][]const u8{ "AAA", "AAA" }) |input| {
-        var publisher = try xet.store.Publisher.init(
-            allocator,
-            destination.store(),
-            .{ .compression = .none },
-        );
+    for (0..2) |_| {
+        var publisher = try packing.begin(.{ .compression = .none });
         defer publisher.deinit();
-        try publisher.write(input);
-        var plan = try publisher.finishPlan();
-        defer plan.deinit(allocator);
-        try batch.append(&plan);
+        try publisher.write("AAA");
+        _ = try packing.endFile(&publisher);
+        try std.testing.expectEqual(1, packing.batch.plans.count());
+        try packing.seal();
     }
 
-    try batch.finish();
+    try packing.publish();
     const shard_object = for (destination.objects.items) |object| {
         if (object.kind == .shard) break object;
     } else return error.TestExpectedShard;
@@ -300,26 +297,27 @@ test "BatchPublisher patches only the segments awaiting the open Xorb" {
     const open_hash = xet.hash.data("open xorb");
     batch.resolveOpenXorb(null, open_hash);
     try std.testing.expectEqual(@as(usize, 0), batch.waiting.items.len);
-    for (batch.plans.items) |plan| {
+    for (batch.plans.keys()) |plan| {
         try std.testing.expectEqual(open_hash, plan.file.segments[1].xorb_hash);
     }
     try std.testing.expectEqual(
         xet.hash.data("first"),
-        batch.plans.items[0].file.segments[0].xorb_hash,
+        batch.plans.keys()[0].file.segments[0].xorb_hash,
     );
 
     batch.resolveOpenXorb(null, xet.hash.data("other"));
-    try std.testing.expectEqual(open_hash, batch.plans.items[0].file.segments[1].xorb_hash);
+    try std.testing.expectEqual(open_hash, batch.plans.keys()[0].file.segments[1].xorb_hash);
 
-    for (0..64) |_| {
+    for (0..64) |i| {
         var next = try openXorbPlan(allocator, "many");
+        next.file.hash = support.syntheticHash(1, i);
         try batch.append(&next);
         try std.testing.expectEqual(@as(usize, 1), batch.waiting.items.len);
         batch.resolveOpenXorb(null, open_hash);
         try std.testing.expectEqual(@as(usize, 0), batch.waiting.items.len);
     }
 
-    try batch.finish();
+    try batch.finish(&.{});
     const shard_object = for (destination.objects.items) |object| {
         if (object.kind == .shard) break object;
     } else return error.TestExpectedShard;
@@ -329,25 +327,25 @@ test "BatchPublisher patches only the segments awaiting the open Xorb" {
     try std.testing.expectEqual(open_hash, (try file.segment(1)).xorb_hash);
 }
 
-test "Plan.publish rejects a segment awaiting the shared Xorb" {
+test "publishing waits for the writer to seal the final Xorb" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
-    defer writer.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
-        .compression = .none,
-        .xorb_writer = &writer,
-    });
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{ .compression = .none });
     defer publisher.deinit();
     try publisher.write("alpha");
-    var plan = try publisher.finishPlan();
-    try std.testing.expectEqual(xet.hash.zero, plan.file.segments[0].xorb_hash);
-    try std.testing.expectError(error.XorbLeftOpen, plan.publish(allocator, destination.store()));
+    const result = try packing.endFile(&publisher);
+    try std.testing.expectEqual(xet.hash.zero, packing.batch.plans.keys()[0].file.segments[0].xorb_hash);
+    try std.testing.expectError(error.XorbLeftOpen, packing.publish());
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
+    try packing.seal();
+    try packing.publish();
+    try reconstructCapturedPackage(allocator, &destination, result.file_hash, "alpha");
 }
 
-test "a spent shared publisher keeps the next publisher's listener" {
+test "a spent publisher cannot clear the next file's listener" {
     const allocator = std.testing.allocator;
     const Observer = struct {
         calls: usize = 0,
@@ -370,17 +368,17 @@ test "a spent shared publisher keeps the next publisher's listener" {
         .compression = .none,
         .max_xorb_chunks = 1,
         .operation_listener = listener,
-        .xorb_writer = &writer,
     };
 
-    var first = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var first = try xet.store.Publisher.init(allocator, &writer, opts);
     try first.write("alpha");
     var first_plan = try first.finishPlan();
     defer first_plan.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), observer.calls);
     try first.acceptPlan();
+    try std.testing.expect(writer.op_listener == null);
 
-    var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var second = try xet.store.Publisher.init(allocator, &writer, opts);
     try second.write("bravo");
     first.deinit();
     var second_plan = try second.finishPlan();
@@ -397,26 +395,26 @@ test "a shared writer allows one active publisher at a time" {
     defer destination.deinit();
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
-    const opts: xet.store.PublisherOptions = .{ .compression = .none, .xorb_writer = &writer };
+    const opts: xet.store.PublisherOptions = .{ .compression = .none };
 
-    var first = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var first = try xet.store.Publisher.init(allocator, &writer, opts);
     var retain_first = true;
     defer if (retain_first) first.deinit();
     try first.write("a");
 
     try std.testing.expectError(
         error.ActivePublisher,
-        xet.store.Publisher.init(allocator, destination.store(), opts),
+        xet.store.Publisher.init(allocator, &writer, opts),
     );
 
     var first_plan = try first.finishPlan();
     defer first_plan.deinit(allocator);
     try std.testing.expectError(
         error.ActivePublisher,
-        xet.store.Publisher.init(allocator, destination.store(), opts),
+        xet.store.Publisher.init(allocator, &writer, opts),
     );
     try first.acceptPlan();
-    var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var second = try xet.store.Publisher.init(allocator, &writer, opts);
     defer second.deinit();
     try second.write("b");
     first.deinit();
@@ -424,7 +422,7 @@ test "a shared writer allows one active publisher at a time" {
 
     try std.testing.expectError(
         error.ActivePublisher,
-        xet.store.Publisher.init(allocator, destination.store(), opts),
+        xet.store.Publisher.init(allocator, &writer, opts),
     );
     var second_plan = try second.finishPlan();
     defer second_plan.deinit(allocator);
@@ -444,14 +442,14 @@ test "a shared writer allows one active publisher at a time" {
     defer batch.deinit();
     try batch.append(&first_plan);
     try batch.append(&second_plan);
-    try batch.finishWith(writer.xorbs.items);
+    try batch.finish(writer.xorbs.items);
     try reconstructCapturedPackage(allocator, &destination, first_hash, "a");
     try reconstructCapturedPackage(allocator, &destination, second_hash, "b");
 
-    var abandoned = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var abandoned = try xet.store.Publisher.init(allocator, &writer, opts);
     try abandoned.write("c");
     abandoned.deinit();
-    var third = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var third = try xet.store.Publisher.init(allocator, &writer, opts);
     third.deinit();
 }
 
@@ -489,17 +487,16 @@ test "a rejected publisher leaves the active file's chunking strategy alone" {
     const opts: xet.store.PublisherOptions = .{
         .compression = .none,
         .strategy = context.strategy(),
-        .xorb_writer = &writer,
     };
 
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var publisher = try xet.store.Publisher.init(allocator, &writer, opts);
     defer publisher.deinit();
     try publisher.write("a");
 
     const resets = context.resets;
     try std.testing.expectError(
         error.ActivePublisher,
-        xet.store.Publisher.init(allocator, destination.store(), opts),
+        xet.store.Publisher.init(allocator, &writer, opts),
     );
     try std.testing.expectEqual(resets, context.resets);
     try publisher.write("bc");
@@ -510,7 +507,9 @@ test "a rejected publisher leaves the active file's chunking strategy alone" {
 
     var control_destination = support.MemoryStore{ .allocator = allocator };
     defer control_destination.deinit();
-    var control = try xet.store.Publisher.init(allocator, control_destination.store(), .{
+    var packing = control_destination.packing(allocator);
+    defer packing.deinit();
+    var control = try packing.begin(.{
         .compression = .none,
         .strategy = context.strategy(),
     });
@@ -529,10 +528,9 @@ test "a finished plan keeps its claim until the batch accepts it" {
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
     var fixed = try xet.chunker.Fixed.init(1);
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var publisher = try xet.store.Publisher.init(allocator, &writer, .{
         .compression = .none,
         .strategy = fixed.strategy(),
-        .xorb_writer = &writer,
     });
     var retain = true;
     defer if (retain) publisher.deinit();
@@ -558,7 +556,7 @@ test "a finished plan keeps its claim until the batch accepts it" {
     var batch = xet.store.BatchPublisher.init(allocator, destination.store());
     defer batch.deinit();
     try batch.append(&plan);
-    try batch.finishWith(writer.xorbs.items);
+    try batch.finish(writer.xorbs.items);
     try reconstructCapturedPackageWith(allocator, &destination, file_hash, "ab", fixed.strategy());
 }
 
@@ -568,9 +566,9 @@ test "an abandoned plan releases the claim a later file needs" {
     defer destination.deinit();
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
-    const opts: xet.store.PublisherOptions = .{ .compression = .none, .xorb_writer = &writer };
+    const opts: xet.store.PublisherOptions = .{ .compression = .none };
 
-    var abandoned = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var abandoned = try xet.store.Publisher.init(allocator, &writer, opts);
     try abandoned.write("abandoned");
     var plan = try abandoned.finishPlan();
     plan.deinit(allocator);
@@ -578,7 +576,7 @@ test "an abandoned plan releases the claim a later file needs" {
     abandoned.deinit();
     try std.testing.expectEqual(@as(u32, 0), writer.count());
 
-    var next = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var next = try xet.store.Publisher.init(allocator, &writer, opts);
     defer next.deinit();
     try next.write("c");
     var next_plan = try next.finishPlan();
@@ -593,17 +591,15 @@ test "an active publisher rejects direct writer mutations" {
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
     var fixed = try xet.chunker.Fixed.init(1);
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var publisher = try xet.store.Publisher.init(allocator, &writer, .{
         .compression = .none,
         .strategy = fixed.strategy(),
-        .xorb_writer = &writer,
     });
     defer publisher.deinit();
     try publisher.write("a");
 
     try std.testing.expectError(error.ActivePublisher, writer.mark());
     try std.testing.expectError(error.ActivePublisher, writer.flush());
-    try std.testing.expectError(error.ActivePublisher, writer.takeXorbs());
     try std.testing.expectError(error.ActivePublisher, writer.add(.{
         .data = "z",
         .hash = xet.hash.data("z"),
@@ -631,10 +627,9 @@ test "an active publisher rejects direct writer rollback and discard" {
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
     var fixed = try xet.chunker.Fixed.init(1);
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var publisher = try xet.store.Publisher.init(allocator, &writer, .{
         .compression = .none,
         .strategy = fixed.strategy(),
-        .xorb_writer = &writer,
     });
     defer publisher.deinit();
     try publisher.write("a");
@@ -656,7 +651,7 @@ test "an active publisher rejects direct writer rollback and discard" {
     var batch = xet.store.BatchPublisher.init(allocator, destination.store());
     defer batch.deinit();
     try batch.append(&plan);
-    try batch.finishWith(writer.xorbs.items);
+    try batch.finish(writer.xorbs.items);
     try reconstructCapturedPackageWith(allocator, &destination, file_hash, "ab", fixed.strategy());
 }
 
@@ -670,10 +665,9 @@ test "a raw rollback leaves the chunks an accepted plan committed" {
     const opts: xet.store.PublisherOptions = .{
         .compression = .none,
         .strategy = fixed.strategy(),
-        .xorb_writer = &writer,
     };
 
-    var first = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var first = try xet.store.Publisher.init(allocator, &writer, opts);
     try first.write("a");
     var first_plan = try first.finishPlan();
     defer first_plan.deinit(allocator);
@@ -689,7 +683,7 @@ test "a raw rollback leaves the chunks an accepted plan committed" {
     var batch = xet.store.BatchPublisher.init(allocator, destination.store());
     defer batch.deinit();
     try batch.append(&first_plan);
-    try batch.finishWith(writer.xorbs.items);
+    try batch.finish(writer.xorbs.items);
     try reconstructCapturedPackageWith(allocator, &destination, first_hash, "a", fixed.strategy());
 }
 
@@ -699,9 +693,9 @@ test "the owning publisher's abort retires its claim and keeps committed chunks"
     defer destination.deinit();
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
-    const opts: xet.store.PublisherOptions = .{ .compression = .none, .xorb_writer = &writer };
+    const opts: xet.store.PublisherOptions = .{ .compression = .none };
 
-    var first = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var first = try xet.store.Publisher.init(allocator, &writer, opts);
     var retain_first = true;
     defer if (retain_first) first.deinit();
     try first.write("a");
@@ -709,13 +703,13 @@ test "the owning publisher's abort retires its claim and keeps committed chunks"
     defer first_plan.deinit(allocator);
     try first.acceptPlan();
 
-    var abandoned = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var abandoned = try xet.store.Publisher.init(allocator, &writer, opts);
     try abandoned.write("bb");
     abandoned.abort();
     try std.testing.expectEqual(@as(u32, 1), writer.count());
     abandoned.deinit();
 
-    var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var second = try xet.store.Publisher.init(allocator, &writer, opts);
     defer second.deinit();
     try second.write("c");
     var second_plan = try second.finishPlan();
@@ -733,7 +727,7 @@ test "the owning publisher's abort retires its claim and keeps committed chunks"
     defer batch.deinit();
     try batch.append(&first_plan);
     try batch.append(&second_plan);
-    try batch.finishWith(writer.xorbs.items);
+    try batch.finish(writer.xorbs.items);
     try reconstructCapturedPackage(allocator, &destination, first_hash, "a");
     try reconstructCapturedPackage(allocator, &destination, second_hash, "c");
 }
@@ -748,20 +742,19 @@ test "an abandoned empty publisher keeps the previous file's chunks" {
     const opts: xet.store.PublisherOptions = .{
         .compression = .none,
         .strategy = fixed.strategy(),
-        .xorb_writer = &writer,
     };
 
-    var first = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var first = try xet.store.Publisher.init(allocator, &writer, opts);
     try first.write("ab");
     var first_plan = try first.finishPlan();
     defer first_plan.deinit(allocator);
     try first.acceptPlan();
     first.deinit();
 
-    var empty = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var empty = try xet.store.Publisher.init(allocator, &writer, opts);
     empty.deinit();
 
-    var last = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var last = try xet.store.Publisher.init(allocator, &writer, opts);
     try last.write("c");
     var last_plan = try last.finishPlan();
     defer last_plan.deinit(allocator);
@@ -777,7 +770,7 @@ test "an abandoned empty publisher keeps the previous file's chunks" {
     defer batch.deinit();
     try batch.append(&first_plan);
     try batch.append(&last_plan);
-    try batch.finishWith(writer.xorbs.items);
+    try batch.finish(writer.xorbs.items);
     try reconstructCapturedPackageWith(allocator, &destination, first_hash, "ab", fixed.strategy());
     try reconstructCapturedPackageWith(allocator, &destination, last_hash, "c", fixed.strategy());
 }
@@ -791,10 +784,7 @@ test "deinit rolls back a shared writer after a failed finish plan" {
         defer destination.deinit();
         var writer = xet.store.XorbWriter.init(tracker.allocator(), destination.store(), .none);
         defer writer.deinit();
-        var publisher = try xet.store.Publisher.init(tracker.allocator(), destination.store(), .{
-            .compression = .none,
-            .xorb_writer = &writer,
-        });
+        var publisher = try xet.store.Publisher.init(tracker.allocator(), &writer, .{ .compression = .none });
         try publisher.write("abandoned");
         const start = tracker.allocation_count;
         var plan = try publisher.finishPlan();
@@ -812,14 +802,7 @@ test "deinit rolls back a shared writer after a failed finish plan" {
             defer destination.deinit();
             var writer = xet.store.XorbWriter.init(tracker.allocator(), destination.store(), .none);
             defer writer.deinit();
-            var publisher = try xet.store.Publisher.init(
-                tracker.allocator(),
-                destination.store(),
-                .{
-                    .compression = .none,
-                    .xorb_writer = &writer,
-                },
-            );
+            var publisher = try xet.store.Publisher.init(tracker.allocator(), &writer, .{ .compression = .none });
             try publisher.write("abandoned");
             tracker.fail_at = tracker.allocation_count + offset;
             const outcome = publisher.finishPlan();
@@ -850,7 +833,7 @@ test "BatchPublisher refuses to publish unresolved Xorb hashes" {
 
     var plan = try openXorbPlan(allocator, "open");
     try batch.append(&plan);
-    try std.testing.expectError(error.XorbLeftOpen, batch.finish());
+    try std.testing.expectError(error.XorbLeftOpen, batch.finish(&.{}));
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
     try std.testing.expectEqual(@as(usize, 1), batch.waiting.items.len);
     try std.testing.expect(!batch.finished);
@@ -878,15 +861,18 @@ test "global match survives one-byte streaming writes" {
     _ = try index.addOwned(allocator, shard_bytes, 0);
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .dedup_source = .init(&index),
     });
     defer publisher.deinit();
     for (data) |byte| try publisher.write(&.{byte});
-    var plan = try publisher.finishPlan();
-    defer plan.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 0), plan.new_xorbs.len);
+    _ = try packing.endFile(&publisher);
+    try packing.seal();
+    const plan = packing.batch.plans.keys()[0];
+    try std.testing.expectEqual(@as(usize, 0), packing.writer.xorbs.items.len);
     try std.testing.expectEqual(@as(usize, 1), plan.file.segments.len);
     try std.testing.expectEqual(
         @as(u32, @intCast(chunked.len)),
@@ -924,7 +910,9 @@ test "Publisher sliding window matches across the old batch boundary" {
     var context = Context{ .index = &index };
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .dedup_source = .init(&context),
     });
@@ -986,15 +974,18 @@ test "Publisher checks every remaining prefix after a dedup match" {
 
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .dedup_source = .init(&context),
     });
     defer publisher.deinit();
     try publisher.write(data);
-    var plan = try publisher.finishPlan();
-    defer plan.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 0), plan.new_xorbs.len);
+    _ = try packing.endFile(&publisher);
+    try packing.seal();
+    const plan = packing.batch.plans.keys()[0];
+    try std.testing.expectEqual(@as(usize, 0), packing.writer.xorbs.items.len);
     try std.testing.expectEqual(original_xorbs.items.len, plan.file.segments.len);
     for (plan.file.segments, original_xorbs.items) |segment, object| {
         try std.testing.expectEqual(object.hash, segment.xorb_hash);
@@ -1095,14 +1086,12 @@ fn compareMaxChunkEntryPoints(allocator: std.mem.Allocator) !MaxChunkComparison 
     };
     errdefer result.deinit(allocator);
     try xet.store.publish(allocator, &result.package, result.packed_store.store());
-    var publisher = try xet.store.Publisher.init(
-        allocator,
-        result.streamed.store(),
-        xet.store.PublisherOptions.fromPack(opts),
-    );
+    var packing = result.streamed.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(xet.store.PublisherOptions.fromPack(opts));
     defer publisher.deinit();
     try publisher.write(data);
-    result.result = try publisher.finish();
+    result.result = try support.publishFile(&packing, &publisher);
     try std.testing.expectEqual(result.package.file_hash, result.result.file_hash);
     try reconstructCapturedPackage(allocator, &result.packed_store, result.package.file_hash, data);
     try reconstructCapturedPackage(allocator, &result.streamed, result.result.file_hash, data);
@@ -1150,7 +1139,9 @@ test "an open Xorb can surround a stored run" {
     var index = xet.dedup.SessionIndex.init(a);
     defer index.deinit();
     var fixed = try xet.chunker.Fixed.init(1);
-    var file = try xet.store.Publisher.init(a, destination.store(), .{
+    var packing = destination.packing(a);
+    defer packing.deinit();
+    var file = try packing.begin(.{
         .strategy = fixed.strategy(),
         .dedup_source = index.source(),
     });
@@ -1160,10 +1151,11 @@ test "an open Xorb can surround a stored run" {
     try file.write("aa");
     try file.reuse(.{ .xorb_hash = stored, .chunk_index_start = 7, .nodes = &.{.{ .hash = xet.hash.data("b"), .size = 1 }} });
     try file.write("c");
-    var plan = try file.finishPlan();
-    defer plan.deinit(a);
-    try std.testing.expectEqual(1, plan.new_xorbs.len);
-    const open = plan.new_xorbs[0].hash;
+    _ = try packing.endFile(&file);
+    try packing.seal();
+    const plan = packing.batch.plans.keys()[0];
+    try std.testing.expectEqual(1, packing.writer.xorbs.items.len);
+    const open = packing.writer.xorbs.items[0].hash;
     try std.testing.expectEqual(4, plan.file.segments.len);
     for (plan.file.segments, [_]xet.Hash{ open, open, stored, open }, [_]u32{ 0, 0, 7, 1 }) |segment, hash, start| {
         try std.testing.expectEqual(hash, segment.xorb_hash);
@@ -1195,7 +1187,9 @@ test "dedup skips known misses but keeps lookahead across writes for possible ma
     var fixed = try xet.chunker.Fixed.init(1);
     var destination = support.MemoryStore{ .allocator = a };
     defer destination.deinit();
-    var file = try xet.store.Publisher.init(a, destination.store(), .{
+    var packing = destination.packing(a);
+    defer packing.deinit();
+    var file = try packing.begin(.{
         .strategy = fixed.strategy(),
         .dedup_source = .init(&index),
     });
@@ -1205,11 +1199,12 @@ test "dedup skips known misses but keeps lookahead across writes for possible ma
     try file.write("b");
     try std.testing.expectEqual(1, file.pending_bytes);
     try file.write("cd");
-    var plan = try file.finishPlan();
-    defer plan.deinit(a);
+    _ = try packing.endFile(&file);
+    try packing.seal();
+    const plan = packing.batch.plans.keys()[0];
     try std.testing.expectEqual(1, index.queries);
-    try std.testing.expectEqual(1, plan.new_xorbs.len);
-    try std.testing.expectEqual(2, plan.new_xorbs[0].chunks.len);
+    try std.testing.expectEqual(1, packing.writer.xorbs.items.len);
+    try std.testing.expectEqual(2, packing.writer.xorbs.items[0].chunks.len);
     try std.testing.expectEqual(2, plan.file.segments[2].chunk_index_end);
     try std.testing.expectEqual(xet.hash.data("existing"), plan.file.segments[2].xorb_hash);
 }
@@ -1227,7 +1222,9 @@ test "prepared input joins whole-file hashing on success and store failure" {
     for ([_]bool{ false, true }) |fail| {
         var destination = support.MemoryStore{ .allocator = a, .fail_on_put = if (fail) 0 else null };
         defer destination.deinit();
-        var file = try xet.store.Publisher.init(a, destination.store(), .{
+        var packing = destination.packing(a);
+        defer packing.deinit();
+        var file = try packing.begin(.{
             .compute = .{ .io = std.testing.io },
             .max_xorb_chunks = 1,
         });
@@ -1252,7 +1249,9 @@ test "incremental dedup bounds copied bytes and releases the input after each wr
     defer index.deinit();
     var source = index.source();
     source.may_contain_fn = null;
-    var file = try xet.store.Publisher.init(a, destination.store(), .{ .dedup_source = source });
+    var packing = destination.packing(a);
+    defer packing.deinit();
+    var file = try packing.begin(.{ .dedup_source = source });
     defer file.deinit();
     const buf = try a.alloc(u8, 128 * 1024);
     defer a.free(buf);
@@ -1265,12 +1264,13 @@ test "incremental dedup bounds copied bytes and releases the input after each wr
         @memset(buf, 0xff);
         try std.testing.expect(file.pending_bytes > 0 and file.pending_bytes <= 1024 * 1024);
     }
-    var plan = try file.finishPlan();
-    defer plan.deinit(a);
+    _ = try packing.endFile(&file);
+    try packing.seal();
+    const plan = packing.batch.plans.keys()[0];
     try std.testing.expectEqual(0, file.pending_bytes);
     try std.testing.expectEqual(try expected.fileHash(), plan.file.hash);
     var count: usize = 0;
-    for (destination.objects.items, plan.new_xorbs) |stored, object| {
+    for (destination.objects.items, packing.writer.xorbs.items) |stored, object| {
         var decoded = try xet.xorb.decodeRange(a, stored.data, 0, @intCast(object.chunks.len));
         defer decoded.deinit(a);
         for (0..object.chunks.len) |i| {
@@ -1287,7 +1287,9 @@ test "a flush resolves only the segment the open Xorb owns" {
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     var fixed = try xet.chunker.Fixed.init(1);
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .max_xorb_chunks = 1,
         .strategy = fixed.strategy(),
@@ -1300,27 +1302,23 @@ test "a flush resolves only the segment the open Xorb owns" {
     try std.testing.expectEqual(plan.file.segments.len, publisher.resolve_visits);
 }
 
-test "takeXorbs resets the rollback floor to the empty writer" {
+test "the next batch rolls back to an empty writer" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
-    defer writer.deinit();
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var first = try packing.begin(.{ .max_xorb_chunks = 1 });
+    defer first.deinit();
+    try first.write("a");
+    _ = try support.publishFile(&packing, &first);
+    try std.testing.expectEqual(1, packing.writer.xorbs.items.len);
 
-    try writer.add(.{ .data = "a", .hash = xet.hash.data("a") });
-    _ = try writer.flush();
-    try writer.mark();
-    const taken = try writer.takeXorbs();
-    defer {
-        for (taken) |object| object.deinit(allocator);
-        allocator.free(taken);
-    }
-    try std.testing.expectEqual(@as(usize, 1), taken.len);
-
-    try writer.add(.{ .data = "b", .hash = xet.hash.data("b") });
-    try writer.rollback();
-    try std.testing.expectEqual(@as(usize, 0), writer.xorbs.items.len);
-    try std.testing.expectEqual(@as(u32, 0), writer.count());
+    packing.nextBatch();
+    try packing.writer.add(.{ .data = "b", .hash = xet.hash.data("b") });
+    try packing.writer.rollback();
+    try std.testing.expectEqual(0, packing.writer.xorbs.items.len);
+    try std.testing.expectEqual(0, packing.writer.count());
 }
 
 test "acceptPlan before finishPlan is refused" {
@@ -1329,23 +1327,23 @@ test "acceptPlan before finishPlan is refused" {
     defer destination.deinit();
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
-    const opts: xet.store.PublisherOptions = .{ .compression = .none, .xorb_writer = &writer };
+    const opts: xet.store.PublisherOptions = .{ .compression = .none };
 
-    var first = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var first = try xet.store.Publisher.init(allocator, &writer, opts);
     defer first.deinit();
     try first.write("a");
 
     try std.testing.expectError(error.PlanNotFinished, first.acceptPlan());
     try std.testing.expectError(
         error.ActivePublisher,
-        xet.store.Publisher.init(allocator, destination.store(), opts),
+        xet.store.Publisher.init(allocator, &writer, opts),
     );
 
     var first_plan = try first.finishPlan();
     defer first_plan.deinit(allocator);
     try first.acceptPlan();
 
-    var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var second = try xet.store.Publisher.init(allocator, &writer, opts);
     defer second.deinit();
     try second.write("b");
     var second_plan = try second.finishPlan();
@@ -1366,7 +1364,7 @@ test "acceptPlan before finishPlan is refused" {
     defer batch.deinit();
     try batch.append(&first_plan);
     try batch.append(&second_plan);
-    try batch.finishWith(writer.xorbs.items);
+    try batch.finish(writer.xorbs.items);
     try reconstructCapturedPackage(allocator, &destination, first_hash, "a");
     try reconstructCapturedPackage(allocator, &destination, second_hash, "b");
 }
@@ -1423,7 +1421,7 @@ test "a duplicate chunk flushed through a second writer reaches that writer's st
 test "the shared writer claim survives finalization until the plan is accepted" {
     const allocator = std.testing.allocator;
     const Reenter = struct {
-        destination: *support.MemoryStore = undefined,
+        writer: *xet.store.XorbWriter,
         opts: xet.store.PublisherOptions = undefined,
         owner: ?*xet.store.Publisher = null,
         accept: ?anyerror = null,
@@ -1439,11 +1437,7 @@ test "the shared writer claim survives finalization until the plan is accepted" 
             if (self.owner) |owner| {
                 self.accept = if (owner.acceptPlan()) |_| null else |err| err;
             }
-            if (xet.store.Publisher.init(
-                self.destination.allocator,
-                self.destination.store(),
-                self.opts,
-            )) |publisher| {
+            if (xet.store.Publisher.init(self.writer.allocator, self.writer, self.opts)) |publisher| {
                 var claimed = publisher;
                 claimed.deinit();
                 self.during = null;
@@ -1455,14 +1449,13 @@ test "the shared writer claim survives finalization until the plan is accepted" 
     defer destination.deinit();
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
-    var state = Reenter{ .destination = &destination };
+    var state = Reenter{ .writer = &writer };
     const opts: xet.store.PublisherOptions = .{
         .compression = .none,
         .strategy = state.strategy(),
-        .xorb_writer = &writer,
     };
     state.opts = opts;
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var publisher = try xet.store.Publisher.init(allocator, &writer, opts);
     defer publisher.deinit();
     state.owner = &publisher;
     try publisher.write("kept");
@@ -1473,11 +1466,11 @@ test "the shared writer claim survives finalization until the plan is accepted" 
     try std.testing.expectEqual(@as(?anyerror, error.ActivePublisher), state.during);
     try std.testing.expectError(
         error.ActivePublisher,
-        xet.store.Publisher.init(allocator, destination.store(), opts),
+        xet.store.Publisher.init(allocator, &writer, opts),
     );
 
     try publisher.acceptPlan();
-    var second = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var second = try xet.store.Publisher.init(allocator, &writer, opts);
     second.deinit();
 }
 
@@ -1505,10 +1498,9 @@ test "acceptPlan from a finalization callback neither commits nor leaks chunks" 
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
     var state = Reenter{};
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var publisher = try xet.store.Publisher.init(allocator, &writer, .{
         .compression = .none,
         .strategy = state.strategy(),
-        .xorb_writer = &writer,
     });
     state.publisher = &publisher;
     try publisher.write("abandoned");
@@ -1549,10 +1541,9 @@ test "abort from the final boundary callback refuses to build a plan" {
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
     var state = Aborting{};
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var publisher = try xet.store.Publisher.init(allocator, &writer, .{
         .compression = .none,
         .strategy = state.strategy(),
-        .xorb_writer = &writer,
     });
     state.publisher = &publisher;
     try publisher.write("abandoned");
@@ -1561,42 +1552,6 @@ test "abort from the final boundary callback refuses to build a plan" {
     publisher.deinit();
     try std.testing.expectEqual(@as(u32, 0), writer.count());
     try std.testing.expectEqual(@as(usize, 0), writer.xorbs.items.len);
-}
-
-test "an unshared publisher cancelled by its final callback keeps no plan" {
-    const allocator = std.testing.allocator;
-    const Aborting = struct {
-        publisher: ?*xet.store.Publisher = null,
-        aborted: bool = false,
-
-        fn strategy(self: *@This()) xet.chunker.Strategy {
-            return .{ .context = self, .next_fn = next };
-        }
-
-        fn next(raw: *anyopaque, _: []const u8, input: []const u8) !?usize {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (input.len != 0) return input.len;
-            if (!self.aborted) {
-                self.aborted = true;
-                self.publisher.?.abort();
-            }
-            return null;
-        }
-    };
-    var destination = support.MemoryStore{ .allocator = allocator };
-    defer destination.deinit();
-    var state = Aborting{};
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
-        .compression = .none,
-        .strategy = state.strategy(),
-    });
-    defer publisher.deinit();
-    state.publisher = &publisher;
-    try publisher.write("abandoned");
-
-    try std.testing.expectError(error.WriteFailed, publisher.finish());
-    try std.testing.expectEqual(@as(usize, 0), destination.count(.xorb));
-    try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
 }
 
 test "abort from a boundary callback fails the write that triggered it" {
@@ -1622,10 +1577,9 @@ test "abort from a boundary callback fails the write that triggered it" {
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
     var state = Aborting{};
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var publisher = try xet.store.Publisher.init(allocator, &writer, .{
         .compression = .none,
         .strategy = state.strategy(),
-        .xorb_writer = &writer,
     });
     state.publisher = &publisher;
 
@@ -1663,24 +1617,29 @@ test "abort from a store listener refuses the finish that emitted it" {
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     var state = Aborting{};
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
+    var packing = destination.packing(allocator);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .compression = .none,
         .operation_listener = .{ .context = &state, .callback = Aborting.callback },
-        .new_xorb_listener = .{ .context = &state, .callback = Aborting.newXorb },
+        .max_xorb_chunks = 1,
     });
+    packing.writer.new_xorb_listener = .{ .context = &state, .callback = Aborting.newXorb };
     defer publisher.deinit();
     state.publisher = &publisher;
     try publisher.write("abandoned");
 
-    try std.testing.expectError(error.WriteFailed, publisher.finish());
+    try std.testing.expectError(error.WriteFailed, support.publishFile(&packing, &publisher));
     try std.testing.expectEqual(@as(usize, 0), state.announced);
+    try std.testing.expect(packing.writer.op_listener == null);
+    try std.testing.expectEqual(0, packing.writer.xorbs.items.len);
     try std.testing.expectEqual(@as(usize, 0), destination.count(.shard));
 }
 
 test "a store listener's abort keeps the claim until its callback returns" {
     const allocator = std.testing.allocator;
     const Aborting = struct {
-        destination: *support.MemoryStore = undefined,
+        writer: *xet.store.XorbWriter,
         opts: xet.store.PublisherOptions = undefined,
         owner: ?*xet.store.Publisher = null,
         during: ?anyerror = null,
@@ -1694,11 +1653,7 @@ test "a store listener's abort keeps the claim until its callback returns" {
                 if (self.owner) |owner| {
                     self.owner = null;
                     owner.abort();
-                    if (xet.store.Publisher.init(
-                        self.destination.allocator,
-                        self.destination.store(),
-                        self.opts,
-                    )) |value| {
+                    if (xet.store.Publisher.init(self.writer.allocator, self.writer, self.opts)) |value| {
                         var other = value;
                         other.deinit();
                         self.during = null;
@@ -1712,15 +1667,14 @@ test "a store listener's abort keeps the claim until its callback returns" {
     defer destination.deinit();
     var writer = xet.store.XorbWriter.init(allocator, destination.store(), .none);
     defer writer.deinit();
-    var state = Aborting{ .destination = &destination };
+    var state = Aborting{ .writer = &writer };
     const opts: xet.store.PublisherOptions = .{
         .compression = .none,
         .max_xorb_chunks = 1,
         .operation_listener = .{ .context = &state, .callback = Aborting.callback },
-        .xorb_writer = &writer,
     };
     state.opts = opts;
-    var publisher = try xet.store.Publisher.init(allocator, destination.store(), opts);
+    var publisher = try xet.store.Publisher.init(allocator, &writer, opts);
     defer publisher.deinit();
     state.owner = &publisher;
     try publisher.write("abandoned");
@@ -1739,7 +1693,9 @@ test "short final writes honor custom boundaries and optional shard SHA-256" {
         defer chunks.deinit(a);
         var store = support.MemoryStore{ .allocator = a };
         defer store.deinit();
-        var pub_ = try xet.store.Publisher.init(a, store.store(), .{
+        var packing = store.packing(a);
+        defer packing.deinit();
+        var pub_ = try packing.begin(.{
             .chunks = &chunks,
             .strategy = fixed.strategy(),
             .sha256 = sha,

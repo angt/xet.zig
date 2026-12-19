@@ -308,7 +308,7 @@ test "HTTP flushBatch publishes committed files and preserves all result IDs" {
     const first = try file.finish();
     try session.flushBatch();
     try session.flushBatch();
-    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.capacity);
+    try std.testing.expectEqual(@as(usize, 0), session.core.packing.batch.plans.capacity());
     try support.addBytes(&session, "ABC");
     try session.finish();
     try std.testing.expectError(error.AlreadyFinished, session.flushBatch());
@@ -1078,7 +1078,7 @@ fn exerciseAbandonedFinish(offset: ?usize) !usize {
     session.results_list.shrinkAndFree(tracker.allocator(), session.results_list.items.len);
     session.core.packing.batch.plans.shrinkAndFree(
         tracker.allocator(),
-        session.core.packing.batch.plans.items.len,
+        session.core.packing.batch.plans.count(),
     );
     session.core.packing.batch.waiting.shrinkAndFree(
         tracker.allocator(),

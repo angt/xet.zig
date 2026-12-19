@@ -21,7 +21,9 @@ fn exerciseGlobalAllocationFailure(fail_at: ?usize) !usize {
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     _ = {
-        var publisher = try xet.store.Publisher.init(tracker.allocator(), destination.store(), .{
+        var packing = destination.packing(tracker.allocator());
+        defer packing.deinit();
+        var publisher = try packing.begin(.{
             .compression = .none,
             .dedup_source = .init(&index),
         });
@@ -62,20 +64,23 @@ test "publishing ABC reuses one segment after AD shadows its first chunk" {
         });
     }
     var fixed = try xet.chunker.Fixed.init(1);
-    var publisher = try xet.store.Publisher.init(a, xet.store.noStore(), .{
+    var packing = xet.store.Packing.init(a, xet.store.noStore(), xet.store.noStore(), .none);
+    defer packing.deinit();
+    var publisher = try packing.begin(.{
         .strategy = fixed.strategy(),
         .dedup_source = index.source(),
     });
     defer publisher.deinit();
     try publisher.write("ABC");
-    var plan = try publisher.finishPlan();
-    defer plan.deinit(a);
+    _ = try packing.endFile(&publisher);
+    try packing.seal();
+    const plan = packing.batch.plans.keys()[0];
     try std.testing.expectEqual(@as(usize, 1), plan.file.segments.len);
     const term = plan.file.segments[0];
     try std.testing.expectEqual(xet.hash.data("ABC"), term.xorb_hash);
     try std.testing.expectEqual(@as(u32, 0), term.chunk_index_start);
     try std.testing.expectEqual(@as(u32, 3), term.chunk_index_end);
-    try std.testing.expectEqual(@as(usize, 0), plan.new_xorbs.len);
+    try std.testing.expectEqual(@as(usize, 0), packing.writer.xorbs.items.len);
 }
 
 test "Client.upload reuses a server-provided global chunk match" {
