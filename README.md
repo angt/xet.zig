@@ -311,9 +311,10 @@ the first range. Cached data and files that fit in the writer's unused
 buffer need no extra staging.
 
 Set `client.prefetch_bytes` before sharing the client. This per-file
-target defaults to 128 MiB outside the cache. Ordered downloads divide
-it by the largest decoded term. Positional writes budget 4 MiB per
-worker. Zero turns off read-ahead on these paths. A single term can
+target defaults to 128 MiB outside the cache. Ordered reads reserve the
+bytes staged for each range until consumed. Up to eight positional
+workers reserve 4 MiB each for remote reads or up to 256 KiB for local
+reads. Zero turns off read-ahead on these paths. A single term can
 always make progress. Cache storage, repeated ranges, transport buffers
 and verification use separate memory. For a strict allocation budget,
 supply a bounded allocator and handle `error.OutOfMemory`.
@@ -874,12 +875,12 @@ try upload.finish();
   total number of background tasks.
 
 - `staging_bytes` defaults to 128 MiB. Queued Xorbs charge their encoded
-  size until reaped. Ordered reads reserve the largest decoded term per
-  slot and positional reads reserve 4 MiB per worker. If space is tight,
-  a transfer shrinks its window or streams synchronously. Zero disables
-  this staging. Decoded cache entries, reuse buffers, the Xorb being
-  packed, metadata, transport and caller buffers have separate
-  lifetimes. Use a bounded allocator for a hard allocation limit.
+  size until reaped. Downloads return staging as workers finish or
+  ordered ranges are consumed. If space is tight, a transfer shrinks its
+  window or streams synchronously. Zero disables this staging. Decoded
+  cache entries, retained buffers, reuse buffers, the Xorb being packed,
+  metadata, transport and caller buffers have separate lifetimes. Use a
+  bounded allocator for a hard allocation limit.
 
 Use thread-safe allocators and callbacks for concurrent work. Configure
 limits once before starting workers. Separate credentials and caches

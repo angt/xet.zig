@@ -493,23 +493,6 @@ pub const Client = struct {
         });
     }
 
-    const Window = struct { count: usize = 1, bytes: usize = 0 };
-
-    fn prefetch(self: *Client, limit: usize, size: usize) Window {
-        const wanted = @min(self.requestLimit(limit), self.prefetch_bytes / size);
-        if (wanted < 2) return .{};
-        const n = budgets.reserve(self.budget, self.http_client.io, size, wanted);
-        if (n == 0) return .{};
-        return .{ .count = n, .bytes = n * size };
-    }
-
-    fn fileWindow(self: *Client, terms: []const recon.Term, limit: usize) Window {
-        if (terms.len <= 1) return .{};
-        var largest: usize = 1;
-        for (terms) |term| largest = @max(largest, term.unpacked_length);
-        return self.prefetch(@min(limit, terms.len), largest);
-    }
-
     fn downloadPlan(
         self: *Client,
         plan: *const recon.Plan,
@@ -529,7 +512,9 @@ pub const Client = struct {
         }
         var progress: metrics.Progress = .{ .stats = self.stats };
         errdefer progress.rollback();
-        var options: concurrent.ConsumeOptions = .{
+        const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
+        const n = try concurrent.consumeFile(self.allocator, self.http_client.io, plan, opener_, sink, .{
+            .window = self.requestLimit(opts.window),
             .progress = if (self.stats != null) &progress else null,
             .compute = self.compute(),
             .local = local,
@@ -538,24 +523,7 @@ pub const Client = struct {
             .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
             .strategy = opts.strategy,
             .chunks = opts.chunks,
-        };
-        const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
-        const io = self.http_client.io;
-        if (opts.range == null and opts.strategy == null and plan.terms.len > 1) {
-            if (fileWriter(sink)) |out| {
-                const slots = self.prefetch(@min(opts.window, plan.terms.len), concurrent.frame_buffer_size);
-                defer budgets.releaseBytes(self.budget, io, slots.bytes);
-                options.window = slots.count;
-                if (try concurrent.writeFile(self.allocator, io, plan, opener_, out, options)) |n| {
-                    progress.finish(n, true);
-                    return n;
-                }
-            }
-        }
-        const window = self.fileWindow(plan.terms, if (local != null) @min(opts.window, 4) else opts.window);
-        defer budgets.releaseBytes(self.budget, io, window.bytes);
-        options.window = window.count;
-        const n = try concurrent.consumeFile(self.allocator, io, plan, opener_, sink, options);
+        });
         progress.finish(n, plan.file_hash != null);
         return n;
     }
@@ -828,11 +796,6 @@ pub const Client = struct {
 };
 
 // File.Writer.drain recovers the same parent from the interface.
-fn fileWriter(w: *std.Io.Writer) ?*std.Io.File.Writer {
-    if (w.vtable.drain != std.Io.File.Writer.drain) return null;
-    return @alignCast(@fieldParentPtr("interface", w));
-}
-
 // Speculative bytes must fit in the writer's buffer or be safe to overwrite.
 const Checkpoint = union(enum) {
     buffered: usize,
@@ -840,7 +803,7 @@ const Checkpoint = union(enum) {
     fan: *Fan,
 
     fn save(w: *std.Io.Writer, size: u64) std.Io.File.StatError!?Checkpoint {
-        if (fileWriter(w)) |out| {
+        if (concurrent.fileWriter(w)) |out| {
             if (!try concurrent.canOverwrite(out)) return null;
             return .{ .file = .{ .out = out, .pos = out.logicalPos() } };
         }
@@ -2391,29 +2354,6 @@ fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Obj
     try tmp.replace(io);
 }
 
-test "whole-file prefetch fits two maximum-size Xorbs and respects smaller windows" {
-    var client = try Client.init(std.testing.allocator, std.testing.io, "", "");
-    defer client.deinit();
-    var terms: [32]recon.Term = @splat(.{
-        .hash = hashing.zero,
-        .range = .{ .start = 0, .end = 1 },
-        .unpacked_length = 8 << 20,
-    });
-    try std.testing.expectEqual(1, client.fileWindow(&.{}, 16).count);
-    try std.testing.expectEqual(5, client.fileWindow(terms[0..5], 16).count);
-    try std.testing.expectEqual(16, client.fileWindow(&terms, 16).count);
-    client.prefetch_bytes = 24 << 20;
-    try std.testing.expectEqual(3, client.fileWindow(&terms, 16).count);
-    client.prefetch_bytes = 0;
-    try std.testing.expectEqual(1, client.fileWindow(&terms, 16).count);
-    terms[31].unpacked_length = 64 << 20;
-    client.prefetch_bytes = 32 << 20;
-    try std.testing.expectEqual(1, client.fileWindow(&terms, 16).count);
-    client.prefetch_bytes = 128 << 20;
-    try std.testing.expectEqual(2, client.fileWindow(&terms, 16).count);
-    try std.testing.expectEqual(1, client.fileWindow(&terms, 1).count);
-}
-
 test "parsePlan releases terms locations and URLs after final validation failure" {
     const allocator = std.testing.allocator;
     const hash = "cfc5d07f6f03c29bbf424132963fe08d19a37d5757aaf520bf08119f05cd56d6";
@@ -3879,11 +3819,10 @@ test "shared budget divides staging between upload queues and download windows" 
         queue.budget = &budget;
         try queue.enqueue(item, null);
         try std.testing.expectEqual(5, budget.staged);
-        const window = client.prefetch(10, 3);
-        defer budgets.releaseBytes(&budget, io, window.bytes);
-        try std.testing.expectEqual(2, window.count);
+        try std.testing.expect(budgets.reserve(client.budget, io, 6));
+        defer budgets.releaseBytes(client.budget, io, 6);
         try std.testing.expectEqual(11, budget.staged);
-        try std.testing.expectEqual(1, client.prefetch(10, 1).count);
+        try std.testing.expect(!budgets.reserve(client.budget, io, 2));
         var other = try concurrent.UploadStore.init(a, io, storage.noStore(), upload.limits);
         defer other.deinit();
         other.budget = &budget;
@@ -3892,9 +3831,8 @@ test "shared budget divides staging between upload queues and download windows" 
         try std.testing.expectEqual(11, budget.staged);
     }
     try std.testing.expectEqual(0, budget.staged);
-    const full = client.prefetch(10, 2);
-    try std.testing.expectEqual(6, full.count);
-    budgets.releaseBytes(&budget, io, full.bytes);
+    try std.testing.expect(budgets.reserve(&budget, io, 12));
+    budgets.releaseBytes(&budget, io, 12);
     try std.testing.expectEqual(0, budget.staged);
 }
 

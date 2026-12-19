@@ -49,17 +49,15 @@ pub fn release(budget: ?*Budget, io: Io) void {
     b.available.signal(io);
 }
 
-// Reserve only whole buffers. A single upload can be queued, but parallel
-// read-ahead needs at least two slots to improve on serial streaming.
-pub fn reserve(budget: ?*Budget, io: Io, size: usize, count: usize) usize {
-    const b = budget orelse return count;
-    if (size == 0) return count;
+// Staging never waits for another transfer to make progress.
+pub fn reserve(budget: ?*Budget, io: Io, bytes: usize) bool {
+    const b = budget orelse return true;
+    if (bytes == 0) return true;
     b.mutex.lockUncancelable(io);
     defer b.mutex.unlock(io);
-    const n = @min(count, (b.staging_bytes - b.staged) / size);
-    if (n == 1 and count > 1) return 0;
-    b.staged += n * size;
-    return n;
+    if (bytes > b.staging_bytes - b.staged) return false;
+    b.staged += bytes;
+    return true;
 }
 
 pub fn releaseBytes(budget: ?*Budget, io: Io, size: usize) void {
