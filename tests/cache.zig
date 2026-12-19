@@ -344,6 +344,15 @@ test "Xorb cache verifies repeated subranges across frame groups and partial chu
         try std.testing.expectEqualSlices(u8, data, sink.buffered());
         try std.testing.expectEqualSlices(xet.hash.Node, expected.items, manifest.items);
         try std.testing.expectEqual(1, c.stats().entries);
+
+        // A warm read has only frame offsets, including two nonzero starts.
+        if (compute == null) {
+            var read_back = (try c.borrowPlan(a, &plan, s.opener(), .{
+                .compute = .{ .io = io, .min_bytes = 0 },
+            })).?;
+            defer read_back.release();
+            try std.testing.expectEqual(data.len, read_back.reused);
+        }
     }
     try std.testing.expectEqual(cases.len, s.opens.load(.monotonic));
 }

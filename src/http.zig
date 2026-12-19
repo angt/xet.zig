@@ -83,7 +83,8 @@ pub const Client = struct {
         /// Appends whole-file chunks in order with the client allocator. Discard new
         /// entries on error. Incompatible with `range`.
         chunks: ?*std.ArrayList(hashing.Node) = null,
-        /// Maximum concurrent reconstruction terms. One selects serial processing.
+        /// Maximum concurrent reconstruction terms. One keeps requests serial.
+        /// Verification can still use multiple compute lanes.
         /// Whole-file prefetch scales down for large terms and fast plan requests.
         /// Zero is invalid.
         window: usize = 8,
@@ -532,6 +533,8 @@ pub const Client = struct {
             .progress = if (self.stats != null) &progress else null,
             .compute = self.compute(),
             .local = local,
+            .prefetch_bytes = self.prefetch_bytes,
+            .budget = self.budget,
             .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
             .strategy = opts.strategy,
             .chunks = opts.chunks,
@@ -549,12 +552,7 @@ pub const Client = struct {
                 }
             }
         }
-        // A single large term can overlap decoding and hashing using two half buffers.
-        const window = if (local == null and plan.file_hash != null and opts.strategy == null and
-            plan.terms.len == 1 and plan.terms[0].unpacked_length >= verify.parallel_threshold)
-            self.prefetch(@min(opts.window, 2), concurrent.frame_buffer_size / 2)
-        else
-            self.fileWindow(plan.terms, if (local != null) @min(opts.window, 4) else opts.window);
+        const window = self.fileWindow(plan.terms, if (local != null) @min(opts.window, 4) else opts.window);
         defer budgets.releaseBytes(self.budget, io, window.bytes);
         options.window = window.count;
         const n = try concurrent.consumeFile(self.allocator, io, plan, opener_, sink, options);

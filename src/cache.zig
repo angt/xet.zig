@@ -139,6 +139,21 @@ const Entry = struct {
         return if (n == 0) 0 else @intCast(e.ends()[n - 1]);
     }
 
+    // A cached subrange can start at any frame. Rebase one group at a time.
+    fn verifyRange(e: *const Entry, v: *verify.Verifier, cpu: Compute, first: usize, last: usize) !void {
+        const limits = e.ends();
+        var pos = if (first == 0) 0 else limits[first - 1];
+        var i = first;
+        while (i < last) {
+            var offsets: [verify.frame_group]u64 = undefined;
+            const group = offsets[0..@min(offsets.len, last - i)];
+            for (group, limits[i..][0..group.len]) |*dst, end| dst.* = end - pos;
+            i += group.len;
+            try v.updateFrames(cpu, e.data()[@intCast(pos)..@intCast(limits[i - 1])], group);
+            pos = limits[i - 1];
+        }
+    }
+
     fn slice(e: *const Entry, term: recon.Term) []const u8 {
         return e.data()[e.offset(term.range.start)..e.offset(term.range.end)];
     }
@@ -494,7 +509,7 @@ const Batch = struct {
             defer opener.close(reader);
             var writer: Io.Writer = .fixed(data);
             if (b.verifier) |verifier| {
-                try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, verifier, ends);
+                try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, verifier, .{ .ends = ends });
                 continue;
             }
             const pipeline = b.compute != null and term.unpacked_length >= verify.parallel_threshold and loc.byte_range != null;
@@ -502,7 +517,7 @@ const Batch = struct {
             if (pipeline or part.repeated or prehash) {
                 part.nodes = try a.alloc(hashing.Node, ends.len);
                 if (pipeline) {
-                    try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, part.nodes, ends);
+                    try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, part.nodes, .{ .ends = ends });
                     continue;
                 }
             }
@@ -620,7 +635,7 @@ pub const ReadOptions = struct {
     /// Runtime for parallel verification. Defaults to the cache runtime.
     compute: ?Compute = null,
     /// Maximum concurrent fills. Above one, both the cache and transfer allocators
-    /// must be thread-safe. One disables parallel verification.
+    /// must be thread-safe. Verification uses the compute runtime independently.
     window: usize = 1,
     /// For whole-file plans, append the verified chunk sequence with the transfer
     /// allocator.
@@ -685,10 +700,13 @@ pub fn borrowPlan(
     var local: [8]Part = undefined;
     const parts = if (terms.len <= local.len) local[0..terms.len] else try a.alloc(Part, terms.len);
     defer if (terms.len > local.len) a.free(parts);
+    // A single fill verifies the resident bytes after decoding. This keeps
+    // both allocators exclusive without disabling parallel hashing.
+    const compute = opts.compute orelse Compute{ .io = c.io };
     var batch: Batch = .{
         .cache = c,
         .parts = parts,
-        .compute = if (plan.file_hash != null and opts.window > 1) opts.compute orelse Compute{ .io = c.io } else null,
+        .compute = if (plan.file_hash != null and opts.window > 1) compute else null,
     };
     for (parts, terms) |*part, term| part.location = try locator.find(term) orelse return error.MissingLocation;
     var outcome: Batch.Outcome = .release;
@@ -725,11 +743,9 @@ pub fn borrowPlan(
                 var n: usize = 0;
                 while (n < frames.len and frames[n].size != 0) n += 1;
                 try verifier.writeTerm(e.slice(term), frames[0..n], 1);
-            } else if (batch.compute != null and first == 0) {
-                try verifier.updateFrames(batch.compute.?, e.slice(term), e.ends()[0..last]);
-            } else {
-                try verifier.update(e.slice(term));
-            }
+            } else if (compute.width(term.unpacked_length) > 1) {
+                try e.verifyRange(verifier, compute, first, last);
+            } else try verifier.update(e.slice(term));
         };
         verifier.finish(root) catch |err| {
             if (err == error.HashMismatch and batch.joined) {

@@ -301,6 +301,15 @@ eight. A plan fetch under 16 ms caps the window at eight to limit
 contention. On slower connections, `.window = 16` allows 16 reads of 8
 MiB or two reads of 64 MiB with the default prefetch target.
 
+A window of one keeps requests serial. For large whole files, Xet can
+verify one group of frames while decoding the next. Set `compute.lanes`
+to one to keep verification inline. The two buffers share 2 MiB across
+terms or use 4 MiB for a single term. They count against both
+`client.prefetch_bytes` and `budget.staging_bytes`. If either limit is
+too low or the buffer allocation fails, Xet falls back before opening
+the first range. Cached data and files that fit in the writer's unused
+buffer need no extra staging.
+
 Set `client.prefetch_bytes` before sharing the client. This per-file
 target defaults to 128 MiB outside the cache. Ordered downloads divide
 it by the largest decoded term. Positional writes budget 4 MiB per

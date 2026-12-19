@@ -256,6 +256,9 @@ pub const ConsumeOptions = struct {
     local: ?Local = null,
     /// Runtime for parallel verification. Fetches always use the transfer runtime.
     compute: ?Compute = null,
+    /// Staging available for frame verification when no terms are prefetched.
+    budget: ?*budgets.Budget = null,
+    prefetch_bytes: usize = std.math.maxInt(usize),
     /// Terms fetched at once
     window: usize = 4,
     /// Bounds prefetched term data by `window * max_term_size`. Larger terms stream
@@ -289,32 +292,6 @@ pub fn consumeFile(
     sink: *std.Io.Writer,
     opts: ConsumeOptions,
 ) !u64 {
-    if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
-    if (opts.local) |local| {
-        if (local.offsets.len != plan.terms.len) return error.InvalidOptions;
-    } else if (plan.terms.len < 2) {
-        if (plan.terms.len == 0 or plan.file_hash == null or opts.strategy != null or
-            opts.window == 1 or plan.terms[0].unpacked_length < verify.parallel_threshold)
-            return recon.consumeRecording(allocator, plan, opener, sink, opts.strategy, opts.chunks, opts.progress);
-        try plan.validate();
-        const term = plan.terms[0];
-        const loc = recon.findLocation(plan.locations, term) orelse return error.MissingLocation;
-        if (loc.byte_range) |range| {
-            if (term.unpacked_length <= opts.max_term_size and
-                term.range.end - term.range.start <= constants.max_xorb_chunks and
-                try stream.rangeLength(range) <= opts.max_term_size)
-            {
-                var verifier = verify.Verifier.initWith(allocator, null, null);
-                verifier.chunks = opts.chunks;
-                defer verifier.deinit();
-                const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = range });
-                defer opener.close(source);
-                try streamFrames(allocator, opts.compute orelse Compute{ .io = io }, opener, term, loc, source, sink, &verifier, null);
-                try verifier.finish(plan.file_hash.?);
-                return term.unpacked_length;
-            }
-        }
-    }
     return consumePass(allocator, io, plan, opener, sink, opts, true);
 }
 
@@ -500,6 +477,8 @@ pub fn canOverwrite(out: *std.Io.File.Writer) !bool {
 
 /// Two alternating groups of decoded frames per streaming worker.
 pub const frame_buffer_size = 2 * verify.frame_group * constants.max_chunk_size;
+// Reuse a smaller pair across a sequence of requests.
+const serial_buffer_size = frame_buffer_size / 2;
 
 const positional_workers = 8;
 
@@ -728,7 +707,7 @@ fn writeRange(
             .byte_range = loc.byte_range,
         });
         defer opener.close(source);
-        try streamFrames(a, compute, opener, term, loc, source, &sink, &collector, null);
+        try streamFrames(a, compute, opener, term, loc, source, &sink, &collector, .{});
     }
     // Only EOF can turn a partial chunk into a complete node.
     if (last) try collector.finish();
@@ -745,7 +724,7 @@ pub fn streamFrames(
     source: *std.Io.Reader,
     sink: anytype,
     target: anytype,
-    frame_ends: ?[]u64,
+    opts: struct { ends: ?[]u64 = null, buffer: ?[]u8 = null },
 ) !void {
     const io = compute.io;
     const range = loc.byte_range.?;
@@ -755,13 +734,14 @@ pub fn streamFrames(
         .limited64(try stream.rangeLength(range)),
         &buffer,
     );
-    const group = verify.frame_group;
-    const capacity = frame_buffer_size / 2;
-    var ends: [2][group]u64 = undefined;
     const direct = @TypeOf(sink) == *std.Io.Writer and
         sink.buffer.len - sink.end >= term.unpacked_length;
-    const data: []u8 = if (direct) &.{} else try allocator.alloc(u8, 2 * capacity);
-    defer allocator.free(data);
+    const data: []u8 = if (direct) &.{} else opts.buffer orelse try allocator.alloc(u8, frame_buffer_size);
+    defer if (opts.buffer == null) allocator.free(data);
+    const capacity = data.len / 2;
+    const group: u32 = if (direct) verify.frame_group else @intCast(capacity / constants.max_chunk_size);
+    std.debug.assert(group > 0 and group <= verify.frame_group);
+    var ends: [2][verify.frame_group]u64 = undefined;
     var job: ?std.Io.Future(anyerror!void) = null;
     defer if (job) |*active| active.await(io) catch {};
     var slot: usize = 0;
@@ -789,7 +769,7 @@ pub fn streamFrames(
             else => return err,
         };
         if (total > term.unpacked_length) return error.SizeMismatch;
-        if (frame_ends) |offsets| {
+        if (opts.ends) |offsets| {
             const start = offsets.len - remaining;
             const base = total - out.end;
             for (offsets[start..][0..count], ends[slot][0..count]) |*dst, end| dst.* = base + end;
@@ -825,6 +805,38 @@ pub fn streamFrames(
     }
 }
 
+// Keep one verifier across terms, including split chunks and a short tail.
+fn streamFile(
+    a: std.mem.Allocator,
+    plan: *const recon.Plan,
+    locator: *recon.Locator,
+    cpu: Compute,
+    buffer: []u8,
+    opener: stream.Opener,
+    sink: *std.Io.Writer,
+    opts: ConsumeOptions,
+) !u64 {
+    var check: verify.Verifier = .{ .allocator = a, .output = sink, .chunks = opts.chunks };
+    defer check.deinit();
+    var written: u64 = 0;
+    for (plan.terms) |term| {
+        const loc = try locator.find(term) orelse return error.MissingLocation;
+        const reader = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
+        defer opener.close(reader);
+        if (term.unpacked_length >= verify.parallel_threshold) {
+            try streamFrames(a, cpu, opener, term, loc, reader, sink, &check, .{ .buffer = buffer });
+        } else {
+            const n = recon.decodeLocatedTerm(a, term, loc, reader, &check.interface) catch |err|
+                return if (err == error.ReadFailed) opener.readError(reader, err) else check.failure(err);
+            if (n != term.unpacked_length) return error.SizeMismatch;
+        }
+        written += term.unpacked_length;
+        if (opts.progress) |p| p.update(written);
+    }
+    try check.finish(plan.file_hash.?);
+    return written;
+}
+
 fn consumePass(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -835,10 +847,14 @@ fn consumePass(
     repeatable: bool,
 ) !u64 {
     if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
+    if (opts.local) |local| {
+        if (local.offsets.len != plan.terms.len) return error.InvalidOptions;
+    }
     var locator = recon.Locator.init(allocator, plan.locations);
     defer locator.deinit();
     const wanted = try plan.indexedLength(&locator);
-    if (wanted == 0)
+    if (wanted == 0 or (repeatable and opts.local == null and plan.terms.len == 1 and
+        (plan.file_hash == null or opts.strategy != null or wanted < verify.parallel_threshold)))
         return recon.consumeRecording(allocator, plan, opener, sink, opts.strategy, opts.chunks, opts.progress);
     const end = plan.offset_into_first_range + wanted;
     var needed: usize = 0;
@@ -853,8 +869,11 @@ fn consumePass(
         while (skip >= plan.terms[first].unpacked_length) : (first += 1)
             skip -= plan.terms[first].unpacked_length;
     }
+    const serial = opts.local == null and (opts.window == 1 or (repeatable and plan.terms.len == 1));
+    const cpu = opts.compute orelse Compute{ .io = io };
+    var largest: u32 = 0;
     var hash_terms = plan.file_hash != null and opts.strategy == null and
-        (opts.local != null or (opts.window > 1 and wanted >= verify.parallel_threshold));
+        (opts.local != null or wanted >= verify.parallel_threshold);
     var reuse: Reuse = .{};
     defer reuse.deinit(allocator);
     const offsets = if (opts.local) |local| local.offsets else null;
@@ -868,12 +887,13 @@ fn consumePass(
         const size = try stream.rangeLength(byte_range);
         if (size > opts.max_term_size)
             return recon.consumeRecording(allocator, plan, opener, sink, opts.strategy, opts.chunks, opts.progress);
+        largest = @max(largest, term.unpacked_length);
         if (!repeatable or needed - first < 2) continue;
         if (offsets != null and offsets.?[i] != null) {
             run_head = null;
             continue;
         }
-        if (hash_terms) {
+        if (hash_terms and !serial) {
             if (run_head) |head| {
                 if (recon.RangeSet(recon.Term).contains(head, &term)) continue;
             }
@@ -882,12 +902,29 @@ fn consumePass(
         reuse.note(location);
     }
     if (reuse.selected.len != 0) try reuse.prepare(allocator, opts.max_term_size);
-    if (opts.window == 1 and reuse.ranges.len == 0 and opts.local == null) {
-        var serial = plan.*;
-        serial.terms = plan.terms[first..needed];
-        serial.offset_into_first_range = skip;
-        return recon.consumeRecording(allocator, &serial, opener, sink, opts.strategy, opts.chunks, opts.progress);
+    // A single request needs no task queue. Shared ranges still use the
+    // ordered reader so each signed range is fetched only once.
+    if (serial and reuse.ranges.len == 0) {
+        const size: usize = if (plan.terms.len == 1) frame_buffer_size else serial_buffer_size;
+        const bytes = if (sink.unusedCapacityLen() >= wanted) 0 else size;
+        if (repeatable and hash_terms and largest >= verify.parallel_threshold and
+            cpu.width(size / 2) > 1 and bytes <= opts.prefetch_bytes and
+            budgets.reserve(opts.budget, io, bytes, 1) != 0)
+        {
+            defer budgets.releaseBytes(opts.budget, io, bytes);
+            // Optional scratch must never force a second request.
+            const scratch = allocator.alloc(u8, bytes) catch null;
+            if (scratch) |buffer| {
+                defer allocator.free(buffer);
+                return streamFile(allocator, plan, &locator, cpu, buffer, opener.verified(), sink, opts);
+            }
+        }
+        var selected = plan.*;
+        selected.terms = plan.terms[first..needed];
+        selected.offset_into_first_range = skip;
+        return recon.consumeRecording(allocator, &selected, opener, sink, opts.strategy, opts.chunks, opts.progress);
     }
+    if (serial) hash_terms = false;
 
     var verifier: ?verify.Verifier = if (plan.file_hash != null)
         verify.Verifier.initWith(allocator, sink, opts.strategy)
@@ -904,7 +941,7 @@ fn consumePass(
         .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
-        .compute = opts.compute orelse Compute{ .io = io },
+        .compute = cpu,
         .skip = skip,
     };
     const window = @min(opts.window, needed - first);
@@ -994,7 +1031,7 @@ fn consumePass(
             const loc = task.location;
             const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
             defer opener.close(source);
-            try streamFrames(allocator, opts.compute orelse Compute{ .io = io }, opener, term, loc, source, sink, &verifier.?, null);
+            try streamFrames(allocator, cpu, opener, term, loc, source, sink, &verifier.?, .{});
             context.written += term.unpacked_length;
             consumed += 1;
             continue;
@@ -1184,7 +1221,7 @@ fn fetchInner(task: *TermTask) !void {
                 source,
                 &output,
                 &collector,
-                ends,
+                .{ .ends = ends },
             );
             task.aligned = task.isAligned();
             return;
@@ -2732,6 +2769,71 @@ test "streamed and prefetched terms preserve canonical chunks across a frame spl
     terms[0].unpacked_length -= 1;
     source.output.clearRetainingCapacity();
     try std.testing.expectError(error.SizeMismatch, consumeFile(a, std.testing.io, &plan, opener, &source.writer, .{}));
+}
+
+test "one request shares frame buffers across terms and falls back before opening" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const frame = constants.max_chunk_size / 2;
+    const n = verify.parallel_threshold / frame;
+    const input = try a.alloc(u8, (2 * n + 1) * frame + 7);
+    defer a.free(input);
+    @memset(input, 0x77);
+    var fixed = try chunker.Fixed.init(frame);
+    const chunks = try chunker.chunkWith(a, input, fixed.strategy());
+    defer a.free(chunks);
+    var object = try xorb.serialize(a, chunks, .none);
+    defer object.deinit(a);
+    const frames = try xorb.Frames.init(object.bytes);
+
+    // The first term ends mid-chunk. The seven-byte tail must finish it.
+    var terms: [3]recon.Term = undefined;
+    var locations: [3]recon.Location = undefined;
+    var start: u32 = 0;
+    for (&terms, &locations, [_]u32{ n + 1, 2 * n + 1, 2 * n + 2 }) |*term, *loc, end| {
+        const bytes = try frames.range(start, end);
+        term.* = .{
+            .hash = object.hash,
+            .range = .{ .start = start, .end = end },
+            .unpacked_length = @intCast(try stream.rangeLength(bytes) - 8 * (end - start)),
+        };
+        loc.* = .{ .hash = term.hash, .range = term.range, .byte_range = bytes, .url = "memory://term/0" };
+        start = end;
+    }
+    const canonical = try chunker.chunkBuffer(a, input);
+    defer a.free(canonical);
+    var root: hashing.Aggregator = .{};
+    for (canonical) |chunk| try root.add(chunk.node());
+    const plan: recon.Plan = .{ .terms = &terms, .locations = &locations, .file_hash = try root.fileHash() };
+    var src = GateFetch{ .bytes = object.bytes };
+    defer src.output.deinit(a);
+    const opener: stream.Opener = .{ .context = &src, .open_fn = GateFetch.open, .close_fn = GateFetch.close };
+    const scratch = try a.alloc(u8, serial_buffer_size + (1 << 20));
+    defer a.free(scratch);
+    var budget: budgets.Budget = .{ .requests = 1, .staging_bytes = serial_buffer_size };
+    var opts: ConsumeOptions = .{ .budget = &budget, .window = 1 };
+    const Mode = enum { enabled, disabled, busy, inline_cpu, small_allocator };
+    for (std.enums.values(Mode)) |mode| {
+        src.output.clearRetainingCapacity();
+        src.opens.store(0, .monotonic);
+        var arena = std.heap.FixedBufferAllocator.init(if (mode == .small_allocator) scratch[0 .. 1 << 20] else scratch);
+        var nodes: std.ArrayList(hashing.Node) = .empty;
+        opts.chunks = &nodes;
+        opts.prefetch_bytes = if (mode == .disabled) 0 else serial_buffer_size;
+        opts.compute = .{ .io = io, .lanes = if (mode == .inline_cpu) 1 else 4 };
+        const before: usize = if (mode == .busy) 1 else 0;
+        budget.staged = before;
+        try std.testing.expectEqual(input.len, try consumeFile(arena.threadSafeAllocator(), io, &plan, opener, &src.writer, opts));
+        try std.testing.expectEqual(before, budget.staged);
+        try std.testing.expectEqual(mode == .enabled, arena.end_index >= serial_buffer_size);
+        try std.testing.expectEqual(terms.len, src.opens.load(.monotonic));
+        try std.testing.expectEqualSlices(u8, input, src.output.items);
+        try std.testing.expectEqual(canonical.len, nodes.items.len);
+        for (canonical, nodes.items) |chunk, node| try std.testing.expectEqual(chunk.node(), node);
+    }
+    src.fail_index = 0;
+    try std.testing.expectError(error.InjectedFailure, consumeFile(a, io, &plan, opener, &src.writer, .{ .window = 1, .budget = &budget }));
+    try std.testing.expectEqual(0, budget.staged);
 }
 
 test "single term file checks concurrency before opening the source" {
