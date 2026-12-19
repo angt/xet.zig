@@ -2748,8 +2748,8 @@ test "a later first chunk locates the unchanged suffix after a miss" {
         .raw_size = 8,
         .serialized_size = 24,
         .chunks = &.{
-            .{ .hash = tail, .byte_range_start = 0, .unpacked_segment_bytes = 4 },
-            .{ .hash = next, .byte_range_start = 4, .unpacked_segment_bytes = 4 },
+            .{ .hash = tail, .size = 4 },
+            .{ .hash = next, .size = 4 },
         },
     }});
     defer a.free(bytes);
@@ -2792,7 +2792,7 @@ test "prefetched chunk probes honor the window and deduplicate by hash" {
     const later = hashing.data("d");
     try session.core.index.addXorb(.{
         .hash = hashing.data("stored"),
-        .chunks = &.{.{ .hash = local, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .chunks = &.{.{ .hash = local, .size = 1 }},
         .raw_size = 1,
         .serialized_size = 9,
     });
@@ -2912,7 +2912,7 @@ test "colliding shard hints use free slots and repeated saves refresh in place" 
             .hash = chunk,
             .raw_size = 1,
             .serialized_size = 9,
-            .chunks = &.{.{ .hash = chunk, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+            .chunks = &.{.{ .hash = chunk, .size = 1 }},
         }});
         defer a.free(bytes);
         const hash = hashing.data(bytes);
@@ -2940,7 +2940,7 @@ test "cached shards are scoped to an origin and corrupt hints are skipped" {
         .hash = chunk,
         .raw_size = 1,
         .serialized_size = 9,
-        .chunks = &.{.{ .hash = chunk, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .chunks = &.{.{ .hash = chunk, .size = 1 }},
     }});
     defer allocator.free(bytes);
     const shard_object: storage.Object = .{
@@ -3402,7 +3402,7 @@ test "indexed upload fetches the base only after a genuine gap" {
     defer session.deinit();
     try session.core.index.addXorb(.{
         .hash = hashing.data("stored"),
-        .chunks = &.{.{ .hash = nodes[0].hash, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .chunks = &.{.{ .hash = nodes[0].hash, .size = 1 }},
         .raw_size = 1,
         .serialized_size = 9,
     });

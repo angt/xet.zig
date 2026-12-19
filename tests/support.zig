@@ -661,17 +661,13 @@ pub fn makeGlobalDedupShard(
     object: *const xet.xorb.Serialized,
     key: ?xet.Hash,
 ) ![]u8 {
-    const chunks = try allocator.dupe(xet.shard.Chunk, object.chunks);
+    const chunks = try allocator.dupe(xet.hash.Node, object.nodes);
     defer allocator.free(chunks);
     if (key) |hmac_key| {
         for (chunks) |*chunk| chunk.hash = xet.hash.keyed(hmac_key, &chunk.hash);
     }
-    const metadata = xet.shard.Xorb{
-        .hash = object.hash,
-        .chunks = chunks,
-        .raw_size = @intCast(object.raw_size),
-        .serialized_size = @intCast(object.body_length),
-    };
+    var metadata = object.record();
+    metadata.chunks = chunks;
     const bytes = try xet.shard.serialize(allocator, &.{}, &.{metadata});
     if (key) |hmac_key| @memcpy(bytes[bytes.len - xet.shard.footer_size + 72 ..][0..32], &hmac_key);
     return bytes;

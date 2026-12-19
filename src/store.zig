@@ -182,7 +182,6 @@ pub const XorbWriter = struct {
     pub const Checkpoint = struct {
         output: usize = 0,
         chunks: usize = 0,
-        boundaries: usize = 0,
         raw_size: u64 = 0,
     };
 
@@ -200,7 +199,7 @@ pub const XorbWriter = struct {
     }
 
     fn clearXorbs(self: *XorbWriter) void {
-        for (self.xorbs.items) |object| self.allocator.free(object.chunks);
+        for (self.xorbs.items) |object| object.deinit(self.allocator);
         self.xorbs.clearAndFree(self.allocator);
         self.stored.clearAndFree(self.allocator);
         self.retained = 0;
@@ -216,7 +215,7 @@ pub const XorbWriter = struct {
 
     /// Number of chunks in the open Xorb
     pub fn count(self: *const XorbWriter) u32 {
-        return @intCast(self.serializer.chunks.items.len);
+        return @intCast(self.serializer.chunks.len);
     }
 
     /// Decoded size of the open Xorb
@@ -232,8 +231,7 @@ pub const XorbWriter = struct {
     fn checkpoint(self: *const XorbWriter) Checkpoint {
         return .{
             .output = self.serializer.output.items.len,
-            .chunks = self.serializer.chunks.items.len,
-            .boundaries = self.serializer.packed_boundaries.items.len,
+            .chunks = self.serializer.chunks.len,
             .raw_size = self.serializer.raw_size,
         };
     }
@@ -285,12 +283,11 @@ pub const XorbWriter = struct {
         const point = self.marked;
         self.serializer.output.shrinkRetainingCapacity(point.output);
         self.serializer.chunks.shrinkRetainingCapacity(point.chunks);
-        self.serializer.packed_boundaries.shrinkRetainingCapacity(point.boundaries);
         self.serializer.raw_size = point.raw_size;
         if (!keep_stored) {
             for (self.xorbs.items[self.retained..]) |object| {
                 _ = self.stored.remove(object.hash);
-                self.allocator.free(object.chunks);
+                object.deinit(self.allocator);
             }
             self.xorbs.shrinkRetainingCapacity(self.retained);
         }
@@ -299,7 +296,7 @@ pub const XorbWriter = struct {
 
     fn reindex(self: *XorbWriter) void {
         self.open.clearRetainingCapacity();
-        for (self.serializer.chunks.items, 0..) |chunk, index| {
+        for (self.serializer.chunks.items(.node), 0..) |chunk, index| {
             self.open.putAssumeCapacity(chunk.hash, @intCast(index));
         }
     }
@@ -380,17 +377,9 @@ pub const XorbWriter = struct {
             try accept(self.destination.context, item, self.allocator);
             object.bytes = &.{};
         } else try self.destination.put(item);
-        const metadata = object.chunks;
-        object.chunks = &.{};
-        self.xorbs.append(self.allocator, .{
-            .hash = object.hash,
-            .chunks = metadata,
-            .raw_size = @intCast(object.raw_size),
-            .serialized_size = @intCast(object.body_length),
-        }) catch |err| {
-            self.allocator.free(metadata);
-            return err;
-        };
+        // The writer keeps the nodes even when the store takes the bytes.
+        try self.xorbs.append(self.allocator, object.record());
+        object.nodes = &.{};
         if (self.carries_committed) self.retained = self.xorbs.items.len;
         const index = self.xorbs.items.len - 1;
         self.stored.putAssumeCapacity(object.hash, index);
@@ -578,12 +567,7 @@ pub fn pack(
             .chunk_index_end = @intCast(end - first),
         });
         try checks.append(allocator, object.verificationHash());
-        try shard_xorbs.append(allocator, .{
-            .hash = object.hash,
-            .chunks = object.chunks,
-            .raw_size = @intCast(object.raw_size),
-            .serialized_size = @intCast(object.body_length),
-        });
+        try shard_xorbs.append(allocator, object.record());
         first = end;
     }
 
@@ -646,51 +630,37 @@ fn publishShardLimited(
 
     const reader = try shard.Reader.init(bytes);
     if (reader.footer.file_lookup_offset <= limit) return putShard(destination, bytes, raw_size);
-    var xorbs: std.ArrayList(shard.Xorb) = .empty;
-    defer {
-        for (xorbs.items) |object| allocator.free(object.chunks);
-        xorbs.deinit(allocator);
-    }
-    var size: usize = empty_shard_size;
-    var record_index: u32 = 0;
-    for (0..reader.footer.xorb_count) |_| {
-        const info = try reader.xorbAt(record_index);
-        record_index += info.count + 1;
-        const addition = (@as(usize, info.count) + 1) * shard.entry_size;
-        if (addition > limit - size) {
-            try flushXorbs(allocator, &xorbs, destination, limit);
-            size = empty_shard_size;
+    inline for (.{ shard.Xorb, shard.File }) |Record| {
+        const files = Record == shard.File;
+        var remaining = if (files) reader.footer.file_count else reader.footer.xorb_count;
+        var index: u32 = 0;
+        var records: std.ArrayList(Record) = .empty;
+        defer records.deinit(allocator);
+        while (remaining != 0) {
+            defer {
+                for (records.items) |record| record.deinit(allocator);
+                records.clearRetainingCapacity();
+            }
+            var room = (limit - empty_shard_size) / shard.entry_size;
+            while (remaining != 0) : (remaining -= 1) {
+                const info = if (files) try reader.fileAt(index) else try reader.xorbAt(index);
+                const count = if (files) (info.end - info.offset) / shard.entry_size else @as(usize, info.count) + 1;
+                if (count > room) break;
+                try records.ensureUnusedCapacity(allocator, 1);
+                records.appendAssumeCapacity(try info.decode(allocator));
+                room -= count;
+                index = std.math.cast(u32, @as(u64, index) + count) orelse return error.InvalidCounts;
+            }
+            if (records.items.len == 0) return error.ShardTooLarge;
+            const part = if (files)
+                try shard.serialize(allocator, records.items, &.{})
+            else
+                try shard.serialize(allocator, &.{}, records.items);
+            defer allocator.free(part);
+            if (try wireShardSize(part) > limit) return error.ShardTooLarge;
+            try putShard(destination, part, if (files) shard.materializedSize(part) else 0);
         }
-        if (addition > limit - empty_shard_size) return error.ShardTooLarge;
-        var object = try info.decode(allocator);
-        errdefer object.deinit(allocator);
-        try xorbs.append(allocator, object.value);
-        size += addition;
     }
-    try flushXorbs(allocator, &xorbs, destination, limit);
-
-    var files: std.ArrayList(shard.File) = .empty;
-    defer {
-        for (files.items) |file| freeDecodedFile(allocator, file);
-        files.deinit(allocator);
-    }
-    size = empty_shard_size;
-    var file_index: u32 = 0;
-    for (0..reader.footer.file_count) |_| {
-        const info = try reader.fileAt(file_index);
-        file_index = @intCast((info.end - shard.header_size) / shard.entry_size);
-        const addition = info.end - info.offset;
-        if (addition > limit - size) {
-            try flushFiles(allocator, &files, destination, limit);
-            size = empty_shard_size;
-        }
-        if (addition > limit - empty_shard_size) return error.ShardTooLarge;
-        var file = try info.decode(allocator);
-        errdefer file.deinit(allocator);
-        try files.append(allocator, file.value);
-        size += addition;
-    }
-    try flushFiles(allocator, &files, destination, limit);
 }
 
 /// Returns the size of the shard without its lookup tables
@@ -706,41 +676,6 @@ fn putShard(destination: Store, bytes: []const u8, raw_size: u64) !void {
         .data = bytes,
         .raw_size = raw_size,
     });
-}
-
-fn flushXorbs(
-    allocator: std.mem.Allocator,
-    xorbs: *std.ArrayList(shard.Xorb),
-    destination: Store,
-    limit: usize,
-) !void {
-    if (xorbs.items.len == 0) return;
-    const bytes = try shard.serialize(allocator, &.{}, xorbs.items);
-    defer allocator.free(bytes);
-    if (try wireShardSize(bytes) > limit) return error.ShardTooLarge;
-    try putShard(destination, bytes, 0);
-    for (xorbs.items) |object| allocator.free(object.chunks);
-    xorbs.clearRetainingCapacity();
-}
-
-fn flushFiles(
-    allocator: std.mem.Allocator,
-    files: *std.ArrayList(shard.File),
-    destination: Store,
-    limit: usize,
-) !void {
-    if (files.items.len == 0) return;
-    const bytes = try shard.serialize(allocator, files.items, &.{});
-    defer allocator.free(bytes);
-    if (try wireShardSize(bytes) > limit) return error.ShardTooLarge;
-    try putShard(destination, bytes, shard.materializedSize(bytes));
-    for (files.items) |file| freeDecodedFile(allocator, file);
-    files.clearRetainingCapacity();
-}
-
-fn freeDecodedFile(allocator: std.mem.Allocator, file: shard.File) void {
-    allocator.free(file.segments);
-    allocator.free(file.verification);
 }
 
 /// File metadata computed during packing. Publication may still be pending.
@@ -777,8 +712,8 @@ pub const Plan = struct {
 
     /// Releases the file record and the new Xorb metadata
     pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
-        if (!self.pooled) freeDecodedFile(allocator, self.file);
-        for (self.new_xorbs) |object| allocator.free(object.chunks);
+        if (!self.pooled) self.file.deinit(allocator);
+        for (self.new_xorbs) |object| object.deinit(allocator);
         allocator.free(self.new_xorbs);
         self.* = undefined;
     }
@@ -883,21 +818,22 @@ pub const BatchPublisher = struct {
 
         var files: std.ArrayList(shard.File) = .empty;
         defer files.deinit(self.allocator);
-        var new_xorbs: std.ArrayList(shard.Xorb) = .empty;
+        var new_xorbs: std.ArrayList(*const shard.Xorb) = .empty;
         defer new_xorbs.deinit(self.allocator);
         var raw_size: u64 = 0;
         {
             var hashes: hashing.Map(void) = .empty;
             defer hashes.deinit(self.allocator);
             for (self.plans.items) |plan| {
-                try new_xorbs.appendSlice(self.allocator, plan.new_xorbs);
+                for (plan.new_xorbs) |*object| try new_xorbs.append(self.allocator, object);
                 const entry = try hashes.getOrPut(self.allocator, plan.file.hash);
                 if (entry.found_existing) continue;
                 try files.append(self.allocator, plan.file);
                 raw_size = std.math.add(u64, raw_size, plan.size) catch return error.FileTooLarge;
             }
         }
-        try new_xorbs.appendSlice(self.allocator, extra_xorbs);
+        try new_xorbs.ensureUnusedCapacity(self.allocator, extra_xorbs.len);
+        for (extra_xorbs) |*object| new_xorbs.appendAssumeCapacity(object);
         if (files.items.len == 0) return;
         try publishRecords(
             self.allocator,
@@ -914,7 +850,7 @@ fn publishRecords(
     allocator: std.mem.Allocator,
     destination: Store,
     files: []shard.File,
-    new_xorbs: []shard.Xorb,
+    new_xorbs: []*const shard.Xorb,
     raw_size: u64,
     limit: usize,
 ) !void {
@@ -958,7 +894,7 @@ fn putRecords(
     allocator: std.mem.Allocator,
     destination: Store,
     files: []const shard.File,
-    xorbs: []const shard.Xorb,
+    xorbs: []const *const shard.Xorb,
     raw_size: ?u64,
 ) !void {
     const bytes = try shard.serializePrepared(allocator, files, xorbs);
@@ -1063,15 +999,16 @@ pub const Packing = struct {
         std.debug.assert(!self.writer.claimed);
         const buf = &self.writer.serializer;
         const waiting = self.batch.waiting.items;
-        if (waiting.len == 0 or waiting.len != buf.chunks.items.len) return;
+        var chunks = buf.chunks.slice();
+        if (waiting.len == 0 or waiting.len != chunks.len) return;
         for (waiting, 0..) |seg, i| {
             if (seg.chunk_index_start != i or seg.chunk_index_end != i + 1) return;
         }
         var count: u32 = 0;
         var start: u32 = 0;
         var packed_end: u32 = 0;
-        var raw: u32 = 0;
-        for (waiting, buf.chunks.items, buf.packed_boundaries.items, 0..) |seg, chunk, end, i| {
+        var raw: u64 = 0;
+        for (waiting, chunks.items(.node), chunks.items(.end), 0..) |seg, chunk, end, i| {
             defer start = end;
             if (i < limit) if (index.findChunk(chunk)) |hit| {
                 seg.* = hit;
@@ -1080,10 +1017,8 @@ pub const Packing = struct {
             const frame = buf.output.items[start..end];
             if (start != packed_end) std.mem.copyForwards(u8, buf.output.items[packed_end..], frame);
             packed_end += end - start;
-            buf.packed_boundaries.items[count] = packed_end;
-            buf.chunks.items[count] = chunk;
-            buf.chunks.items[count].byte_range_start = raw;
-            raw += chunk.unpacked_segment_bytes;
+            chunks.set(count, .{ .node = chunk, .end = packed_end });
+            raw += chunk.size;
             seg.chunk_index_start = count;
             seg.chunk_index_end = count + 1;
             waiting[count] = seg;
@@ -1092,7 +1027,6 @@ pub const Packing = struct {
         if (count == waiting.len) return;
         self.batch.waiting.shrinkRetainingCapacity(count);
         buf.chunks.shrinkRetainingCapacity(count);
-        buf.packed_boundaries.shrinkRetainingCapacity(count);
         buf.output.shrinkRetainingCapacity(packed_end);
         buf.raw_size = raw;
         if (count == 0) self.batch.waiting_writer = null;
@@ -2392,8 +2326,8 @@ test "reuse preflight preserves a fragmented dedup hit on segment overflow" {
     try index.addXorb(.{
         .hash = id,
         .chunks = &.{
-            .{ .hash = hash, .byte_range_start = 0, .unpacked_segment_bytes = 2 },
-            .{ .hash = hashing.data("cd"), .byte_range_start = 2, .unpacked_segment_bytes = 2 },
+            .{ .hash = hash, .size = 2 },
+            .{ .hash = hashing.data("cd"), .size = 2 },
         },
         .raw_size = 4,
         .serialized_size = 0,
@@ -2683,7 +2617,7 @@ test "direct reuse flushes pending input before the reused segment" {
     try std.testing.expectEqual(@as(u64, 6), plan.size);
     try std.testing.expectEqual(@as(usize, 1), plan.new_xorbs.len);
     try std.testing.expectEqual(hashing.data("BBB"), plan.new_xorbs[0].chunks[0].hash);
-    try std.testing.expectEqual(@as(u32, 3), plan.new_xorbs[0].chunks[0].unpacked_segment_bytes);
+    try std.testing.expectEqual(@as(u32, 3), plan.new_xorbs[0].chunks[0].size);
 }
 
 test "adjacent reuse ranges continue from a nonzero chunk offset" {
@@ -2774,10 +2708,9 @@ test "oversized shard publication uses the package allocator" {
         .{ .hash = support.syntheticHash(0, 0), .segments = &.{} },
         .{ .hash = support.syntheticHash(0, 1), .segments = &.{} },
     };
-    const chunk = shard.Chunk{
+    const chunk = hashing.Node{
         .hash = support.syntheticHash(1, 0),
-        .byte_range_start = 0,
-        .unpacked_segment_bytes = 1,
+        .size = 1,
     };
     const objects = [_]shard.Xorb{
         .{
@@ -2812,14 +2745,14 @@ test "record-based splitting matches serialized shards and preflights the last r
     const a = std.testing.allocator;
     const MemoryStore = @import("test_support").MemoryStore;
     const h = hashing.data("A");
-    const chunks = [_]shard.Chunk{.{ .hash = h, .byte_range_start = 0, .unpacked_segment_bytes = 1 }};
+    const chunks = [_]hashing.Node{.{ .hash = h, .size = 1 }};
     const first = shard.Xorb{ .hash = h, .chunks = &chunks, .raw_size = 1, .serialized_size = 9 };
     var second = first;
     second.hash = hashing.data("B");
-    var objects = [_]shard.Xorb{ second, first, second };
+    var objects = [_]*const shard.Xorb{ &second, &first, &second };
     const term = [_]shard.Segment{.{ .xorb_hash = h, .chunk_index_start = 0, .chunk_index_end = 1, .unpacked_segment_bytes = 1 }};
     var files = [_]shard.File{ .{ .hash = second.hash, .segments = &term }, .{ .hash = h, .segments = &term } };
-    const bytes = try shard.serialize(a, &files, &objects);
+    const bytes = try shard.serialize(a, &files, &.{ second, first, second });
     defer a.free(bytes);
     const limit = empty_shard_size + 2 * shard.entry_size;
     var expected = MemoryStore{ .allocator = a };
@@ -2887,7 +2820,7 @@ test "a shard whose wire records fit is published with its original lookup table
         .segments = &.{.{ .xorb_hash = h, .unpacked_segment_bytes = 1, .chunk_index_start = 0, .chunk_index_end = 1 }},
     }}, &.{.{
         .hash = h,
-        .chunks = &.{.{ .hash = h, .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .chunks = &.{.{ .hash = h, .size = 1 }},
         .raw_size = 1,
         .serialized_size = 9,
     }});

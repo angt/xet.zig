@@ -1879,12 +1879,7 @@ const Fixture = struct {
                 .chunk_index_end = @intCast(inputs.len),
             }},
             .verification = &.{object.verificationHash()},
-        }}, &.{.{
-            .hash = object.hash,
-            .chunks = object.chunks,
-            .raw_size = @intCast(object.raw_size),
-            .serialized_size = @intCast(object.body_length),
-        }});
+        }}, &.{object.record()});
         defer allocator.free(bytes);
         return .{
             .object = object,

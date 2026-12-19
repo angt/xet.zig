@@ -664,30 +664,17 @@ test "UploadSession uploads only unmatched chunks and publishes one combined sha
     }
 
     const metadata = [_]xet.shard.Xorb{
-        .{
-            .hash = global_object.hash,
-            .chunks = global_object.chunks,
-            .raw_size = @intCast(global_object.raw_size),
-            .serialized_size = @intCast(global_object.body_length),
-        },
-        .{
-            .hash = new_object.hash,
-            .chunks = new_object.chunks,
-            .raw_size = @intCast(new_object.raw_size),
-            .serialized_size = @intCast(new_object.body_length),
-        },
+        global_object.record(),
+        new_object.record(),
     };
-    var files: [2]xet.shard.OwnedFile = undefined;
+    var files: [2]xet.shard.File = undefined;
     var count: usize = 0;
-    defer for (files[0..count]) |*file| file.deinit(allocator);
+    defer for (files[0..count]) |file| file.deinit(allocator);
     for (session.results(), &files) |result, *file| {
         file.* = try (try reader.findFile(result.file_hash)).?.decode(allocator);
         count += 1;
     }
-    const full_shard = try xet.shard.serialize(allocator, &.{
-        files[0].value,
-        files[1].value,
-    }, &metadata);
+    const full_shard = try xet.shard.serialize(allocator, &files, &metadata);
     defer allocator.free(full_shard);
     for (session.results(), inputs) |result, input| {
         _ = try xet.recon.validateShardFile(allocator, full_shard, result.file_hash);

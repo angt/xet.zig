@@ -64,11 +64,10 @@ test "publishing ABC reuses one segment after AD shadows its first chunk" {
     defer index.deinit();
     const words = [_][]const u8{ "ABC", "AD" };
     for (words) |word| {
-        var chunks: [3]xet.shard.Chunk = undefined;
+        var chunks: [3]xet.hash.Node = undefined;
         for (word, 0..) |_, i| chunks[i] = .{
             .hash = xet.hash.data(word[i..][0..1]),
-            .byte_range_start = @intCast(i),
-            .unpacked_segment_bytes = 1,
+            .size = 1,
         };
         try index.addXorb(.{
             .hash = xet.hash.data(word),
@@ -507,7 +506,7 @@ test "disabled probes still consult a caller index" {
     defer index.deinit();
     try index.addXorb(.{
         .hash = xet.hash.data("stored"),
-        .chunks = &.{.{ .hash = xet.hash.data("a"), .byte_range_start = 0, .unpacked_segment_bytes = 1 }},
+        .chunks = &.{.{ .hash = xet.hash.data("a"), .size = 1 }},
         .raw_size = 1,
         .serialized_size = 9,
     });

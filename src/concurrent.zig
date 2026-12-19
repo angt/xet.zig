@@ -701,6 +701,11 @@ fn writeRange(
     last: bool,
     base: ?FileRange,
 ) !*Part {
+    // Skip intermediate allocations for chunks guaranteed by the byte length.
+    var capacity = slot.nodes.capacity;
+    while (capacity < term.unpacked_length / constants.max_chunk_size)
+        capacity = @TypeOf(slot.nodes).growCapacity(capacity + 1);
+    try slot.nodes.ensureTotalCapacityPrecise(a, capacity);
     var collector: verify.Collector = .{ .allocator = a, .chunks = &slot.nodes };
     defer collector.deinit();
     var sink = dest;
@@ -2476,7 +2481,7 @@ test "whole-file verification accepts alternative framing and reads its source o
     var terms = [_]recon.Term{.{
         .hash = framed[0].hash,
         .unpacked_length = @intCast(data.len),
-        .range = .{ .start = 0, .end = @intCast(framed[0].chunks.len) },
+        .range = .{ .start = 0, .end = @intCast(framed[0].nodes.len) },
     }};
     var locations = [_]recon.Location{.{
         .hash = terms[0].hash,

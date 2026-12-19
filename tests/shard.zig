@@ -70,10 +70,9 @@ fn makeLargeFileTerms(
 test "exact 64 MiB footerless shard body publishes successfully" {
     const allocator = std.testing.allocator;
     const count = 699_048;
-    const chunk = xet.shard.Chunk{
+    const chunk = xet.hash.Node{
         .hash = support.syntheticHash(7, 0),
-        .byte_range_start = 0,
-        .unpacked_segment_bytes = 1,
+        .size = 1,
     };
     const object = xet.shard.Xorb{
         .hash = support.syntheticHash(6, 0),
@@ -138,8 +137,7 @@ test "footerless and empty-lookup shards validate and plan with unknown encoded 
         .hash = xorb_hash,
         .chunks = &.{.{
             .hash = chunk_hash,
-            .byte_range_start = 0,
-            .unpacked_segment_bytes = 5,
+            .size = 5,
         }},
         .raw_size = 5,
         .serialized_size = 0,
@@ -208,7 +206,7 @@ test "unknown encoded length uses transport and verifies nonzero chunk start" {
         .verification = &checks,
     }}, &.{.{
         .hash = object.hash,
-        .chunks = object.chunks,
+        .chunks = object.nodes,
         .raw_size = @intCast(object.raw_size),
         .serialized_size = 0,
     }});
@@ -441,7 +439,7 @@ test "publication splits wire shards at 64 MiB without losing metadata or order"
     const count = 420_000;
     const xorbs = try allocator.alloc(xet.shard.Xorb, count);
     defer allocator.free(xorbs);
-    const chunks = try allocator.alloc(xet.shard.Chunk, count);
+    const chunks = try allocator.alloc(xet.hash.Node, count);
     defer allocator.free(chunks);
     const segments = try allocator.alloc(xet.shard.Segment, count);
     defer allocator.free(segments);
@@ -460,7 +458,7 @@ test "publication splits wire shards at 64 MiB without losing metadata or order"
         const chunk_hash = support.syntheticHash(1, index);
         expected_hash.* = chunk_hash;
         check.* = support.syntheticHash(4, index);
-        chunk.* = .{ .hash = chunk_hash, .byte_range_start = 0, .unpacked_segment_bytes = 1 };
+        chunk.* = .{ .hash = chunk_hash, .size = 1 };
         var object_hash = support.syntheticHash(2, index);
         std.mem.writeInt(u64, object_hash[0..8], index + 1, .little);
         object.* = .{
@@ -625,7 +623,7 @@ fn makePartialShard(allocator: std.mem.Allocator, object: *const xet.xorb.Serial
             .verification = &checks,
         }}, &.{.{
             .hash = object.hash,
-            .chunks = object.chunks,
+            .chunks = object.nodes,
             .raw_size = @intCast(object.raw_size),
             .serialized_size = @intCast(object.bytes.len),
         }}),
@@ -769,8 +767,8 @@ test "decoded Git SHA-256 survives shard reserialization" {
     const info = (try reader.findFile(package.file_hash)) orelse return error.TestMissingFile;
     var decoded = try info.decode(allocator);
     defer decoded.deinit(allocator);
-    decoded.value.sha256 = expected_abc_sha256;
-    const bytes = try xet.shard.serialize(allocator, &.{decoded.value}, &.{});
+    decoded.sha256 = expected_abc_sha256;
+    const bytes = try xet.shard.serialize(allocator, &.{decoded}, &.{});
     defer allocator.free(bytes);
     try checkUploadedAbcSha256(bytes);
 }

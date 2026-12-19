@@ -179,10 +179,10 @@ pub const ShardIndex = struct {
     }
 
     /// Reuse a single buffered chunk only when both the digest and size agree.
-    pub fn findChunk(self: *const ShardIndex, chunk: shard.Chunk) ?shard.Segment {
+    pub fn findChunk(self: *const ShardIndex, chunk: hashing.Node) ?shard.Segment {
         const hit = self.longerThan(&.{chunk.hash}, 0) orelse return null;
         const entry = hit.object.chunk(hit.chunk_index) catch return null;
-        if (entry.unpacked_segment_bytes != chunk.unpacked_segment_bytes or
+        if (entry.unpacked_segment_bytes != chunk.size or
             hashing.eql(hit.object.hash, hashing.zero)) return null;
         return .{
             .xorb_hash = hit.object.hash,
@@ -278,7 +278,7 @@ pub const SessionIndex = struct {
             const entry = self.entries.getOrPutAssumeCapacity(source_chunk.hash);
             chunk.* = .{
                 .hash = source_chunk.hash,
-                .size = source_chunk.unpacked_segment_bytes,
+                .size = @intCast(source_chunk.size),
                 .xorb_index = xorb_index,
                 .chunk_index = @intCast(i),
                 .previous = if (entry.found_existing) entry.value_ptr.* else null,
@@ -485,11 +485,10 @@ test "session lookup owns Xorb metadata and returns contiguous runs" {
         hashing.data("B"),
         hashing.data("C"),
     };
-    var chunks: [3]shard.Chunk = undefined;
-    for (&chunks, hashes, 0..) |*chunk, hash, index| chunk.* = .{
+    var chunks: [3]hashing.Node = undefined;
+    for (&chunks, hashes) |*chunk, hash| chunk.* = .{
         .hash = hash,
-        .byte_range_start = @intCast(index),
-        .unpacked_segment_bytes = 1,
+        .size = 1,
     };
     var session = SessionIndex.init(allocator);
     defer session.deinit();
@@ -499,7 +498,7 @@ test "session lookup owns Xorb metadata and returns contiguous runs" {
         .raw_size = 3,
         .serialized_size = 3,
     });
-    @memset(&chunks, std.mem.zeroes(shard.Chunk));
+    @memset(&chunks, std.mem.zeroes(hashing.Node));
     var match = (try session.source().query(allocator, &hashes)).?;
     defer match.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
@@ -509,7 +508,7 @@ test "session lookup owns Xorb metadata and returns contiguous runs" {
 fn addSessionXorb(
     session: *SessionIndex,
     name: []const u8,
-    chunks: []const shard.Chunk,
+    chunks: []const hashing.Node,
 ) !void {
     try session.addXorb(.{
         .hash = hashing.data(name),
@@ -538,8 +537,8 @@ test "session index distinguishes chunks with the same hash prefix" {
     const a = hashing.data("a");
     var b = a;
     b[31] ^= 1;
-    try addSessionXorb(&session, "first", &.{.{ .hash = a, .byte_range_start = 0, .unpacked_segment_bytes = 1 }});
-    try addSessionXorb(&session, "second", &.{.{ .hash = b, .byte_range_start = 0, .unpacked_segment_bytes = 1 }});
+    try addSessionXorb(&session, "first", &.{.{ .hash = a, .size = 1 }});
+    try addSessionXorb(&session, "second", &.{.{ .hash = b, .size = 1 }});
     try expectSessionChunk(&session, a, "first", 1);
     try expectSessionChunk(&session, b, "second", 1);
 }
@@ -553,11 +552,10 @@ test "session picks the longest occurrence within and across Xorbs and cached sh
         hashing.data("D"),
     };
     const sequence = [_]usize{ 0, 1, 2, 0, 3 };
-    var chunks: [sequence.len]shard.Chunk = undefined;
-    for (&chunks, sequence, 0..) |*chunk, h, i| chunk.* = .{
+    var chunks: [sequence.len]hashing.Node = undefined;
+    for (&chunks, sequence) |*chunk, h| chunk.* = .{
         .hash = hashes[h],
-        .byte_range_start = @intCast(i),
-        .unpacked_segment_bytes = 1,
+        .size = 1,
     };
     const longer = shard.Xorb{
         .hash = hashing.data("ABCAD"),
@@ -610,17 +608,17 @@ test "session rollback restores shadowed mappings and removes new chunks" {
     const stable = hashing.data("stable");
     const added = hashing.data("added");
     try addSessionXorb(&session, "old", &.{
-        .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 1 },
-        .{ .hash = stable, .byte_range_start = 1, .unpacked_segment_bytes = 2 },
+        .{ .hash = shared, .size = 1 },
+        .{ .hash = stable, .size = 2 },
     });
     const point = session.checkpoint();
     try addSessionXorb(&session, "new", &.{
-        .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 3 },
-        .{ .hash = added, .byte_range_start = 1, .unpacked_segment_bytes = 4 },
+        .{ .hash = shared, .size = 3 },
+        .{ .hash = added, .size = 4 },
     });
     try addSessionXorb(&session, "newest", &.{
-        .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 5 },
-        .{ .hash = added, .byte_range_start = 1, .unpacked_segment_bytes = 6 },
+        .{ .hash = shared, .size = 5 },
+        .{ .hash = added, .size = 6 },
     });
     try expectSessionChunk(&session, shared, "newest", 5);
     try expectSessionChunk(&session, added, "newest", 6);
@@ -643,16 +641,16 @@ test "session rollback after insertion allocation failure restores prior mapping
         const shared = hashing.data("shared");
         const added = hashing.data("added");
         try addSessionXorb(&session, "old", &.{
-            .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 1 },
+            .{ .hash = shared, .size = 1 },
         });
         const point = session.checkpoint();
         try addSessionXorb(&session, "new", &.{
-            .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 2 },
-            .{ .hash = added, .byte_range_start = 1, .unpacked_segment_bytes = 3 },
+            .{ .hash = shared, .size = 2 },
+            .{ .hash = added, .size = 3 },
         });
         tracker.fail_at = tracker.allocation_count;
         try std.testing.expectError(error.OutOfMemory, addSessionXorb(&session, "failed", &.{
-            .{ .hash = shared, .byte_range_start = 0, .unpacked_segment_bytes = 4 },
+            .{ .hash = shared, .size = 4 },
         }));
         tracker.fail_at = null;
 
@@ -673,16 +671,8 @@ test "global shard lookup honors HMAC keys and contiguous runs" {
         hashing.data("B"),
         hashing.data("C"),
     };
-    var metadata: [3]shard.Chunk = undefined;
-    var offset: u32 = 0;
-    for (&metadata, chunk_hashes) |*entry, hash| {
-        entry.* = .{
-            .hash = keyed(key, hash),
-            .byte_range_start = offset,
-            .unpacked_segment_bytes = 1,
-        };
-        offset += 1;
-    }
+    var metadata: [3]hashing.Node = undefined;
+    for (&metadata, chunk_hashes) |*entry, hash| entry.* = .{ .hash = keyed(key, hash), .size = 1 };
     const object = shard.Xorb{
         .hash = hashing.data("xorb"),
         .chunks = &metadata,
@@ -716,8 +706,7 @@ test "global shard lookup falls back to footerless chunk records" {
         .hash = hashing.data("xorb"),
         .chunks = &.{.{
             .hash = chunk_hash,
-            .byte_range_start = 0,
-            .unpacked_segment_bytes = 5,
+            .size = 5,
         }},
         .raw_size = 5,
         .serialized_size = 5,
@@ -742,8 +731,7 @@ test "ShardIndex evicts oldest shards within its byte limit" {
         .hash = hashes[0],
         .chunks = &.{.{
             .hash = hashes[0],
-            .byte_range_start = 0,
-            .unpacked_segment_bytes = 1,
+            .size = 1,
         }},
         .raw_size = 1,
         .serialized_size = 1,
@@ -752,8 +740,7 @@ test "ShardIndex evicts oldest shards within its byte limit" {
         .hash = hashes[1],
         .chunks = &.{.{
             .hash = hashes[1],
-            .byte_range_start = 0,
-            .unpacked_segment_bytes = 1,
+            .size = 1,
         }},
         .raw_size = 1,
         .serialized_size = 1,
@@ -774,10 +761,9 @@ test "ShardIndex evicts oldest shards within its byte limit" {
 
 test "ShardIndex rejects oversized input and consumes it on allocation failure" {
     const support = @import("test_support");
-    const chunk = shard.Chunk{
+    const chunk = hashing.Node{
         .hash = hashing.data("chunk"),
-        .byte_range_start = 0,
-        .unpacked_segment_bytes = 1,
+        .size = 1,
     };
     const metadata = shard.Xorb{
         .hash = hashing.data("xorb"),
@@ -841,9 +827,9 @@ test "footerless lookup resolves prefix collisions and respects the cache budget
     const first = hashing.data("first");
     var other = first;
     other[31] ^= 1;
-    var chunks: [4]shard.Chunk = undefined;
-    for (&chunks, [_]hashing.Hash{ other, first, first, other }, 0..) |*chunk, hash, i| {
-        chunk.* = .{ .hash = hash, .unpacked_segment_bytes = 1, .byte_range_start = @intCast(i) };
+    var chunks: [4]hashing.Node = undefined;
+    for (&chunks, [_]hashing.Hash{ other, first, first, other }) |*chunk, hash| {
+        chunk.* = .{ .hash = hash, .size = 1 };
     }
     const bytes = try shard.serialize(a, &.{}, &.{.{
         .hash = hashing.data("object"),
@@ -904,7 +890,7 @@ test "only a live indexed shard covering the whole base can replace a plan reque
         .{ .hash = partial, .segments = &.{ stored, missing } },
     }, &.{.{
         .hash = stored.xorb_hash,
-        .chunks = &.{.{ .hash = hashing.data("a"), .unpacked_segment_bytes = 1, .byte_range_start = 0 }},
+        .chunks = &.{.{ .hash = hashing.data("a"), .size = 1 }},
         .raw_size = 1,
         .serialized_size = 9,
     }});
@@ -939,7 +925,7 @@ test "long-lived lookups skip expired shards without penalizing misses" {
     const h = hashing.data("a");
     const bytes = try shard.serialize(a, &.{}, &.{.{
         .hash = hashing.data("stored"),
-        .chunks = &.{.{ .hash = h, .unpacked_segment_bytes = 1, .byte_range_start = 0 }},
+        .chunks = &.{.{ .hash = h, .size = 1 }},
         .raw_size = 1,
         .serialized_size = 9,
     }});

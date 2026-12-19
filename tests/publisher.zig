@@ -1033,7 +1033,7 @@ test "Publisher checks every remaining prefix after a dedup match" {
     try std.testing.expectEqual(original_xorbs.items.len, plan.file.segments.len);
     for (plan.file.segments, original_xorbs.items) |segment, object| {
         try std.testing.expectEqual(object.hash, segment.xorb_hash);
-        try std.testing.expectEqual(@as(u32, @intCast(object.chunks.len)), segment.chunk_index_end);
+        try std.testing.expectEqual(@as(u32, @intCast(object.nodes.len)), segment.chunk_index_end);
     }
     try std.testing.expect(plan.file.sha256 != null);
 }
@@ -1351,7 +1351,7 @@ test "takeXorbs resets the rollback floor to the empty writer" {
     try writer.mark();
     const taken = try writer.takeXorbs();
     defer {
-        for (taken) |object| allocator.free(object.chunks);
+        for (taken) |object| object.deinit(allocator);
         allocator.free(taken);
     }
     try std.testing.expectEqual(@as(usize, 1), taken.len);

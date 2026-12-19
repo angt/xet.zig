@@ -50,6 +50,12 @@ pub const File = struct {
         return 1 + self.segments.len + self.verification.len + @intFromBool(self.sha256 != null);
     }
 
+    /// Releases the segments and verification hashes of an owned record.
+    pub fn deinit(self: File, allocator: std.mem.Allocator) void {
+        allocator.free(self.segments);
+        allocator.free(self.verification);
+    }
+
     fn validate(self: File) !void {
         if (hashing.eql(self.hash, @splat(0xff))) return error.InvalidRange;
         if (self.segments.len > std.math.maxInt(u32) or
@@ -68,27 +74,39 @@ pub const Xorb = struct {
     /// Flags the object was written with
     flags: u32 = 0,
     /// Chunks in object order
-    chunks: []const Chunk,
+    chunks: []const hashing.Node,
+    /// Omitted for ordinary Xorbs whose chunk flags are all zero.
+    chunk_flags: []const u32 = &.{},
     /// Total decoded size of every chunk
     raw_size: u32,
     /// Encoded size of the object, or zero when unknown
     serialized_size: u32,
 
     /// Returns how many entry slots this record occupies
-    pub fn entryCount(self: Xorb) usize {
+    pub fn entryCount(self: *const Xorb) usize {
         return 1 + self.chunks.len;
     }
 
-    fn validate(self: Xorb) !void {
+    fn chunkFlags(self: *const Xorb, i: usize) u32 {
+        return if (self.chunk_flags.len == 0) 0 else self.chunk_flags[i];
+    }
+
+    fn validate(self: *const Xorb) !void {
         if (hashing.eql(self.hash, @splat(0xff))) return error.InvalidRange;
-        if (self.chunks.len > std.math.maxInt(u32)) return error.InvalidCounts;
-        var offset: u64 = 0;
+        if (self.chunks.len > std.math.maxInt(u32) or
+            (self.chunk_flags.len != 0 and self.chunk_flags.len != self.chunks.len)) return error.InvalidCounts;
+        var remaining = self.raw_size;
         for (self.chunks) |chunk| {
-            if (chunk.byte_range_start != offset or chunk.unpacked_segment_bytes == 0)
-                return error.InvalidRange;
-            offset += chunk.unpacked_segment_bytes;
+            if (chunk.size == 0 or chunk.size > remaining) return error.InvalidRange;
+            remaining -= @intCast(chunk.size);
         }
-        if (offset != self.raw_size) return error.InvalidCounts;
+        if (remaining != 0) return error.InvalidCounts;
+    }
+
+    /// Releases the chunk list and any decoded flags of an owned record.
+    pub fn deinit(self: Xorb, allocator: std.mem.Allocator) void {
+        allocator.free(self.chunks);
+        allocator.free(self.chunk_flags);
     }
 };
 
@@ -167,18 +185,20 @@ fn appendFile(output: *std.ArrayList(u8), allocator: std.mem.Allocator, file: Fi
     }
 }
 
-fn appendXorb(output: *std.ArrayList(u8), allocator: std.mem.Allocator, object: Xorb) !void {
+fn appendXorb(output: *std.ArrayList(u8), allocator: std.mem.Allocator, object: *const Xorb) !void {
     try output.appendSlice(allocator, &object.hash);
     try putU32(output, allocator, object.flags);
     try putU32(output, allocator, @intCast(object.chunks.len));
     try putU32(output, allocator, object.raw_size);
     try putU32(output, allocator, object.serialized_size);
-    for (object.chunks) |chunk| {
+    var offset: u32 = 0;
+    for (object.chunks, 0..) |chunk, i| {
         try output.appendSlice(allocator, &chunk.hash);
-        try putU32(output, allocator, chunk.byte_range_start);
-        try putU32(output, allocator, chunk.unpacked_segment_bytes);
-        try putU32(output, allocator, chunk.flags);
+        try putU32(output, allocator, offset);
+        try putU32(output, allocator, @intCast(chunk.size));
+        try putU32(output, allocator, object.chunkFlags(i));
         try putU32(output, allocator, 0);
+        offset += @intCast(chunk.size);
     }
 }
 
@@ -212,15 +232,15 @@ fn fileLess(_: void, a: File, b: File) bool {
     return hashing.order(a.hash, b.hash) == .lt;
 }
 
-fn xorbLess(_: void, a: Xorb, b: Xorb) bool {
+fn xorbLess(_: void, a: *const Xorb, b: *const Xorb) bool {
     return hashing.order(a.hash, b.hash) == .lt;
 }
 
-fn sameXorb(a: Xorb, b: Xorb) bool {
+fn sameXorb(a: *const Xorb, b: *const Xorb) bool {
     if (a.flags != b.flags or a.raw_size != b.raw_size or a.serialized_size != b.serialized_size or
         a.chunks.len != b.chunks.len) return false;
-    for (a.chunks, b.chunks) |left, right| {
-        if (!std.meta.eql(left, right)) return false;
+    for (a.chunks, b.chunks, 0..) |left, right, i| {
+        if (!std.meta.eql(left, right) or a.chunkFlags(i) != b.chunkFlags(i)) return false;
     }
     return true;
 }
@@ -229,7 +249,7 @@ fn chunkLess(_: void, a: ChunkLocation, b: ChunkLocation) bool {
     return a.prefix() < b.prefix();
 }
 
-/// Encodes a shard in deterministic order. Sorts private copies of the input slices.
+/// Encodes a shard in deterministic order without reordering either input.
 /// The caller owns the returned bytes.
 pub fn serialize(
     allocator: std.mem.Allocator,
@@ -238,28 +258,29 @@ pub fn serialize(
 ) ![]u8 {
     const files = try allocator.dupe(File, files_input);
     defer allocator.free(files);
-    const owned_xorbs = try allocator.dupe(Xorb, xorbs_input);
-    defer allocator.free(owned_xorbs);
-    const xorbs = try prepareRecords(files, owned_xorbs);
+    const refs = try allocator.alloc(*const Xorb, xorbs_input.len);
+    defer allocator.free(refs);
+    for (refs, xorbs_input) |*ref, *object| ref.* = object;
+    const xorbs = try prepareRecords(files, refs);
     return serializePrepared(allocator, files, xorbs);
 }
 
 /// Validates records, sorts both slices in place and returns the distinct prefix of
 /// `xorbs`.
-pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
+pub fn prepareRecords(files: []File, xorbs: []*const Xorb) ![]*const Xorb {
     for (files) |file| try file.validate();
     std.mem.sort(File, files, {}, fileLess);
-    std.mem.sort(Xorb, xorbs, {}, xorbLess);
+    std.mem.sort(*const Xorb, xorbs, {}, xorbLess);
     if (files.len > 1) for (files[1..], files[0 .. files.len - 1]) |current, previous| {
         if (hashing.eql(current.hash, previous.hash)) return error.InvalidCounts;
     };
     var unique: usize = 0;
     for (xorbs) |current| {
+        try current.validate();
         if (unique != 0 and hashing.eql(current.hash, xorbs[unique - 1].hash)) {
             if (!sameXorb(current, xorbs[unique - 1])) return error.InvalidCounts;
             continue;
         }
-        try current.validate();
         xorbs[unique] = current;
         unique += 1;
     }
@@ -267,7 +288,7 @@ pub fn prepareRecords(files: []File, xorbs: []Xorb) ![]Xorb {
 }
 
 /// Encodes whole records or the subslices returned by `prepareRecords`
-pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorbs: []const Xorb) ![]u8 {
+pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorbs: []const *const Xorb) ![]u8 {
     var file_entries: usize = 1;
     // Verification is shard-wide. Empty files have zero checks in either mode.
     // An empty-only upload still needs the verification flag.
@@ -688,31 +709,6 @@ fn validateLookupOrder(data: []const u8, start: usize, count: usize, stride: usi
     }
 }
 
-/// A file record and the storage it owns
-pub const OwnedFile = struct {
-    /// The record
-    value: File,
-
-    /// Releases the record storage
-    pub fn deinit(self: *OwnedFile, allocator: std.mem.Allocator) void {
-        allocator.free(self.value.segments);
-        allocator.free(self.value.verification);
-        self.* = undefined;
-    }
-};
-
-/// A Xorb record and the storage it owns
-pub const OwnedXorb = struct {
-    /// The record
-    value: Xorb,
-
-    /// Releases the record storage
-    pub fn deinit(self: *OwnedXorb, allocator: std.mem.Allocator) void {
-        allocator.free(self.value.chunks);
-        self.* = undefined;
-    }
-};
-
 /// A file record read through a `Reader`
 pub const FileInfo = struct {
     /// Reader the record lives in
@@ -757,24 +753,18 @@ pub const FileInfo = struct {
     }
 
     /// Copies the record into storage owned by the caller
-    pub fn decode(self: FileInfo, allocator: std.mem.Allocator) !OwnedFile {
+    pub fn decode(self: FileInfo, allocator: std.mem.Allocator) !File {
         const segments = try allocator.alloc(Segment, self.count);
         errdefer allocator.free(segments);
         for (segments, 0..) |*item, index| item.* = try self.segment(@intCast(index));
-        var checks: []const hashing.Hash = &.{};
+        const checks = try allocator.alloc(hashing.Hash, if (self.flags & verification_flag != 0) self.count else 0);
         errdefer allocator.free(checks);
-        if (self.flags & verification_flag != 0) {
-            const values = try allocator.alloc(hashing.Hash, self.count);
-            checks = values;
-            for (values, 0..) |*value, index| value.* = try self.verification(@intCast(index));
-        }
+        for (checks, 0..) |*value, index| value.* = try self.verification(@intCast(index));
         return .{
-            .value = .{
-                .hash = self.hash,
-                .segments = segments,
-                .verification = checks,
-                .sha256 = try self.sha256(),
-            },
+            .hash = self.hash,
+            .segments = segments,
+            .verification = checks,
+            .sha256 = try self.sha256(),
         };
     }
 };
@@ -845,19 +835,30 @@ pub const XorbInfo = struct {
     }
 
     /// Copies the record into storage owned by the caller
-    pub fn decode(self: XorbInfo, allocator: std.mem.Allocator) !OwnedXorb {
-        const chunks = try allocator.alloc(Chunk, self.count);
-        errdefer allocator.free(chunks);
-        for (chunks, 0..) |*item, index| item.* = try self.chunk(@intCast(index));
-        const flags = try readU32(self.reader.data, self.offset + 32);
+    pub fn decode(self: XorbInfo, allocator: std.mem.Allocator) !Xorb {
+        const nodes = try allocator.alloc(hashing.Node, self.count);
+        errdefer allocator.free(nodes);
+        var flags: []u32 = &.{};
+        errdefer allocator.free(flags);
+        var offset: u64 = 0;
+        for (nodes, 0..) |*node, i| {
+            const item = try self.chunk(@intCast(i));
+            if (item.byte_range_start != offset) return error.InvalidRange;
+            node.* = .{ .hash = item.hash, .size = item.unpacked_segment_bytes };
+            if (item.flags != 0 and flags.len == 0) {
+                flags = try allocator.alloc(u32, self.count);
+                @memset(flags[0..i], 0);
+            }
+            if (flags.len != 0) flags[i] = item.flags;
+            offset += node.size;
+        }
         return .{
-            .value = .{
-                .hash = self.hash,
-                .flags = flags,
-                .chunks = chunks,
-                .raw_size = self.raw_size,
-                .serialized_size = self.serialized_size,
-            },
+            .hash = self.hash,
+            .flags = try readU32(self.reader.data, self.offset + 32),
+            .chunks = nodes,
+            .chunk_flags = flags,
+            .raw_size = self.raw_size,
+            .serialized_size = self.serialized_size,
         };
     }
 };
@@ -867,10 +868,9 @@ test "complete shard round trip with sorted lookups" {
     const chunk_hash = hashing.data("chunk");
     const object_hash = hashing.data("object");
     const file_hash = hashing.data("file");
-    const chunks = [_]Chunk{.{
+    const chunks = [_]hashing.Node{.{
         .hash = chunk_hash,
-        .byte_range_start = 0,
-        .unpacked_segment_bytes = 5,
+        .size = 5,
     }};
     const segments = [_]Segment{.{
         .xorb_hash = object_hash,
@@ -908,12 +908,31 @@ test "complete shard round trip with sorted lookups" {
     try std.testing.expect((try reader.findFile(hashing.data("missing"))) == null);
 }
 
+test "decoded Xorbs preserve chunk flags and check stored offsets" {
+    const a = std.testing.allocator;
+    const object: Xorb = .{
+        .hash = hashing.data("object"),
+        .chunks = &.{ .{ .hash = hashing.data("a"), .size = 1 }, .{ .hash = hashing.data("bc"), .size = 2 } },
+        .chunk_flags = &.{ 0, 7 },
+        .raw_size = 3,
+        .serialized_size = 19,
+    };
+    const bytes = try serialize(a, &.{}, &.{object});
+    defer a.free(bytes);
+    const reader = try Reader.init(bytes);
+    const info = try reader.xorbAt(0);
+    const decoded = try info.decode(a);
+    defer decoded.deinit(a);
+    try std.testing.expect(sameXorb(&object, &decoded));
+    bytes[info.offset + 2 * entry_size + 32] = 0;
+    try std.testing.expectError(error.InvalidRange, info.decode(a));
+}
+
 test "identical duplicate xorbs coalesce but conflicting duplicates fail" {
     const allocator = std.testing.allocator;
-    const chunks = [_]Chunk{.{
+    const chunks = [_]hashing.Node{.{
         .hash = hashing.data("chunk"),
-        .byte_range_start = 0,
-        .unpacked_segment_bytes = 5,
+        .size = 5,
     }};
     const object = Xorb{
         .hash = hashing.data("object"),
@@ -921,7 +940,9 @@ test "identical duplicate xorbs coalesce but conflicting duplicates fail" {
         .raw_size = 5,
         .serialized_size = 13,
     };
-    const bytes = try serialize(allocator, &.{}, &.{ object, object });
+    var explicit = object;
+    explicit.chunk_flags = &.{0};
+    const bytes = try serialize(allocator, &.{}, &.{ object, explicit });
     defer allocator.free(bytes);
     const reader = try Reader.init(bytes);
     try std.testing.expectEqual(@as(usize, 1), reader.footer.xorb_count);
