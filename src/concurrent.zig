@@ -15,7 +15,6 @@ const stream = @import("stream.zig");
 const xorb = @import("xorb.zig");
 
 const UploadCompletion = union(enum) { result: *UploadTask };
-const TermCompletion = union(enum) { result: ?*TermTask };
 
 /// Runs identical workers and joins every task before releasing its arguments.
 pub fn runWorkers(a: std.mem.Allocator, io: std.Io, count: usize, comptime worker: anytype, args: anytype) !void {
@@ -245,7 +244,7 @@ pub const Local = struct {
     file: std.Io.File,
     offsets: []const ?u64,
 
-    fn range(self: Local, io: std.Io, i: usize) ?FileRange {
+    fn range(self: Local, io: std.Io, i: usize) ?verify.File {
         return .{ .io = io, .file = self.file, .pos = self.offsets[i] orelse return null };
     }
 };
@@ -583,7 +582,7 @@ fn writeIndependent(
         while (next < terms.len and next - merged < width) : (next += 1) {
             const term = terms[next];
             const loc = try locator.select(term) orelse return error.MissingLocation;
-            const dest = FileRange{ .io = out.io, .file = out.file, .pos = pos };
+            const dest = verify.File{ .io = out.io, .file = out.file, .pos = pos };
             const base = if (local) |src| src.range(io, next) else null;
             const args = .{ a, compute, opener, term, loc.*, dest, &parts[next % width], next + 1 == terms.len, base };
             jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
@@ -610,7 +609,7 @@ fn writeIndependent(
 }
 
 const FileHash = struct {
-    out: FileRange,
+    out: verify.File,
     verifier: verify.Verifier,
     pos: u64 = 0,
     buf: []u8 = &.{},
@@ -645,25 +644,6 @@ const FileHash = struct {
     }
 };
 
-fn readBase(file: std.Io.File, io: std.Io, bytes: []u8, offset: u64) !void {
-    const n = file.readPositionalAll(io, bytes, offset) catch |err| switch (err) {
-        error.Canceled, error.SystemResources => return err,
-        else => return error.InvalidBase,
-    };
-    if (n != bytes.len) return error.InvalidBase;
-}
-
-const FileRange = struct {
-    io: std.Io,
-    file: std.Io.File,
-    pos: u64,
-
-    fn writeAll(self: *FileRange, bytes: []const u8) !void {
-        try self.file.writePositionalAll(self.io, bytes, self.pos);
-        self.pos += bytes.len;
-    }
-};
-
 const Part = struct {
     nodes: std.ArrayList(hashing.Node) = .empty,
     ready: bool = false,
@@ -675,10 +655,10 @@ fn writeRange(
     opener: stream.Opener,
     term: recon.Term,
     loc: recon.Location,
-    dest: FileRange,
+    dest: verify.File,
     slot: *Part,
     last: bool,
-    base: ?FileRange,
+    base: ?verify.File,
 ) !*Part {
     // Skip intermediate allocations for chunks guaranteed by the byte length.
     var capacity = slot.nodes.capacity;
@@ -692,26 +672,19 @@ fn writeRange(
         // Each range already has its own worker. Verify the same bytes we write.
         const buf = try a.alloc(u8, @min(term.unpacked_length, 2 * constants.max_chunk_size));
         defer a.free(buf);
-        var pos: usize = 0;
-        while (pos < term.unpacked_length) {
-            const part = buf[0..@min(buf.len, term.unpacked_length - pos)];
-            try readBase(src.file, src.io, part, src.pos + pos);
-            try collector.update(null, part);
-            try sink.writeAll(part);
-            pos += part.len;
-        }
+        try src.scan(&collector, term.unpacked_length, buf, &sink, .{});
     } else {
-        const source = try opener.open(.{
-            .hash = loc.hash,
-            .url = loc.url,
-            .byte_range = loc.byte_range,
-        });
+        const source = try openRange(opener, loc);
         defer opener.close(source);
         try streamFrames(a, compute, opener, term, loc, source, &sink, &collector, .{});
     }
     // Only EOF can turn a partial chunk into a complete node.
     if (last) try collector.finish();
     return slot;
+}
+
+fn openRange(opener: stream.Opener, loc: recon.Location) !*std.Io.Reader {
+    return opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
 }
 
 /// Decodes into the destination when it fits, otherwise alternates two group buffers.
@@ -821,7 +794,7 @@ fn streamFile(
     var written: u64 = 0;
     for (plan.terms) |term| {
         const loc = try locator.find(term) orelse return error.MissingLocation;
-        const reader = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
+        const reader = try openRange(opener, loc);
         defer opener.close(reader);
         if (term.unpacked_length >= verify.parallel_threshold) {
             try streamFrames(a, cpu, opener, term, loc, reader, sink, &check, .{ .buffer = buffer });
@@ -933,47 +906,39 @@ fn consumePass(
     if (verifier) |*value| value.chunks = opts.chunks;
     defer if (verifier) |*value| value.deinit();
     var context = Context{
-        .io = io,
-        .local = if (hash_terms) opts.local else null,
         .allocator = allocator,
         .opener = opener,
         .sink = if (verifier) |*value| &value.interface else sink,
-        .plan = plan,
         .wanted = wanted,
         .hash_terms = hash_terms,
         .compute = cpu,
         .skip = skip,
     };
     const window = @min(opts.window, needed - first);
-    const completions = try allocator.alloc(TermCompletion, window);
-    defer allocator.free(completions);
-    var select: std.Io.Select(TermCompletion) = .init(io, completions);
     const tasks = try allocator.alloc(TermTask, window);
     defer allocator.free(tasks);
     for (tasks) |*task| task.* = .{ .context = &context };
     defer for (tasks) |*task| task.deinit();
-    defer select.cancelDiscard();
+    var jobs: std.Io.Group = .init;
+    defer jobs.cancel(io);
 
     var dest: []u8 = if (hash_terms) sink.unusedCapacitySlice() else &.{};
-    var stream_head = false;
+    const local = if (hash_terms) opts.local else null;
     var next: usize = first;
     var submitted: usize = 0;
     var consumed: usize = 0;
     while (next < needed or consumed < submitted) {
         while (submitted - consumed < window and next < needed) {
-            const term = plan.terms[next];
+            const start = next;
+            const term = plan.terms[start];
             const location = try locator.select(term) orelse return error.MissingLocation;
             const task = &tasks[submitted % window];
-            task.index = next;
-            task.location = location.*;
-            task.err = null;
             task.nodes.clearRetainingCapacity();
-            task.ready = false;
             task.ends.clearRetainingCapacity();
+            task.base = if (local) |base| base.range(io, start) else null;
             next += 1;
-            task.local_offset = if (context.local) |local| local.offsets[task.index] else null;
-            task.shared = if (task.local_offset == null) reuse.find(location) else null;
-            if (repeatable and task.local_offset == null) {
+            task.shared = if (task.base == null) reuse.find(location) else null;
+            if (repeatable and task.base == null) {
                 var subsets = false;
                 while (next < needed) : (next += 1) {
                     if (offsets != null and offsets.?[next] != null) break;
@@ -991,8 +956,8 @@ fn consumePass(
                     task.ends.items[0] = 0;
                 }
             }
-            task.term_count = next - task.index;
-            task.direct = task.shared == null and task.term_count == 1 and
+            task.run = plan.terms[start..next];
+            task.direct = task.shared == null and task.run.len == 1 and
                 term.unpacked_length != 0 and term.unpacked_length <= dest.len;
             if (task.direct) {
                 task.data = dest[0..term.unpacked_length];
@@ -1001,73 +966,59 @@ fn consumePass(
 
             const at_head = submitted == consumed;
             submitted += 1;
+            task.location = location;
+            task.prefetched = false;
             if (task.shared) |r| {
-                task.location = r.location.*;
-                if (r.scheduled) {
-                    task.ready = true;
-                    continue;
-                }
+                if (r.scheduled) continue;
                 r.scheduled = true;
-            } else if (repeatable and hash_terms and at_head and task.local_offset == null and
-                task.term_count == 1 and term.unpacked_length >= verify.parallel_threshold)
-            {
-                stream_head = true;
-                continue;
-            }
+                task.location = r.location;
+            } else if (task.base != null) {
+                // A worker can read directly into the caller's buffer.
+                // Otherwise stream the local range when it reaches the head.
+                if (!task.direct) continue;
+            } else if (repeatable and hash_terms and at_head and task.run.len == 1 and
+                term.unpacked_length >= verify.parallel_threshold) continue;
+
+            task.prefetched = true;
+            task.ready.reset();
             if (window == 1) {
-                _ = fetch(task);
-                task.ready = true;
-                continue;
-            }
-            select.concurrent(.result, fetch, .{task}) catch |err| switch (err) {
-                error.ConcurrencyUnavailable => select.async(.result, fetch, .{task}),
-            };
+                fetch(task, io);
+            } else jobs.concurrent(io, fetch, .{ task, io }) catch fetch(task, io);
         }
+        // Only the next slot matters. On error the group joins all workers
+        // before any of their buffers are freed.
         const task = &tasks[consumed % window];
+        consumed += 1;
         defer if (opts.progress) |p| p.update(context.written);
-        if (stream_head) {
-            stream_head = false;
-            const term = plan.terms[task.index];
-            const loc = task.location;
-            const source = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
-            defer opener.close(source);
-            try streamFrames(allocator, cpu, opener, term, loc, source, sink, &verifier.?, .{});
-            context.written += term.unpacked_length;
-            consumed += 1;
-            continue;
+        if (task.prefetched) {
+            try task.ready.wait(io);
+            try task.result;
         }
-        while (!task.ready) {
-            const finished = (try select.await()).result.?;
-            finished.ready = true;
-        }
-        if (task.err) |err| return err;
-        var run = plan.terms[task.index..][0..task.term_count];
+        const term = task.run[0];
         if (task.shared) |r| {
             const check = if (verifier) |*v| v else null;
-            for (run) |term| try r.write(&context, &reuse, check, term);
-            consumed += 1;
-            continue;
+            for (task.run) |part| try r.write(&context, &reuse, check, part);
+        } else if (!task.prefetched) {
+            if (task.base) |src| {
+                try task.resize(@min(term.unpacked_length, frame_buffer_size));
+                try src.scan(&verifier.?, term.unpacked_length, task.data, verifier.?.output, .{ .compute = cpu });
+            } else {
+                const loc = task.location.*;
+                const source = try openRange(opener, loc);
+                defer opener.close(source);
+                const buf: ?[]u8 = if (task.buffer.len >= frame_buffer_size) task.buffer[0..frame_buffer_size] else null;
+                try streamFrames(allocator, cpu, opener, term, loc, source, sink, &verifier.?, .{ .buffer = buf });
+            }
+            context.written += term.unpacked_length;
+        } else if (hash_terms) {
+            try task.writeRun(&verifier.?);
+        } else for (task.run) |part| {
+            const n = decode(task, &context) catch |err| return if (verifier) |*v| v.failure(err) else err;
+            if (n != part.unpacked_length) return error.SizeMismatch;
         }
-        while (run.len != 0) {
-            const term = run[0];
-            var count: usize = 1;
-            const decoded = if (hash_terms) decoded: {
-                const limit = @min(run.len, @max(1, constants.max_xorb_size / @max(1, term.unpacked_length)));
-                while (count < limit and std.meta.eql(term, run[count])) count += 1;
-                const size = try task.writeTerm(&verifier.?, term, count);
-                context.written += @as(u64, size) * count;
-                if (opts.progress) |p| {
-                    if (task.local_offset != null) p.reused += size;
-                }
-                break :decoded size;
-            } else decode(task, &context) catch |err| {
-                if (verifier) |*value| return value.failure(err);
-                return err;
-            };
-            if (decoded != term.unpacked_length) return error.SizeMismatch;
-            run = run[count..];
+        if (task.base != null) {
+            if (opts.progress) |p| p.reused += term.unpacked_length;
         }
-        consumed += 1;
     }
     if (context.skip != 0 or context.written != wanted) return error.SizeMismatch;
     if (verifier) |*value| value.finish(plan.file_hash.?) catch |err| return value.failure(err);
@@ -1076,8 +1027,6 @@ fn consumePass(
 
 /// State shared by the tasks of one pass
 const Context = struct {
-    io: std.Io,
-    local: ?Local,
     compute: Compute,
     /// Allocator for the task buffers
     allocator: std.mem.Allocator,
@@ -1085,8 +1034,6 @@ const Context = struct {
     opener: stream.Opener,
     /// Writer that receives the decoded bytes
     sink: *std.Io.Writer,
-    /// The plan being decoded
-    plan: *const recon.Plan,
     /// Bytes the caller asked for
     wanted: u64,
     /// True when the verifier hashes whole terms
@@ -1103,17 +1050,15 @@ const Context = struct {
 
 const TermTask = struct {
     shared: ?*Shared = null,
-    local_offset: ?u64 = null,
+    base: ?verify.File = null,
     /// Shared state for this reconstruction pass.
     context: *Context,
-    /// Index of the term in the plan
-    index: usize = undefined,
-    /// Number of consecutive terms served from this response
-    term_count: usize = undefined,
-    /// True once the task has finished
-    ready: bool = false,
-    /// Where the term is read from
-    location: recon.Location = undefined,
+    /// Consecutive terms served by one request.
+    run: []const recon.Term = undefined,
+    location: *const recon.Location = undefined,
+    prefetched: bool = false,
+    ready: std.Io.Event = .unset,
+    result: anyerror!void = undefined,
     /// Storage the fetched bytes land in
     buffer: []u8 = &.{},
     /// Only a contiguous prefix may borrow the writer buffer. A drain can move it.
@@ -1124,8 +1069,6 @@ const TermTask = struct {
     nodes: std.ArrayList(hashing.Node) = .empty,
     ends: std.ArrayList(u64) = .empty,
     aligned: bool = false,
-    /// Error this task reported
-    err: ?anyerror = null,
 
     fn isAligned(self: *const TermTask) bool {
         const ends = self.ends.items;
@@ -1136,25 +1079,31 @@ const TermTask = struct {
         return true;
     }
 
-    fn writeTerm(self: *TermTask, verifier: *verify.Verifier, term: recon.Term, count: usize) !usize {
-        const base = self.context.plan.terms[self.index].range;
-        if (std.meta.eql(base, term.range)) {
-            if (self.data.len != term.unpacked_length) return error.SizeMismatch;
+    fn writeRun(self: *TermTask, verifier: *verify.Verifier) !void {
+        const base = self.run[0].range;
+        var run = self.run;
+        while (run.len != 0) {
+            const term = run[0];
+            const limit = @min(run.len, @max(1, constants.max_xorb_size / @max(1, term.unpacked_length)));
+            var count: usize = 1;
+            while (count < limit and std.meta.eql(term, run[count])) count += 1;
+            var bytes = self.data;
+            var nodes: []const hashing.Node = self.nodes.items;
+            if (!std.meta.eql(base, term.range)) {
+                const first = term.range.start - base.start;
+                const last = term.range.end - base.start;
+                const ends = self.ends.items;
+                bytes = bytes[@intCast(ends[first])..@intCast(ends[last])];
+                nodes = if (self.aligned and first < nodes.len) nodes[first..@min(last, nodes.len)] else &.{};
+            }
+            if (bytes.len != term.unpacked_length) return error.SizeMismatch;
             if (self.direct) {
-                try verifier.updateTerm(self.data, self.nodes.items);
-                verifier.output.?.advance(self.data.len);
-            } else try verifier.writeTerm(self.data, self.nodes.items, count);
-            return self.data.len;
+                try verifier.updateTerm(bytes, nodes);
+                verifier.output.?.advance(bytes.len);
+            } else try verifier.writeTerm(bytes, nodes, count);
+            self.context.written += @as(u64, bytes.len) * count;
+            run = run[count..];
         }
-        const first = term.range.start - base.start;
-        const last = term.range.end - base.start;
-        const ends = self.ends.items;
-        const bytes = self.data[@intCast(ends[first])..@intCast(ends[last])];
-        if (bytes.len != term.unpacked_length) return error.SizeMismatch;
-        const nodes = self.nodes.items;
-        const prefix = if (self.aligned and first < nodes.len) nodes[first..@min(last, nodes.len)] else &.{};
-        try verifier.writeTerm(bytes, prefix, count);
-        return bytes.len;
     }
 
     fn resize(self: *TermTask, size: usize) !void {
@@ -1177,35 +1126,26 @@ const TermTask = struct {
     }
 };
 
-fn fetch(task: *TermTask) ?*TermTask {
-    fetchInner(task) catch |err| {
-        task.err = err;
-    };
-    return task;
+fn fetch(task: *TermTask, io: std.Io) void {
+    task.result = fetchInner(task);
+    task.ready.set(io);
 }
 
 fn fetchInner(task: *TermTask) !void {
     const context = task.context;
-    if (task.local_offset) |pos| {
-        const base = context.local.?;
-        const term = context.plan.terms[task.index];
-        if (!task.direct) try task.resize(term.unpacked_length);
-        try readBase(base.file, context.io, task.data, pos);
+    if (task.base) |src| {
+        try src.read(task.data, 0);
         return hashDecoded(task);
     }
-    const location = task.location;
-    const source = try context.opener.open(.{
-        .hash = location.hash,
-        .url = location.url,
-        .byte_range = location.byte_range,
-    });
+    const location = task.location.*;
+    const source = try openRange(context.opener, location);
     defer context.opener.close(source);
     if (task.shared) |r| return r.load(context, source);
     const byte_range = location.byte_range orelse return error.InvalidSize;
     const size_u64 = try stream.rangeLength(byte_range);
     const size = std.math.cast(usize, size_u64) orelse return error.InvalidSize;
     if (context.hash_terms) {
-        const term = context.plan.terms[task.index];
+        const term = task.run[0];
         if (!task.direct) try task.resize(term.unpacked_length);
         var output: std.Io.Writer = .fixed(task.data);
         const ends = if (task.ends.items.len == 0) null else task.ends.items[1..];
@@ -1270,8 +1210,8 @@ fn decode(task: *TermTask, context: *Context) !u64 {
     defer output.commit();
     return recon.decodeLocatedTerm(
         context.allocator,
-        context.plan.terms[task.index],
-        task.location,
+        task.run[0],
+        task.location.*,
         &source,
         &output.writer,
     );
@@ -1408,6 +1348,14 @@ const TestFetch = struct {
 };
 
 test "small-term prefetch overlaps reads and preserves output order" {
+    try checkPrefetch(2, false);
+}
+
+test "consumer handles out-of-order completions across slot reuse" {
+    try checkPrefetch(3, true);
+}
+
+fn checkPrefetch(window: usize, ordered: bool) !void {
     const allocator = std.testing.allocator;
     const chunks = [_]xorb.Chunk{
         .{ .data = "alpha", .hash = hashing.data("alpha") },
@@ -1431,7 +1379,7 @@ test "small-term prefetch overlaps reads and preserves output order" {
     }};
     var plan = try recon.Plan.init(allocator, &terms, &locations);
     defer plan.deinit(allocator);
-    var test_fetch = TestFetch{ .bytes = object.bytes };
+    var test_fetch = TestFetch{ .bytes = object.bytes, .ordered = ordered };
     defer test_fetch.output.deinit(allocator);
     const count = try consume(allocator, std.testing.io, &plan, .{
         .context = &test_fetch,
@@ -1439,12 +1387,15 @@ test "small-term prefetch overlaps reads and preserves output order" {
         .close_fn = TestFetch.close,
         .read_error_fn = TestFetch.readError,
     }, &test_fetch.writer, .{
-        .window = 2,
+        .window = window,
         .max_term_size = object.bytes.len,
     });
     try std.testing.expectEqual(@as(u64, 27), count);
     try std.testing.expectEqualStrings("alphabetaalphabetaalphabeta", test_fetch.output.items);
-    try std.testing.expect(test_fetch.overlapped.load(.acquire));
+    if (ordered)
+        try std.testing.expectEqualSlices(usize, &.{ 2, 1, 0, 3, 4, 5 }, &test_fetch.completion_log)
+    else
+        try std.testing.expect(test_fetch.overlapped.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), test_fetch.active.load(.acquire));
 }
 
@@ -1606,47 +1557,6 @@ test "concurrent fallback rejects an overflow-only term after a whole-object ter
     }, &test_fetch.writer, .{}));
     try std.testing.expectEqual(@as(usize, 0), test_fetch.opened.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), test_fetch.output.items.len);
-}
-
-test "consumer tracks current and out-of-order completions by task identity" {
-    const allocator = std.testing.allocator;
-    const chunks = [_]xorb.Chunk{
-        .{ .data = "alpha", .hash = hashing.data("alpha") },
-        .{ .data = "beta", .hash = hashing.data("beta") },
-    };
-    var object = try xorb.serialize(allocator, &chunks, .none);
-    defer object.deinit(allocator);
-    const terms = [_]recon.Term{
-        .{ .hash = object.hash, .unpacked_length = 5, .range = .{ .start = 0, .end = 1 } },
-        .{ .hash = object.hash, .unpacked_length = 4, .range = .{ .start = 1, .end = 2 } },
-        .{ .hash = object.hash, .unpacked_length = 5, .range = .{ .start = 0, .end = 1 } },
-        .{ .hash = object.hash, .unpacked_length = 4, .range = .{ .start = 1, .end = 2 } },
-        .{ .hash = object.hash, .unpacked_length = 5, .range = .{ .start = 0, .end = 1 } },
-        .{ .hash = object.hash, .unpacked_length = 4, .range = .{ .start = 1, .end = 2 } },
-    };
-    const locations = [_]recon.Location{.{
-        .hash = object.hash,
-        .range = .{ .start = 0, .end = 2 },
-        .url = "memory://object",
-        .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
-    }};
-    var plan = try recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
-    var test_fetch = TestFetch{ .bytes = object.bytes, .ordered = true };
-    defer test_fetch.output.deinit(allocator);
-    const count = try consume(allocator, std.testing.io, &plan, .{
-        .context = &test_fetch,
-        .open_fn = TestFetch.open,
-        .close_fn = TestFetch.close,
-        .read_error_fn = TestFetch.readError,
-    }, &test_fetch.writer, .{
-        .window = 3,
-        .max_term_size = object.bytes.len,
-    });
-    try std.testing.expectEqual(@as(u64, 27), count);
-    try std.testing.expectEqualStrings("alphabetaalphabetaalphabeta", test_fetch.output.items);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 1, 0, 3, 4, 5 }, &test_fetch.completion_log);
-    try std.testing.expectEqual(@as(usize, 0), test_fetch.active.load(.acquire));
 }
 
 test "download failures cancel outstanding reads before freeing tasks" {
@@ -2776,9 +2686,12 @@ test "one request shares frame buffers across terms and falls back before openin
     const io = std.testing.io;
     const frame = constants.max_chunk_size / 2;
     const n = verify.parallel_threshold / frame;
-    const input = try a.alloc(u8, (2 * n + 1) * frame + 7);
+    const first = 2 * n + 1;
+    const input = try a.alloc(u8, (first + n) * frame + 7);
     defer a.free(input);
     @memset(input, 0x77);
+    input[serial_buffer_size + 13] ^= 1;
+    input[input.len - 1] ^= 1;
     var fixed = try chunker.Fixed.init(frame);
     const chunks = try chunker.chunkWith(a, input, fixed.strategy());
     defer a.free(chunks);
@@ -2790,7 +2703,7 @@ test "one request shares frame buffers across terms and falls back before openin
     var terms: [3]recon.Term = undefined;
     var locations: [3]recon.Location = undefined;
     var start: u32 = 0;
-    for (&terms, &locations, [_]u32{ n + 1, 2 * n + 1, 2 * n + 2 }) |*term, *loc, end| {
+    for (&terms, &locations, [_]u32{ first, first + n, first + n + 1 }) |*term, *loc, end| {
         const bytes = try frames.range(start, end);
         term.* = .{
             .hash = object.hash,
@@ -2808,15 +2721,31 @@ test "one request shares frame buffers across terms and falls back before openin
     var src = GateFetch{ .bytes = object.bytes };
     defer src.output.deinit(a);
     const opener: stream.Opener = .{ .context = &src, .open_fn = GateFetch.open, .close_fn = GateFetch.close };
-    const scratch = try a.alloc(u8, serial_buffer_size + (1 << 20));
+    // A nonzero offset and a first term larger than the entire transfer workspace.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "base", .{ .read = true });
+    defer file.close(io);
+    const size = terms[0].unpacked_length;
+    try file.writePositionalAll(io, input[0..size], 17);
+    const base: Local = .{ .file = file, .offsets = &.{ 17, null, null } };
+    const scratch = try a.alloc(u8, frame_buffer_size + (1 << 20));
     defer a.free(scratch);
     var budget: budgets.Budget = .{ .requests = 1, .staging_bytes = serial_buffer_size };
     var opts: ConsumeOptions = .{ .budget = &budget, .window = 1 };
-    const Mode = enum { enabled, disabled, busy, inline_cpu, small_allocator };
+    const Mode = enum { enabled, disabled, busy, inline_cpu, small_allocator, local };
     for (std.enums.values(Mode)) |mode| {
         src.output.clearRetainingCapacity();
         src.opens.store(0, .monotonic);
-        var arena = std.heap.FixedBufferAllocator.init(if (mode == .small_allocator) scratch[0 .. 1 << 20] else scratch);
+        const capacity = switch (mode) {
+            .small_allocator => 1 << 20,
+            .local => scratch.len,
+            else => serial_buffer_size + (1 << 20),
+        };
+        var arena = std.heap.FixedBufferAllocator.init(scratch[0..capacity]);
+        var progress: metrics.Progress = .{};
+        opts.progress = &progress;
+        opts.local = if (mode == .local) base else null;
         var nodes: std.ArrayList(hashing.Node) = .empty;
         opts.chunks = &nodes;
         opts.prefetch_bytes = if (mode == .disabled) 0 else serial_buffer_size;
@@ -2825,12 +2754,22 @@ test "one request shares frame buffers across terms and falls back before openin
         budget.staged = before;
         try std.testing.expectEqual(input.len, try consumeFile(arena.threadSafeAllocator(), io, &plan, opener, &src.writer, opts));
         try std.testing.expectEqual(before, budget.staged);
-        try std.testing.expectEqual(mode == .enabled, arena.end_index >= serial_buffer_size);
-        try std.testing.expectEqual(terms.len, src.opens.load(.monotonic));
+        try std.testing.expectEqual(mode == .enabled or mode == .local, arena.end_index >= serial_buffer_size);
+        try std.testing.expectEqual(if (mode == .local) size else 0, progress.reused);
+        try std.testing.expectEqual(terms.len - @intFromBool(mode == .local), src.opens.load(.monotonic));
         try std.testing.expectEqualSlices(u8, input, src.output.items);
         try std.testing.expectEqual(canonical.len, nodes.items.len);
         for (canonical, nodes.items) |chunk, node| try std.testing.expectEqual(chunk.node(), node);
     }
+
+    // Direct workers may fill disjoint parts of the caller's buffer.
+    var dest = std.Io.Writer.fixed(src.output.items);
+    @memset(dest.buffer, 0);
+    try std.testing.expectEqual(input.len, try consumeFile(a, io, &plan, opener, &dest, .{ .window = 2, .local = base }));
+    try std.testing.expectEqualSlices(u8, input, dest.buffered());
+    try file.setLength(io, size + 16);
+    try std.testing.expectError(error.InvalidBase, consumeFile(a, io, &plan, opener, &src.writer, .{ .window = 1, .local = base }));
+
     src.fail_index = 0;
     try std.testing.expectError(error.InjectedFailure, consumeFile(a, io, &plan, opener, &src.writer, .{ .window = 1, .budget = &budget }));
     try std.testing.expectEqual(0, budget.staged);

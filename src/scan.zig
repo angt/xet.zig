@@ -3,11 +3,10 @@
 const Scan = @This();
 const std = @import("std");
 const Compute = @import("compute.zig");
-const metrics = @import("stats.zig");
+const verify = @import("verify.zig");
 const Io = std.Io;
 const chunker = @import("chunker.zig");
 const hash = @import("hash.zig");
-const Verifier = @import("verify.zig").Verifier;
 
 /// A prefix of this size always contains a complete canonical chunk.
 pub const max_chunk_size = @import("constants.zig").max_chunk_size;
@@ -51,40 +50,19 @@ pub fn file(s: *Scan, io: Io, source: Io.File, size: u64, buffer: []u8, opts: Op
     s.chunks.clearRetainingCapacity();
     s.nodes.clearRetainingCapacity();
     if (size > buffer.len and (buffer.len < 2 or opts.retain == .chunks)) return error.BufferTooSmall;
-    var verifier = Verifier.initWith(s.allocator, null, opts.strategy);
+    var verifier = verify.Verifier.initWith(s.allocator, null, opts.strategy);
     defer verifier.deinit();
     if (opts.retain == .nodes) {
         verifier.chunks = &s.nodes;
         verifier.chunk_limit = opts.retain.nodes;
     }
 
-    const block = if (size <= buffer.len) buffer.len else buffer.len / 2;
-    var part = buffer[0..@min(size, block)];
-    var spare = buffer[block..];
-    if (part.len != 0 and try source.readPositionalAll(io, part, 0) != part.len) return error.UnexpectedEndOfFile;
-    var offset: u64 = 0;
-    while (part.len != 0) {
-        offset += part.len;
-        const next = spare[0..@min(size - offset, spare.len)];
-        var work = if (next.len != 0)
-            io.async(advance, .{ io, source, offset, next, opts.writer, part })
-        else
-            null;
-        errdefer if (work) |*job| {
-            job.cancel(io) catch {};
-        };
-        if (work == null) if (opts.writer) |writer| try writer.writeAll(part);
-
-        var it: chunker.Iterator = .{ .compute = opts.compute orelse .{ .io = io }, .input = part, .final = offset == size };
-        while (try it.next(&verifier.chunker, s.allocator)) |chunk| {
-            try verifier.addNode(chunk.node());
-            if (opts.retain == .chunks) try s.chunks.append(s.allocator, chunk);
-        }
-        if (work) |*job| try job.await(io);
-        if (opts.progress) |p| metrics.add(p, part.len);
-        spare = part;
-        part = next;
-    }
+    const input = verify.File{ .io = io, .file = source, .whole = true };
+    try input.scan(&verifier, size, buffer, opts.writer, .{
+        .compute = opts.compute orelse .{ .io = io },
+        .chunks = if (opts.retain == .chunks) &s.chunks else null,
+        .progress = opts.progress,
+    });
     return .{
         .id = try verifier.nodes.fileHash(),
         .data = switch (opts.retain) {
@@ -93,12 +71,6 @@ pub fn file(s: *Scan, io: Io, source: Io.File, size: u64, buffer: []u8, opts: Op
             .nodes => if (s.nodes.items.len == verifier.nodes.leaves) .{ .nodes = s.nodes.items } else .none,
         },
     };
-}
-
-// One task owns both I/O operations while the caller hashes the current block.
-fn advance(io: Io, source: Io.File, offset: u64, next: []u8, writer: ?*Io.Writer, part: []const u8) !void {
-    if (writer) |out| try out.writeAll(part);
-    if (try source.readPositionalAll(io, next, offset) != next.len) return error.UnexpectedEndOfFile;
 }
 
 pub const Prefix = struct {

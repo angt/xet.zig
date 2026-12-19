@@ -374,6 +374,11 @@ previous plan is unavailable, the client uses the target plan alone. A
 failed local read or a hash mismatch during reuse triggers one retry
 without the base. The retry must still match the requested ID.
 
+The ordered reader uses up to 4 MiB of scratch per slot for local reads.
+When the writer has room for a whole term, Xet reads directly into it.
+Positional workers use at most 256 KiB each for local reads. These limits
+cover the local read buffers only.
+
 Keep the base open and stable until the call returns. Use `.base` only
 for complete files with canonical chunk boundaries. Batch outputs accept
 the same field. For file writers, reuse requires a regular file opened

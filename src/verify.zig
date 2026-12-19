@@ -2,6 +2,8 @@
 //! writer.
 
 const std = @import("std");
+const Io = std.Io;
+const metrics = @import("stats.zig");
 const Compute = @import("compute.zig");
 const hashing = @import("hash.zig");
 const chunker = @import("chunker.zig");
@@ -228,6 +230,67 @@ pub const Verifier = struct {
     pub fn finishWith(self: *Verifier, bytes: []const u8, expected: hashing.Hash) !void {
         try feed(self, bytes, true);
         if (!hashing.eql(expected, try self.nodes.fileHash())) return error.HashMismatch;
+    }
+};
+
+pub const File = struct {
+    io: Io,
+    file: Io.File,
+    pos: u64 = 0,
+    whole: bool = false,
+
+    pub fn writeAll(self: *File, bytes: []const u8) !void {
+        try self.file.writePositionalAll(self.io, bytes, self.pos);
+        self.pos += bytes.len;
+    }
+
+    pub fn read(src: File, bytes: []u8, offset: u64) !void {
+        const n = src.file.readPositionalAll(src.io, bytes, src.pos + offset) catch |err| switch (err) {
+            error.Canceled, error.SystemResources => return err,
+            else => return if (src.whole) err else error.InvalidBase,
+        };
+        if (n != bytes.len) return if (src.whole) error.UnexpectedEndOfFile else error.InvalidBase;
+    }
+
+    fn advance(src: File, offset: u64, next: []u8, writer: ?*Io.Writer, part: []const u8) !void {
+        if (writer) |out| try out.writeAll(part);
+        try src.read(next, offset);
+    }
+
+    // Only a whole-file scan ends the last chunk. A local range leaves it open.
+    pub fn scan(src: File, dest: anytype, size: u64, buffer: []u8, writer: anytype, opts: struct {
+        compute: ?Compute = null,
+        chunks: ?*std.ArrayList(chunker.Chunk) = null,
+        progress: ?*std.atomic.Value(u64) = null,
+    }) !void {
+        // Positional workers already run in parallel and use one block each.
+        const ordered = @TypeOf(dest) == *Verifier;
+        const block = if (ordered and size > buffer.len) buffer.len / 2 else buffer.len;
+        var part = buffer[0..@min(size, block)];
+        var spare = if (ordered) buffer[block..] else buffer;
+        try src.read(part, 0);
+        var offset: u64 = 0;
+        while (part.len != 0) {
+            offset += part.len;
+            const next = spare[0..@min(size - offset, spare.len)];
+            if (ordered) {
+                var job = if (next.len != 0) src.io.async(advance, .{ src, offset, next, writer, part }) else null;
+                errdefer if (job) |*work| work.cancel(src.io) catch {};
+                var it: chunker.Iterator = .{ .compute = opts.compute, .input = part, .final = src.whole and offset == size };
+                while (try it.next(&dest.chunker, dest.allocator)) |chunk| {
+                    try dest.addNode(chunk.node());
+                    if (opts.chunks) |list| try list.append(dest.allocator, chunk);
+                }
+                if (job) |*work| try work.await(src.io) else if (writer) |out| try out.writeAll(part);
+                if (opts.progress) |p| metrics.add(p, part.len);
+            } else {
+                try dest.update(null, part);
+                try writer.writeAll(part);
+                if (next.len != 0) try src.read(next, offset);
+            }
+            spare = part;
+            part = next;
+        }
     }
 };
 
