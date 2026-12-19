@@ -162,7 +162,7 @@ test "low-level reuse publishes an owned UploadPlan" {
     var recorded: std.ArrayList(xet.hash.Node) = .empty;
     defer recorded.deinit(allocator);
     publisher.opts.chunks = &recorded;
-    try publisher.reuse(xet.hash.data("existing xorb"), 4, &nodes);
+    try publisher.reuse(.{ .xorb_hash = xet.hash.data("existing xorb"), .chunk_index_start = 4, .nodes = &nodes });
     try std.testing.expectEqualSlices(xet.hash.Node, &nodes, recorded.items);
     var plan = try publisher.finishPlan();
     try std.testing.expect(plan.file.sha256 == null);
@@ -181,11 +181,7 @@ test "low-level reuse publishes an owned UploadPlan" {
         xet.hash.verification(&.{ nodes[0].hash, nodes[1].hash }),
         try file.verification(0),
     );
-    try std.testing.expectError(error.AlreadyFinished, publisher.reuse(
-        nodes[0].hash,
-        0,
-        nodes[0..1],
-    ));
+    try std.testing.expectError(error.AlreadyFinished, publisher.reuse(.{ .xorb_hash = nodes[0].hash, .chunk_index_start = 0, .nodes = nodes[0..1] }));
 }
 
 test "BatchPublisher takes plans and publishes combined metadata through any Store" {
@@ -880,26 +876,11 @@ test "global match survives one-byte streaming writes" {
     var index: xet.dedup.ShardIndex = .{};
     defer index.deinit(allocator);
     _ = try index.addOwned(allocator, shard_bytes, 0);
-    const SourceContext = struct {
-        index: *xet.dedup.ShardIndex,
-        fn query(
-            raw: *anyopaque,
-            query_allocator: std.mem.Allocator,
-            hashes: []const xet.Hash,
-        ) !?xet.dedup.Match {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return self.index.find(query_allocator, hashes);
-        }
-    };
-    var context = SourceContext{ .index = &index };
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
         .compression = .none,
-        .dedup_source = .{
-            .context = &context,
-            .query_fn = SourceContext.query,
-        },
+        .dedup_source = .init(&index),
     });
     defer publisher.deinit();
     for (data) |byte| try publisher.write(&.{byte});
@@ -935,14 +916,9 @@ test "Publisher sliding window matches across the old batch boundary" {
     const Context = struct {
         index: *xet.dedup.ShardIndex,
         longest_query: usize = 0,
-        fn query(
-            raw: *anyopaque,
-            query_allocator: std.mem.Allocator,
-            hashes: []const xet.Hash,
-        ) !?xet.dedup.Match {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.longest_query = @max(self.longest_query, hashes.len);
-            return self.index.find(query_allocator, hashes);
+        pub fn find(self: *@This(), nodes: []const xet.hash.Node) !?xet.Upload.Run {
+            self.longest_query = @max(self.longest_query, nodes.len);
+            return self.index.find(nodes);
         }
     };
     var context = Context{ .index = &index };
@@ -950,7 +926,7 @@ test "Publisher sliding window matches across the old batch boundary" {
     defer destination.deinit();
     var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
         .compression = .none,
-        .dedup_source = .{ .context = &context, .query_fn = Context.query },
+        .dedup_source = .init(&context),
     });
     defer publisher.deinit();
     try publisher.write(data);
@@ -1004,26 +980,15 @@ test "Publisher checks every remaining prefix after a dedup match" {
         errdefer allocator.free(bytes);
         try shards.append(allocator, bytes);
     }
-    const Context = struct {
-        index: xet.dedup.ShardIndex = .{},
-        fn query(
-            raw: *anyopaque,
-            query_allocator: std.mem.Allocator,
-            hashes: []const xet.Hash,
-        ) !?xet.dedup.Match {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return self.index.find(query_allocator, hashes);
-        }
-    };
-    var context = Context{};
-    defer context.index.deinit(allocator);
-    for (shards.items) |bytes| _ = try context.index.addOwned(allocator, bytes, 0);
+    var context: xet.dedup.ShardIndex = .{};
+    defer context.deinit(allocator);
+    for (shards.items) |bytes| _ = try context.addOwned(allocator, bytes, 0);
 
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     var publisher = try xet.store.Publisher.init(allocator, destination.store(), .{
         .compression = .none,
-        .dedup_source = .{ .context = &context, .query_fn = Context.query },
+        .dedup_source = .init(&context),
     });
     defer publisher.deinit();
     try publisher.write(data);
@@ -1193,7 +1158,7 @@ test "an open Xorb can surround a stored run" {
 
     const stored = xet.hash.data("stored");
     try file.write("aa");
-    try file.reuse(stored, 7, &.{.{ .hash = xet.hash.data("b"), .size = 1 }});
+    try file.reuse(.{ .xorb_hash = stored, .chunk_index_start = 7, .nodes = &.{.{ .hash = xet.hash.data("b"), .size = 1 }} });
     try file.write("c");
     var plan = try file.finishPlan();
     defer plan.deinit(a);
@@ -1211,22 +1176,18 @@ test "dedup skips known misses but keeps lookahead across writes for possible ma
     const Index = struct {
         queries: usize = 0,
 
-        fn mayContain(_: *anyopaque, hash: xet.Hash) bool {
+        pub fn mayContain(_: *const @This(), hash: xet.Hash) bool {
             return xet.hash.eql(hash, xet.hash.data("b")) or xet.hash.eql(hash, xet.hash.data("c"));
         }
 
-        fn query(raw: *anyopaque, alloc: std.mem.Allocator, hashes: []const xet.Hash) !?xet.dedup.Match {
-            const self: *@This() = @ptrCast(@alignCast(raw));
+        pub fn find(self: *@This(), nodes: []const xet.hash.Node) !?xet.Upload.Run {
             self.queries += 1;
-            if (hashes.len < 2 or !xet.hash.eql(hashes[0], xet.hash.data("b")) or
-                !xet.hash.eql(hashes[1], xet.hash.data("c"))) return error.UnexpectedQuery;
+            if (nodes.len < 2 or !xet.hash.eql(nodes[0].hash, xet.hash.data("b")) or
+                !xet.hash.eql(nodes[1].hash, xet.hash.data("c"))) return error.UnexpectedQuery;
             return .{
                 .xorb_hash = xet.hash.data("existing"),
                 .chunk_index_start = 0,
-                .nodes = try alloc.dupe(xet.hash.Node, &.{
-                    .{ .hash = hashes[0], .size = 1 },
-                    .{ .hash = hashes[1], .size = 1 },
-                }),
+                .nodes = nodes[0..2],
             };
         }
     };
@@ -1236,7 +1197,7 @@ test "dedup skips known misses but keeps lookahead across writes for possible ma
     defer destination.deinit();
     var file = try xet.store.Publisher.init(a, destination.store(), .{
         .strategy = fixed.strategy(),
-        .dedup_source = .{ .context = &index, .query_fn = Index.query, .may_contain_fn = Index.mayContain },
+        .dedup_source = .init(&index),
     });
     defer file.deinit();
     try file.write("aa");

@@ -673,15 +673,9 @@ test "upload supports fixed chunks and canonical defaults simultaneously" {
 const ExternalSource = struct {
     object: *const xet.xorb.Serialized,
 
-    fn query(
-        raw: *anyopaque,
-        query_allocator: std.mem.Allocator,
-        hashes: []const xet.Hash,
-    ) !?xet.dedup.Match {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        if (hashes.len == 0 or !xet.hash.eql(hashes[0], self.object.nodes[0].hash)) return null;
-        const nodes = try query_allocator.dupe(xet.hash.Node, self.object.nodes);
-        return .{ .nodes = nodes, .xorb_hash = self.object.hash, .chunk_index_start = 0 };
+    pub fn find(self: *@This(), nodes: []const xet.hash.Node) !?xet.Upload.Run {
+        if (!xet.hash.eql(nodes[0].hash, self.object.nodes[0].hash)) return null;
+        return .{ .nodes = self.object.nodes, .xorb_hash = self.object.hash, .chunk_index_start = 0 };
     }
 };
 
@@ -694,7 +688,7 @@ test "upload reference queue allocation failures release cloned metadata" {
     var baseline_tracker = support.TrackingAllocator{ .backing = allocator };
     var baseline = support.MemoryStore{ .allocator = baseline_tracker.allocator() };
     var session = xet.upload.Session.init(baseline_tracker.allocator(), baseline.store(), .{
-        .dedup_source = .{ .context = &source, .query_fn = ExternalSource.query },
+        .dedup_source = .init(&source),
     });
     _ = try session.addBytes(1, data, .{ .compression = .none });
     try discardUpload(&session);
@@ -710,7 +704,7 @@ test "upload reference queue allocation failures release cloned metadata" {
             var destination = support.MemoryStore{ .allocator = tracker.allocator() };
             defer destination.deinit();
             var current = xet.upload.Session.init(tracker.allocator(), destination.store(), .{
-                .dedup_source = .{ .context = &source, .query_fn = ExternalSource.query },
+                .dedup_source = .init(&source),
             });
             defer current.deinit();
             try std.testing.expectError(error.OutOfMemory, current.addBytes(
@@ -791,7 +785,7 @@ test "upload accepts an external deduplication source" {
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     var session = xet.upload.Session.init(allocator, destination.store(), .{
-        .dedup_source = .{ .context = &source, .query_fn = ExternalSource.query },
+        .dedup_source = .init(&source),
     });
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
@@ -809,15 +803,12 @@ test "upload accepts an external deduplication source" {
 
 /// Returns the queried hash with a size unrelated to the buffered input
 const MismatchedSizeSource = struct {
-    fn query(
-        _: *anyopaque,
-        query_allocator: std.mem.Allocator,
-        hashes: []const xet.Hash,
-    ) !?xet.dedup.Match {
-        const nodes = try query_allocator.alloc(xet.hash.Node, 1);
-        nodes[0] = .{ .hash = hashes[0], .size = 42 };
+    copy: [1]xet.hash.Node = undefined,
+
+    pub fn find(self: *@This(), nodes: []const xet.hash.Node) !?xet.Upload.Run {
+        self.copy[0] = .{ .hash = nodes[0].hash, .size = 42 };
         return .{
-            .nodes = nodes,
+            .nodes = &self.copy,
             .xorb_hash = xet.hash.data("external xorb"),
             .chunk_index_start = 0,
         };
@@ -828,9 +819,9 @@ test "upload rejects external dedup matches whose sizes disagree with input" {
     const allocator = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
-    var dummy: u8 = 0;
+    var source: MismatchedSizeSource = .{};
     var session = xet.upload.Session.init(allocator, destination.store(), .{
-        .dedup_source = .{ .context = &dummy, .query_fn = MismatchedSizeSource.query },
+        .dedup_source = .init(&source),
     });
     defer session.deinit();
     errdefer discardUpload(&session) catch {};
@@ -1111,7 +1102,7 @@ const ReentrantSource = struct {
         return .{ .context = self, .query_fn = query };
     }
 
-    fn query(raw: *anyopaque, _: std.mem.Allocator, _: []const xet.Hash) !?xet.dedup.Match {
+    fn query(raw: *anyopaque, _: []const xet.hash.Node) !?xet.Upload.Run {
         const self: *ReentrantSource = @ptrCast(@alignCast(raw));
         self.queries += 1;
         const session = self.session orelse return null;

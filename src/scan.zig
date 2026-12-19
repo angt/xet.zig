@@ -77,7 +77,7 @@ pub fn file(s: *Scan, io: Io, source: Io.File, size: u64, buffer: []u8, opts: Op
 
         var it: chunker.Iterator = .{ .compute = opts.compute orelse .{ .io = io }, .input = part, .final = offset == size };
         while (try it.next(&verifier.chunker, s.allocator)) |chunk| {
-            try verifier.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+            try verifier.addNode(chunk.node());
             if (opts.retain == .chunks) try s.chunks.append(s.allocator, chunk);
         }
         if (work) |*job| try job.await(io);

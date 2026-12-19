@@ -140,7 +140,7 @@ pub const XorbMatches = struct {
             };
             if (n != bytes.len) return null;
             const chunk = (try chunks.next(a, bytes, true)).chunk orelse return null;
-            try tree.add(.{ .hash = chunk.hash, .size = chunk.data.len });
+            try tree.add(chunk.node());
             start.seek(m.nodes, offset + tree.size);
             if (start.index >= end.index) return null;
             if (start.pos == offset + tree.size) break;
@@ -707,7 +707,7 @@ pub const ShardPlan = struct {
 
         /// Returns the next stored run or null at EOF. The node slice borrows the
         /// manifest.
-        pub fn next(self: *Runs) ?@import("store.zig").ReferenceOperation {
+        pub fn next(self: *Runs) ?@import("dedup.zig").Run {
             if (self.terms.len == 0) return null;
             const term = self.terms[0];
             const n = term.range.end - term.range.start;

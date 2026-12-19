@@ -1588,11 +1588,7 @@ pub const UploadSession = struct {
         defer chunks.deinit(self.core.allocator);
         const head = reader.interface.peek(reader.interface.buffer.len) catch |err| return reader.err orelse err;
         const first = (try chunks.next(self.core.allocator, head, false)).chunk.?;
-        if (try file.publisher.opts.dedup_source.?.query(self.core.allocator, &.{first.hash})) |hit| {
-            var match = hit;
-            match.deinit(self.core.allocator);
-            return null;
-        }
+        if (try file.publisher.opts.dedup_source.?.query(&.{first.node()}) != null) return null;
         var missing = false;
         if (warm) {
             // A prepend can miss the first chunk but hit the very next one.
@@ -1763,25 +1759,23 @@ const GlobalDedup = struct {
 
     fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
         const session: *UploadSession = @ptrCast(@alignCast(raw));
-        if (shouldProbe(session, hash) or session.core.index.source().mayContain(hash)) return true;
+        if (shouldProbe(session, hash) or session.core.index.mayContain(hash)) return true;
         return if (session.dedup_source) |source| source.mayContain(hash) else false;
     }
 
-    fn query(
-        raw: *anyopaque,
-        allocator: std.mem.Allocator,
-        hashes: []const hashing.Hash,
-    ) !?dedup.Match {
+    // Source.query checks the result once, whichever index supplies it.
+    fn query(raw: *anyopaque, nodes: []const hashing.Node) !?dedup.Run {
         const session: *UploadSession = @ptrCast(@alignCast(raw));
         const self = &session.global;
-        const allow_remote = shouldProbe(session, hashes[0]);
+        const hash = nodes[0].hash;
+        const allow_remote = shouldProbe(session, hash);
         const fallback = if (self.first_query and session.probes.first == .per_file and
             self.missed_remote.count() == 0) session.fallback_chunk else null;
         self.first_query = false;
-        const local = session.core.index.source();
-        if (try local.query(allocator, hashes)) |match| return match;
+        const local = &session.core.index;
+        if (try local.find(nodes)) |match| return match;
         if (session.dedup_source) |source| {
-            if (try source.query(allocator, hashes)) |match| return match;
+            if (try source.query_fn(source.context, nodes)) |match| return match;
         }
         if (!allow_remote) return null;
         // Back off before I/O so failures also limit probes. A useful shard
@@ -1789,8 +1783,8 @@ const GlobalDedup = struct {
         self.probe_stride *|= @max(1, session.probes.backoff);
         // An existing probe already owns a slot. A fallback reuses the first
         // request's slot. Propagate write failures outside the optional lookup.
-        if (!self.missed_remote.contains(hashes[0]) and self.probeIndex(hashes[0]) == null) try session.requestSlot();
-        const bytes = self.fetchWithFallback(&session.core.index, hashes[0], fallback) catch |err| switch (err) {
+        if (!self.missed_remote.contains(hash) and self.probeIndex(hash) == null) try session.requestSlot();
+        const bytes = self.fetchWithFallback(&session.core.index, hash, fallback) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => null,
         };
@@ -1809,8 +1803,8 @@ const GlobalDedup = struct {
             if (session.probes.first == .adaptive)
                 session.core.recheck = session.core.packing.writer.count();
         }
-        const found = local.query(allocator, hashes) catch |err| switch (err) {
-            error.OutOfMemory => return err,
+        const found = local.find(nodes) catch |err| switch (err) {
+            error.InvalidDedupMatch => return err,
             else => null,
         };
         if (found != null) self.probe_stride = 1;
@@ -2473,7 +2467,7 @@ test "HTTP upload files can reuse a run and release the claim on invalid input" 
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
     const nodes = [_]hashing.Node{.{ .hash = hashing.data("abc"), .size = 3 }};
-    const run: storage.ReferenceOperation = .{ .xorb_hash = hashing.data("object"), .chunk_index_start = 1, .nodes = &nodes };
+    const run: dedup.Run = .{ .xorb_hash = hashing.data("object"), .chunk_index_start = 1, .nodes = &nodes };
     var bad: UploadFile = undefined;
     try session.beginFile(&bad);
     defer bad.deinit();

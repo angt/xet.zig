@@ -217,7 +217,7 @@ pub const Serializer = struct {
             &self.transformed,
         );
         self.chunks.appendAssumeCapacity(.{
-            .node = .{ .hash = chunk.hash, .size = chunk.data.len },
+            .node = chunk.node(),
             .end = @intCast(self.output.items.len),
         });
         self.raw_size = raw_size;

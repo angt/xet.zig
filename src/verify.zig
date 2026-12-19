@@ -237,7 +237,7 @@ fn feed(dest: anytype, input: []const u8, final: bool) !void {
     while (bytes.len != 0 or final) {
         const result = try dest.chunker.next(dest.allocator, bytes, final);
         const chunk = result.chunk orelse break;
-        try dest.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+        try dest.addNode(chunk.node());
         if (result.consumed == bytes.len) break;
         bytes = bytes[result.consumed..];
     }
@@ -247,7 +247,7 @@ fn feedBatch(dest: anytype, compute: Compute, input: []const u8) !void {
     if (compute.width(input.len) == 1) return feed(dest, input, false);
     var it = chunker.Iterator{ .input = input, .compute = compute };
     while (try it.next(&dest.chunker, dest.allocator)) |chunk|
-        try dest.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+        try dest.addNode(chunk.node());
 }
 
 fn feedFrames(dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {

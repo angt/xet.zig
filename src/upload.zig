@@ -205,10 +205,8 @@ pub const Session = struct {
     pub const Result = storage.PublishResult;
     /// Finder of chunks an earlier upload already stored
     pub const Source = dedup.Source;
-    /// One run of chunks that already exists
-    pub const Match = dedup.Match;
-    /// A contiguous run in a stored Xorb. Its nodes are borrowed during `File.reuse`.
-    pub const Run = storage.ReferenceOperation;
+    /// A stored run. Both source lookups and direct reuse borrow the nodes.
+    pub const Run = dedup.Run;
 
     /// Optional packing and deduplication counters. Set before the first file.
     stats: ?*Stats = null,
@@ -423,18 +421,15 @@ pub const Session = struct {
 
     fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
         const self: *Session = @ptrCast(@alignCast(raw));
-        return self.core.index.source().mayContain(hash) or
+        return self.core.index.mayContain(hash) or
             if (self.external_source) |external| external.mayContain(hash) else false;
     }
 
-    fn query(
-        raw: *anyopaque,
-        allocator: std.mem.Allocator,
-        hashes: []const hashing.Hash,
-    ) !?dedup.Match {
+    // Source.query checks the result once, whichever index supplies it.
+    fn query(raw: *anyopaque, nodes: []const hashing.Node) !?dedup.Run {
         const self: *Session = @ptrCast(@alignCast(raw));
-        if (try self.core.index.source().query(allocator, hashes)) |found| return found;
-        if (self.external_source) |external| return external.query(allocator, hashes);
+        if (try self.core.index.find(nodes)) |found| return found;
+        if (self.external_source) |external| return external.query_fn(external.context, nodes);
         return null;
     }
 
@@ -603,18 +598,13 @@ pub const File = struct {
             const limit = @min(remaining.len, storage.dedup_window, @max(1, opts.max_xorb_chunks -| writer.count()));
             var len: usize = 0;
             var count: usize = 0;
-            var hashes: [2 * storage.dedup_window - 1]hashing.Hash = undefined;
-            var filled: usize = 0;
-            var hit: ?dedup.Match = null;
-            defer if (hit) |*match| match.deinit(session.allocator);
+            var hit: ?dedup.Run = null;
             for (remaining[0..limit]) |node| {
                 const known_miss = mode == .after_miss and count == 0 and remaining.len == nodes.len;
                 if (!known_miss and index.mayContain(node.hash)) {
                     // Each candidate gets a full window, including after a run of misses.
                     const end = @min(remaining.len, count + storage.dedup_window);
-                    for (hashes[filled..end], remaining[filled..end]) |*h, n| h.* = n.hash;
-                    filled = end;
-                    hit = try index.query(session.allocator, hashes[count..end]);
+                    hit = try index.query(remaining[count..end]);
                     if (hit != null) break;
                 }
                 if (mode == .prefix) return nodes.len - remaining.len;
@@ -629,13 +619,10 @@ pub const File = struct {
                 at = next;
                 remaining = remaining[count..];
             }
-            if (hit) |match| {
-                for (match.nodes, remaining[0..match.nodes.len]) |actual, expected| {
-                    if (actual.size != expected.size) return error.InvalidDedupMatch;
-                }
-                try self.publisher.reuseWithHashes(match.xorb_hash, match.chunk_index_start, match.nodes, hashes[count..][0..match.nodes.len]);
-                at = std.math.add(u64, at, try match.unpackedBytes()) catch return error.FileTooLarge;
-                remaining = remaining[match.nodes.len..];
+            if (hit) |run| {
+                try self.publisher.reuse(run);
+                at = std.math.add(u64, at, try run.unpackedBytes()) catch return error.FileTooLarge;
+                remaining = remaining[run.nodes.len..];
             }
         }
         return nodes.len;
@@ -704,7 +691,7 @@ pub const File = struct {
     pub fn reuse(self: *File, run: Session.Run) !void {
         try self.requireActive();
         errdefer self.fail();
-        try self.publisher.reuse(run.xorb_hash, run.chunk_index_start, run.nodes);
+        try self.publisher.reuse(run);
     }
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
@@ -777,9 +764,7 @@ fn probeBlock(file: *File, chunks: []const chunker.Chunk) !?usize {
         if (size > opts.max_xorb_size or writer.count() + i >= opts.max_xorb_chunks) break;
         if (!source.mayContain(chunk.hash)) continue;
         if (!dedup.eligible(chunk.hash)) break;
-        const a = file.session.allocator;
-        var hit = try source.query(a, &.{chunk.hash}) orelse return i + 1;
-        hit.deinit(a);
+        if (try source.query(&.{chunk.node()}) == null) return i + 1;
         return null;
     }
     return 0;
@@ -979,7 +964,7 @@ test "indexed gaps query each miss once and respect newly closed Xorbs" {
             self.reads += 1;
             return file.readPositional(std.testing.io, data, offset);
         }
-        fn miss(raw: *anyopaque, _: std.mem.Allocator, _: []const hashing.Hash) !?dedup.Match {
+        fn miss(raw: *anyopaque, _: []const hashing.Node) !?dedup.Run {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.queries += 1;
             return null;

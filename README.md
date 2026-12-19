@@ -261,10 +261,13 @@ files.
   matches, shard hints and the caller index still work. Passing a base
   ID explicitly can still fetch its reconstruction.
 
-Set `session.dedup_source` to consult a caller index after the session
-index and shard hints, before a network probe. Keep the index alive
-through the session. Use the query allocator for scratch and returned
-nodes only. A negative `may_contain_fn` result must rule out a match.
+Set `session.dedup_source = .init(&index)` to check a caller index
+after the session and shard indexes, before a network probe. Keep the index
+alive at a stable address. Its public `find(self, nodes: []const xet.hash.Node)`
+returns `!?xet.Upload.Run`. Return null on a miss. On a hit, borrow a
+prefix of `nodes` or return stable index nodes. Xet checks the hashes
+and sizes and uses the input slice after lookup. An optional public
+`mayContain(self, hash: xet.Hash) bool` can skip known misses.
 
 The publisher can look ahead up to 64 chunks. Incremental writes keep at
 most 1 MiB of copied chunk data for this lookup. The chunker, open Xorb,
@@ -690,7 +693,8 @@ the open Xorb. With manual dispatch, the caller controls when to drain
 the queue. Writes may finish out of order. `finish` and `flushBatch`
 wait for them before publishing shards. A failure can leave unreferenced
 Xorbs at the destination. Set `upload.external_source` before adding
-files to supply a deduplication index.
+files to supply a deduplication index, or pass `.dedup_source = .init(&index)`
+to `xet.Upload.init`.
 
 ### Reuse existing chunks and dispatch writes
 

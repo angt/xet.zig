@@ -2,49 +2,63 @@
 
 const std = @import("std");
 const hashing = @import("hash.zig");
+const constants = @import("constants.zig");
 const shard = @import("shard.zig");
 
-/// A stored run. The caller releases its owned nodes with the allocator passed to
-/// `Source.query`.
-pub const Match = struct {
-    /// Hashes and sizes of the matching chunks
-    nodes: []hashing.Node,
-    /// Hash of the Xorb that holds them
+/// A contiguous run in a stored Xorb. The nodes are borrowed.
+pub const Run = struct {
+    /// Xorb containing these chunks.
     xorb_hash: hashing.Hash,
-    /// First chunk index of the run inside that Xorb
+    /// First chunk index in the Xorb.
     chunk_index_start: u32,
+    /// Consecutive chunks in file order.
+    nodes: []const hashing.Node,
 
-    /// Releases the node list
-    pub fn deinit(self: *Match, allocator: std.mem.Allocator) void {
-        allocator.free(self.nodes);
-        self.* = undefined;
-    }
-
-    /// Returns the decoded size of the run
-    pub fn unpackedBytes(self: *const Match) !u32 {
+    /// Validates the run and returns its decoded byte count.
+    pub fn unpackedBytes(self: Run) !u32 {
+        if (hashing.eql(self.xorb_hash, hashing.zero) or self.nodes.len == 0 or
+            self.nodes.len > std.math.maxInt(u32) - self.chunk_index_start) return error.InvalidDedupMatch;
         var total: u64 = 0;
-        for (self.nodes) |node| total = std.math.add(u64, total, node.size) catch
-            return error.InvalidDedupMatch;
+        for (self.nodes) |node| {
+            if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidDedupMatch;
+            total += node.size;
+        }
         return std.math.cast(u32, total) orelse error.InvalidDedupMatch;
     }
 };
 
-/// Looks up an existing prefix of the requested chunk hashes. Prefer the longest
-/// matching run.
+/// Looks up a stored prefix of the requested chunks. Prefer the longest run.
 pub const Source = struct {
-    /// Caller state passed to `query_fn`
+    /// Caller-owned index.
     context: *anyopaque,
-    /// Return null on a miss. Allocate the result nodes with the supplied allocator.
-    /// Use it only for scratch and the returned nodes. The caller can discard it as
-    /// soon as the match is consumed.
-    query_fn: *const fn (
-        context: *anyopaque,
-        allocator: std.mem.Allocator,
-        chunk_hashes: []const hashing.Hash,
-    ) anyerror!?Match,
+    /// Return null or a run borrowing the matching prefix of `nodes` or stable
+    /// index storage. Do not retain the input after the callback returns.
+    query_fn: *const fn (context: *anyopaque, nodes: []const hashing.Node) anyerror!?Run,
 
     /// Optional cheap negative check. False guarantees that no stored run starts here.
     may_contain_fn: ?*const fn (context: *anyopaque, hash: hashing.Hash) bool = null,
+
+    /// Borrow an index with a public find(nodes) method returning !?Run.
+    /// Its optional mayContain(hash) can skip known misses.
+    pub fn init(index: anytype) Source {
+        const Ptr = @TypeOf(index);
+        const Adapter = struct {
+            fn find(raw: *anyopaque, nodes: []const hashing.Node) anyerror!?Run {
+                const self: Ptr = @ptrCast(@alignCast(raw));
+                return self.find(nodes);
+            }
+
+            fn contains(raw: *anyopaque, hash: hashing.Hash) bool {
+                const self: Ptr = @ptrCast(@alignCast(raw));
+                return self.mayContain(hash);
+            }
+        };
+        return .{
+            .context = @constCast(index),
+            .query_fn = Adapter.find,
+            .may_contain_fn = if (@hasDecl(@TypeOf(index.*), "mayContain")) Adapter.contains else null,
+        };
+    }
 
     /// Returns true for an unknown result so the caller still queries the source.
     pub fn mayContain(self: Source, hash: hashing.Hash) bool {
@@ -52,26 +66,21 @@ pub const Source = struct {
         return check(self.context, hash);
     }
 
-    /// Checks that a match describes a prefix of `hashes`. A miss returns null.
-    /// Inconsistent metadata returns `error.InvalidDedupMatch`.
-    pub fn query(self: Source, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !?Match {
-        if (hashes.len == 0 or hashes.len > std.math.maxInt(u32)) return error.InvalidDedupQuery;
-        if (try self.query_fn(self.context, allocator, hashes)) |found| {
-            var match = found;
-            errdefer match.deinit(allocator);
-            const invalid = hashing.eql(match.xorb_hash, hashing.zero) or
-                match.nodes.len == 0 or match.nodes.len > hashes.len or
-                match.nodes.len > std.math.maxInt(u32) - match.chunk_index_start;
-            if (invalid) return error.InvalidDedupMatch;
-            _ = try match.unpackedBytes();
-            for (match.nodes, hashes[0..match.nodes.len]) |node, expected| {
-                if (node.size == 0 or !hashing.eql(node.hash, expected)) {
-                    return error.InvalidDedupMatch;
-                }
+    /// Checks the returned prefix. The result always borrows the caller's nodes,
+    /// so the index can be updated or evicted after this call.
+    pub fn query(self: Source, nodes: []const hashing.Node) !?Run {
+        if (nodes.len == 0 or nodes.len > std.math.maxInt(u32)) return error.InvalidDedupQuery;
+        var run = try self.query_fn(self.context, nodes) orelse return null;
+        if (run.nodes.len > nodes.len) return error.InvalidDedupMatch;
+        _ = try run.unpackedBytes();
+        const prefix = nodes[0..run.nodes.len];
+        if (run.nodes.ptr != prefix.ptr) {
+            for (run.nodes, prefix) |stored, expected| {
+                if (stored.size != expected.size or !hashing.eql(stored.hash, expected.hash)) return error.InvalidDedupMatch;
             }
-            return match;
+            run.nodes = prefix;
         }
-        return null;
+        return run;
     }
 };
 
@@ -142,14 +151,10 @@ pub const ShardIndex = struct {
         return true;
     }
 
-    /// Returns the longest matching run over every shard, or null
-    pub fn find(
-        self: *const ShardIndex,
-        allocator: std.mem.Allocator,
-        hashes: []const hashing.Hash,
-    ) !?Match {
-        const found = self.longerThan(hashes, 0) orelse return null;
-        return try found.toMatch(allocator, hashes);
+    /// Returns the longest matching run over every shard, or null.
+    pub fn find(self: *const ShardIndex, nodes: []const hashing.Node) !?Run {
+        const found = self.longerThan(nodes, 0) orelse return null;
+        return try found.run(nodes);
     }
 
     fn expired(self: *const ShardIndex, expiry: u64, now: *?i64) bool {
@@ -180,7 +185,7 @@ pub const ShardIndex = struct {
 
     /// Reuse a single buffered chunk only when both the digest and size agree.
     pub fn findChunk(self: *const ShardIndex, chunk: hashing.Node) ?shard.Segment {
-        const hit = self.longerThan(&.{chunk.hash}, 0) orelse return null;
+        const hit = self.longerThan(&.{chunk}, 0) orelse return null;
         const entry = hit.object.chunk(hit.chunk_index) catch return null;
         if (entry.unpacked_segment_bytes != chunk.size or
             hashing.eql(hit.object.hash, hashing.zero)) return null;
@@ -192,26 +197,26 @@ pub const ShardIndex = struct {
         };
     }
 
-    fn longerThan(self: *const ShardIndex, hashes: []const hashing.Hash, minimum: usize) ?Located {
-        if (hashes.len <= minimum) return null;
+    fn longerThan(self: *const ShardIndex, nodes: []const hashing.Node, minimum: usize) ?Located {
+        if (nodes.len <= minimum) return null;
         var best: ?Located = null;
         var count = minimum;
         var now: ?i64 = null;
         var last_key: hashing.Hash = hashing.zero;
-        var last_target: hashing.Hash = hashes[0];
+        var last_target: hashing.Hash = nodes[0].hash;
         var it = std.mem.reverseIterator(self.shards.items);
         while (it.next()) |item| {
             const key = item.reader.footer.chunk_hash_key;
             if (!hashing.eql(key, last_key)) {
                 last_key = key;
-                last_target = keyed(key, hashes[0]);
+                last_target = keyed(key, nodes[0].hash);
             }
-            const candidate = findInShard(item, hashes, last_target) orelse continue;
+            const candidate = findInShard(item, nodes, last_target) orelse continue;
             if (candidate.count <= count) continue;
             if (self.expired(item.reader.footer.expiry, &now)) continue;
             best = candidate;
             count = candidate.count;
-            if (count == hashes.len) break;
+            if (count == nodes.len) break;
         }
         return best;
     }
@@ -318,48 +323,42 @@ pub const SessionIndex = struct {
 
     /// Exact check for a single chunk without allocating a match.
     pub fn contains(self: *const SessionIndex, hash: hashing.Hash) bool {
-        return self.entries.contains(hash) or self.global.longerThan(&.{hash}, 0) != null;
+        return self.entries.contains(hash) or self.global.longerThan(&.{.{ .hash = hash, .size = 0 }}, 0) != null;
     }
 
     /// Returns a `Source` that borrows this index
     pub fn source(self: *SessionIndex) Source {
-        return .{ .context = self, .query_fn = query, .may_contain_fn = mayContain };
+        return .init(self);
     }
 
-    fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
-        const self: *const SessionIndex = @ptrCast(@alignCast(raw));
+    pub fn mayContain(self: *const SessionIndex, hash: hashing.Hash) bool {
         return self.global.shards.items.len != 0 or self.entries.contains(hash);
     }
 
-    fn query(raw: *anyopaque, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !?Match {
-        const self: *SessionIndex = @ptrCast(@alignCast(raw));
-        var candidate = self.entries.get(hashes[0]);
+    pub fn find(self: *const SessionIndex, nodes: []const hashing.Node) !?Run {
+        if (nodes.len == 0) return null;
+        var candidate = self.entries.get(nodes[0].hash);
         var best: ?*const Chunk = null;
         var count: usize = 0;
         while (candidate) |first| : (candidate = first.previous) {
             const tail = self.xorbs.items[first.xorb_index].chunks[first.chunk_index..];
-            const limit = @min(tail.len, hashes.len);
+            const limit = @min(tail.len, nodes.len);
             if (limit <= count) continue;
             var run: usize = 1;
-            while (run < limit and hashing.eql(tail[run].hash, hashes[run])) run += 1;
+            while (run < limit and hashing.eql(tail[run].hash, nodes[run].hash)) run += 1;
             if (run <= count) continue;
             best = first;
             count = run;
-            if (count == hashes.len) break;
+            if (count == nodes.len) break;
         }
-        if (self.global.longerThan(hashes, count)) |found|
-            return try found.toMatch(allocator, hashes);
+        if (self.global.longerThan(nodes, count)) |found| return try found.run(nodes);
         const first = best orelse return null;
         const object = self.xorbs.items[first.xorb_index];
-        const nodes = try allocator.alloc(hashing.Node, count);
-        for (nodes, object.chunks[first.chunk_index..][0..count]) |*node, chunk| {
-            node.* = .{ .hash = chunk.hash, .size = chunk.size };
+        const prefix = nodes[0..count];
+        for (prefix, object.chunks[first.chunk_index..][0..count]) |node, chunk| {
+            if (node.size != chunk.size) return error.InvalidDedupMatch;
         }
-        return .{
-            .nodes = nodes,
-            .xorb_hash = object.hash,
-            .chunk_index_start = first.chunk_index,
-        };
+        return .{ .nodes = prefix, .xorb_hash = object.hash, .chunk_index_start = first.chunk_index };
     }
 };
 
@@ -368,22 +367,17 @@ const Located = struct {
     chunk_index: u32,
     count: u32,
 
-    fn toMatch(self: Located, allocator: std.mem.Allocator, hashes: []const hashing.Hash) !Match {
-        const nodes = try allocator.alloc(hashing.Node, self.count);
-        errdefer allocator.free(nodes);
-        for (nodes, 0..) |*node, i| {
-            const entry = try self.object.chunk(@intCast(self.chunk_index + i));
-            node.* = .{ .hash = hashes[i], .size = entry.unpacked_segment_bytes };
+    fn run(self: Located, nodes: []const hashing.Node) !Run {
+        const prefix = nodes[0..self.count];
+        for (prefix, self.chunk_index..) |node, i| {
+            const entry = try self.object.chunk(@intCast(i));
+            if (node.size != entry.unpacked_segment_bytes) return error.InvalidDedupMatch;
         }
-        return .{
-            .nodes = nodes,
-            .xorb_hash = self.object.hash,
-            .chunk_index_start = self.chunk_index,
-        };
+        return .{ .nodes = prefix, .xorb_hash = self.object.hash, .chunk_index_start = self.chunk_index };
     }
 };
 
-fn findInShard(item: ShardIndex.Shard, hashes: []const hashing.Hash, target: hashing.Hash) ?Located {
+fn findInShard(item: ShardIndex.Shard, nodes: []const hashing.Node, target: hashing.Hash) ?Located {
     const reader = item.reader;
     if (item.lookup.len != 0 or reader.footer.chunk_lookup_offset != reader.footer.footer_offset) {
         var best: ?Located = null;
@@ -396,10 +390,10 @@ fn findInShard(item: ShardIndex.Shard, hashes: []const hashing.Hash, target: has
                 reader,
                 first.object,
                 first.index,
-                hashes,
+                nodes,
             ) orelse return null;
             if (best == null or located.count > best.?.count) best = located;
-            if (best.?.count == hashes.len) break;
+            if (best.?.count == nodes.len) break;
         }
         return best;
     }
@@ -412,8 +406,8 @@ fn findInShard(item: ShardIndex.Shard, hashes: []const hashing.Hash, target: has
         for (0..object.count) |i| {
             const first = object.chunk(@intCast(i)) catch return null;
             if (!hashing.eql(target, first.hash)) continue;
-            if (contiguousRun(reader, object, @intCast(i), hashes)) |located| {
-                if (located.count == hashes.len) return located;
+            if (contiguousRun(reader, object, @intCast(i), nodes)) |located| {
+                if (located.count == nodes.len) return located;
                 if (best == null or located.count > best.?.count) best = located;
             }
         }
@@ -425,12 +419,12 @@ fn contiguousRun(
     reader: shard.Reader,
     object: shard.XorbInfo,
     start: u32,
-    hashes: []const hashing.Hash,
+    nodes: []const hashing.Node,
 ) ?Located {
     var count: u32 = 1;
-    while (count < hashes.len and start + count < object.count) : (count += 1) {
+    while (count < nodes.len and start + count < object.count) : (count += 1) {
         const next = object.chunk(start + count) catch return null;
-        const next_hash = keyed(reader.footer.chunk_hash_key, hashes[count]);
+        const next_hash = keyed(reader.footer.chunk_hash_key, nodes[count].hash);
         if (!hashing.eql(next_hash, next.hash)) break;
     }
     return .{ .object = object, .chunk_index = start, .count = count };
@@ -441,41 +435,40 @@ fn keyed(key: hashing.Hash, hash: hashing.Hash) hashing.Hash {
     return hashing.keyed(key, &hash);
 }
 
-test "dedup source rejects invalid matches and releases their nodes" {
+test "dedup validates stored nodes and returns the caller's prefix" {
     const Context = struct {
-        fn query(_: *anyopaque, allocator: std.mem.Allocator, _: []const hashing.Hash) !?Match {
-            const nodes = try allocator.alloc(hashing.Node, 1);
-            nodes[0] = .{ .hash = hashing.data("wrong"), .size = 3 };
-            return .{ .nodes = nodes, .xorb_hash = hashing.data("object"), .chunk_index_start = 0 };
+        fn query(raw: *anyopaque, _: []const hashing.Node) !?Run {
+            const run: *const Run = @ptrCast(@alignCast(raw));
+            return run.*;
         }
     };
-    var dummy: u8 = 0;
-    const source = Source{ .context = &dummy, .query_fn = Context.query };
-    try std.testing.expectError(
-        error.InvalidDedupMatch,
-        source.query(std.testing.allocator, &.{hashing.data("AAA")}),
-    );
+    const input = [_]hashing.Node{ .{ .hash = hashing.data("a"), .size = 1 }, .{ .hash = hashing.data("b"), .size = 1 } };
+    var stored = input;
+    var run = Run{ .xorb_hash = hashing.data("object"), .chunk_index_start = 0, .nodes = stored[0..1] };
+    const source: Source = .{ .context = &run, .query_fn = Context.query };
+    const found = (try source.query(&input)).?;
+    try std.testing.expect(found.nodes.ptr == input[0..].ptr);
+    try std.testing.expectEqual(1, found.nodes.len);
+    stored[0].hash = hashing.zero;
+    try std.testing.expectError(error.InvalidDedupMatch, source.query(&input));
+    stored[0] = input[0];
+    run.nodes = &stored;
+    try std.testing.expectError(error.InvalidDedupMatch, source.query(input[0..1]));
+    try std.testing.expectError(error.InvalidDedupQuery, source.query(&.{}));
+    run.chunk_index_start = std.math.maxInt(u32);
+    try std.testing.expectError(error.InvalidDedupMatch, source.query(&input));
 }
 
-test "dedup source rejects overflowing node sizes and releases their nodes" {
-    const Context = struct {
-        fn query(
-            _: *anyopaque,
-            allocator: std.mem.Allocator,
-            hashes: []const hashing.Hash,
-        ) !?Match {
-            const nodes = try allocator.alloc(hashing.Node, 2);
-            nodes[0] = .{ .hash = hashes[0], .size = std.math.maxInt(u64) };
-            nodes[1] = .{ .hash = hashes[1], .size = 1 };
-            return .{ .nodes = nodes, .xorb_hash = hashing.data("object"), .chunk_index_start = 0 };
-        }
-    };
-    var dummy: u8 = 0;
-    const source = Source{ .context = &dummy, .query_fn = Context.query };
-    try std.testing.expectError(error.InvalidDedupMatch, source.query(
-        std.testing.allocator,
-        &.{ hashing.data("AAA"), hashing.data("BBB") },
-    ));
+test "dedup rejects oversized chunks and overflowing runs" {
+    const node: hashing.Node = .{ .hash = hashing.data("a"), .size = constants.max_chunk_size };
+    const run: Run = .{ .xorb_hash = hashing.data("x"), .chunk_index_start = 0, .nodes = &.{.{ .hash = node.hash, .size = std.math.maxInt(u64) }} };
+    try std.testing.expectError(error.InvalidDedupMatch, run.unpackedBytes());
+    const full = try std.testing.allocator.alloc(hashing.Node, 1 << 15);
+    defer std.testing.allocator.free(full);
+    @memset(full, node);
+    var large = run;
+    large.nodes = full;
+    try std.testing.expectError(error.InvalidDedupMatch, large.unpackedBytes());
 }
 
 test "session lookup owns Xorb metadata and returns contiguous runs" {
@@ -498,11 +491,15 @@ test "session lookup owns Xorb metadata and returns contiguous runs" {
         .raw_size = 3,
         .serialized_size = 3,
     });
+    const input = chunks;
     @memset(&chunks, std.mem.zeroes(hashing.Node));
-    var match = (try session.source().query(allocator, &hashes)).?;
-    defer match.deinit(allocator);
+    const view: *const SessionIndex = &session;
+    const match = (try Source.init(view).query(&input)).?;
     try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
     try std.testing.expectEqual(@as(u32, 3), try match.unpackedBytes());
+    var wrong = input;
+    wrong[1].size += 1;
+    try std.testing.expectError(error.InvalidDedupMatch, session.source().query(&wrong));
 }
 
 fn addSessionXorb(
@@ -524,8 +521,7 @@ fn expectSessionChunk(
     xorb_name: []const u8,
     size: u32,
 ) !void {
-    var match = (try session.source().query(std.testing.allocator, &.{chunk_hash})).?;
-    defer match.deinit(std.testing.allocator);
+    const match = (try session.source().query(&.{.{ .hash = chunk_hash, .size = size }})).?;
     try std.testing.expectEqual(hashing.data(xorb_name), match.xorb_hash);
     try std.testing.expectEqual(@as(usize, 1), match.nodes.len);
     try std.testing.expectEqual(size, match.nodes[0].size);
@@ -575,8 +571,7 @@ test "session picks the longest occurrence within and across Xorbs and cached sh
     const point = session.checkpoint();
     try session.addXorb(shorter);
     {
-        var match = (try session.source().query(a, hashes[0..3])).?;
-        defer match.deinit(a);
+        const match = (try session.source().query(chunks[0..3])).?;
         try std.testing.expectEqual(longer.hash, match.xorb_hash);
         try std.testing.expectEqual(@as(u32, 0), match.chunk_index_start);
         try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
@@ -584,8 +579,7 @@ test "session picks the longest occurrence within and across Xorbs and cached sh
     try expectSessionChunk(&session, hashes[0], "A", 1);
     session.rollback(point);
     {
-        var match = (try session.source().query(a, &.{ hashes[0], hashes[3] })).?;
-        defer match.deinit(a);
+        const match = (try session.source().query(chunks[3..])).?;
         try std.testing.expectEqual(@as(u32, 3), match.chunk_index_start);
         try std.testing.expectEqual(@as(usize, 2), match.nodes.len);
     }
@@ -594,8 +588,7 @@ test "session picks the longest occurrence within and across Xorbs and cached sh
     try std.testing.expect(try cached.addGlobalOwned(try shard.serialize(a, &.{}, &.{longer}), 0));
     try std.testing.expect(try cached.addGlobalOwned(try shard.serialize(a, &.{}, &.{shorter}), 0));
     try cached.addXorb(shorter);
-    var match = (try cached.source().query(a, hashes[0..3])).?;
-    defer match.deinit(a);
+    const match = (try cached.source().query(chunks[0..3])).?;
     try std.testing.expectEqual(longer.hash, match.xorb_hash);
     try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
 }
@@ -627,7 +620,7 @@ test "session rollback restores shadowed mappings and removes new chunks" {
     try std.testing.expectEqual(@as(usize, 1), session.xorbs.items.len);
     try expectSessionChunk(&session, shared, "old", 1);
     try expectSessionChunk(&session, stable, "old", 2);
-    try std.testing.expect((try session.source().query(allocator, &.{added})) == null);
+    try std.testing.expect((try session.source().query(&.{.{ .hash = added, .size = 4 }})) == null);
 }
 
 test "session rollback after insertion allocation failure restores prior mappings" {
@@ -656,7 +649,7 @@ test "session rollback after insertion allocation failure restores prior mapping
 
         session.rollback(point);
         try expectSessionChunk(&session, shared, "old", 1);
-        try std.testing.expect((try session.source().query(allocator, &.{added})) == null);
+        try std.testing.expect((try session.source().query(&.{.{ .hash = added, .size = 4 }})) == null);
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.duplicate_frees);
     try std.testing.expectEqual(@as(usize, 0), tracker.invalid_frees);
@@ -672,6 +665,8 @@ test "global shard lookup honors HMAC keys and contiguous runs" {
         hashing.data("C"),
     };
     var metadata: [3]hashing.Node = undefined;
+    var input: [3]hashing.Node = undefined;
+    for (&input, chunk_hashes) |*node, hash| node.* = .{ .hash = hash, .size = 1 };
     for (&metadata, chunk_hashes) |*entry, hash| entry.* = .{ .hash = keyed(key, hash), .size = 1 };
     const object = shard.Xorb{
         .hash = hashing.data("xorb"),
@@ -688,15 +683,16 @@ test "global shard lookup honors HMAC keys and contiguous runs" {
     const other = try allocator.dupe(u8, bytes);
     @memcpy(other[footer_start + 72 ..][0..32], &hashing.data("other key"));
     try std.testing.expect(try index.addOwned(allocator, other, 0));
-    var match = (try index.find(allocator, &chunk_hashes)).?;
-    defer match.deinit(allocator);
+    const match = (try index.find(&input)).?;
     try std.testing.expectEqual(@as(usize, 3), match.nodes.len);
     try std.testing.expectEqual(@as(u32, 3), try match.unpackedBytes());
-    const partial = [_]hashing.Hash{ chunk_hashes[1], hashing.data("unknown") };
-    var partial_match = (try index.find(allocator, &partial)).?;
-    defer partial_match.deinit(allocator);
+    input[1].size += 1;
+    try std.testing.expectError(error.InvalidDedupMatch, index.find(&input));
+    input[1].size -= 1;
+    const partial = [_]hashing.Node{ input[1], .{ .hash = hashing.data("unknown"), .size = 1 } };
+    const partial_match = (try index.find(&partial)).?;
     try std.testing.expectEqual(@as(usize, 1), partial_match.nodes.len);
-    try std.testing.expect((try index.find(allocator, &.{hashing.data("unknown")})) == null);
+    try std.testing.expect((try index.find(partial[1..])) == null);
 }
 
 test "global shard lookup falls back to footerless chunk records" {
@@ -719,8 +715,7 @@ test "global shard lookup falls back to footerless chunk records" {
     var index: ShardIndex = .{};
     defer index.deinit(allocator);
     try std.testing.expect(try index.addOwned(allocator, footerless, 0));
-    var match = (try index.find(allocator, &.{chunk_hash})).?;
-    defer match.deinit(allocator);
+    const match = (try index.find(&.{.{ .hash = chunk_hash, .size = 5 }})).?;
     try std.testing.expectEqual(@as(u64, 5), match.nodes[0].size);
 }
 
@@ -753,9 +748,8 @@ test "ShardIndex evicts oldest shards within its byte limit" {
     try std.testing.expect(try index.addOwned(allocator, bytes_1, 0));
     try std.testing.expectEqual(@as(usize, 1), index.shards.items.len);
     try std.testing.expectEqual(sizes[1], index.total_bytes);
-    try std.testing.expect((try index.find(allocator, hashes[0..1])) == null);
-    var match = (try index.find(allocator, hashes[1..2])).?;
-    defer match.deinit(allocator);
+    try std.testing.expect((try index.find(&.{.{ .hash = hashes[0], .size = 1 }})) == null);
+    const match = (try index.find(&.{.{ .hash = hashes[1], .size = 1 }})).?;
     try std.testing.expectEqual(hashes[1], match.xorb_hash);
 }
 
@@ -848,8 +842,7 @@ test "footerless lookup resolves prefix collisions and respects the cache budget
         std.mem.writeInt(u64, wire[40..48], 0, .little);
         try std.testing.expect(try index.addOwned(a, wire, 0));
         try std.testing.expectEqual(wire_len + room, index.total_bytes);
-        var match = (try index.find(a, &.{ first, other })).?;
-        defer match.deinit(a);
+        const match = (try index.find(chunks[2..])).?;
         try std.testing.expectEqual(@as(u32, 2), match.chunk_index_start);
         try std.testing.expectEqual(@as(usize, 2), match.nodes.len);
     }
@@ -857,20 +850,13 @@ test "footerless lookup resolves prefix collisions and respects the cache budget
 
 test "dedup source rejects the open Xorb placeholder" {
     const Context = struct {
-        fn query(_: *anyopaque, a: std.mem.Allocator, h: []const hashing.Hash) !?Match {
-            return .{
-                .nodes = try a.dupe(hashing.Node, &.{.{ .hash = h[0], .size = 1 }}),
-                .xorb_hash = hashing.zero,
-                .chunk_index_start = 0,
-            };
+        fn query(_: *anyopaque, input: []const hashing.Node) !?Run {
+            return .{ .nodes = input, .xorb_hash = hashing.zero, .chunk_index_start = 0 };
         }
     };
     var ctx: u8 = 0;
     const src: Source = .{ .context = &ctx, .query_fn = Context.query };
-    try std.testing.expectError(error.InvalidDedupMatch, src.query(
-        std.testing.allocator,
-        &.{hashing.data("x")},
-    ));
+    try std.testing.expectError(error.InvalidDedupMatch, src.query(&.{.{ .hash = hashing.data("x"), .size = 1 }}));
 }
 
 test "only a live indexed shard covering the whole base can replace a plan request" {
@@ -932,16 +918,14 @@ test "long-lived lookups skip expired shards without penalizing misses" {
     std.mem.writeInt(u64, bytes[bytes.len - shard.footer_size + 112 ..][0..8], 10, .little);
     try std.testing.expect(!try index.addGlobalOwned(try a.dupe(u8, bytes), 10));
     try std.testing.expect(try index.addGlobalOwned(bytes, 9));
-    var hit = (try index.source().query(a, &.{h})) orelse return error.MissingMatch;
-    defer hit.deinit(a);
+    const hit = (try index.source().query(&.{.{ .hash = h, .size = 1 }})) orelse return error.MissingMatch;
     try std.testing.expectEqual(hashing.data("stored"), hit.xorb_hash);
 
     index.global.io = .{ .userdata = &clock, .vtable = &vtable };
-    try std.testing.expect(try index.global.find(a, &.{hashing.data("missing")}) == null);
+    try std.testing.expect(try index.global.find(&.{.{ .hash = hashing.data("missing"), .size = 1 }}) == null);
     try std.testing.expectEqual(0, clock.reads);
-    var live = (try index.global.find(a, &.{h})).?;
-    defer live.deinit(a);
+    _ = (try index.global.find(&.{.{ .hash = h, .size = 1 }})).?;
     clock.seconds = 10;
-    try std.testing.expect(try index.source().query(a, &.{h}) == null);
+    try std.testing.expect(try index.source().query(&.{.{ .hash = h, .size = 1 }}) == null);
     try std.testing.expectEqual(2, clock.reads);
 }

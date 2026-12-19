@@ -47,20 +47,40 @@ pub fn verification(hashes: []const Hash) Hash {
     return keyed(constants.verification_key, std.mem.sliceAsBytes(hashes));
 }
 
-/// Hashes the child hashes of `nodes` without their sizes
-pub fn verificationNodes(nodes: []const Node) Hash {
-    var hasher = std.crypto.hash.Blake3.init(.{ .key = constants.verification_key });
-    var rest = nodes;
-    var batch: [64]Hash = undefined;
-    while (rest.len >= batch.len) {
-        for (rest[0..batch.len], &batch) |node, *h| h.* = node.hash;
-        hasher.update(std.mem.asBytes(&batch));
-        rest = rest[batch.len..];
+/// Incremental verification hash for a segment, in chunk order.
+pub const Verification = struct {
+    hasher: std.crypto.hash.Blake3 = .init(.{ .key = constants.verification_key }),
+
+    /// Adds one chunk hash.
+    pub fn add(self: *Verification, hash: Hash) void {
+        self.hasher.update(&hash);
     }
-    for (rest) |node| hasher.update(&node.hash);
-    var out: Hash = undefined;
-    hasher.final(&out);
-    return out;
+
+    /// Adds the hashes of a run of chunks.
+    pub fn update(self: *Verification, nodes: []const Node) void {
+        var rest = nodes;
+        var batch: [64]Hash = undefined;
+        while (rest.len >= batch.len) {
+            for (rest[0..batch.len], &batch) |node, *h| h.* = node.hash;
+            self.hasher.update(std.mem.asBytes(&batch));
+            rest = rest[batch.len..];
+        }
+        for (rest) |node| self.add(node.hash);
+    }
+
+    /// Returns the verification hash without consuming the state.
+    pub fn final(self: *const Verification) Hash {
+        var out: Hash = undefined;
+        self.hasher.final(&out);
+        return out;
+    }
+};
+
+/// Hashes the child hashes of `nodes` without their sizes.
+pub fn verificationNodes(nodes: []const Node) Hash {
+    var h: Verification = .{};
+    h.update(nodes);
+    return h.final();
 }
 
 /// Formats a Xet hash as 64 lowercase hex digits, most significant byte first within
@@ -509,6 +529,20 @@ test "verification hashes nodes without converting them" {
     };
     const hashes = [_]Hash{ nodes[0].hash, nodes[1].hash };
     try std.testing.expectEqual(verification(&hashes), verificationNodes(&nodes));
+}
+
+test "segment verification supports mixed updates across batches" {
+    var nodes: [130]Node = undefined;
+    var hashes: [nodes.len]Hash = undefined;
+    for (&nodes, &hashes, 0..) |*node, *h, i| {
+        h.* = data(&.{@intCast(i)});
+        node.* = .{ .hash = h.*, .size = i + 1 };
+    }
+    var v: Verification = .{};
+    v.add(hashes[0]);
+    v.update(nodes[1..65]);
+    v.update(nodes[65..]);
+    try std.testing.expectEqual(verification(&hashes), v.final());
 }
 
 test "Merkle nodes serialize zero and full-width sizes" {

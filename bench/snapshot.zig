@@ -35,14 +35,13 @@ const Index = struct {
         return .{ .xorb_hash = self.object, .chunk_index_start = @intCast(start), .nodes = self.nodes[start..end] };
     }
 
-    fn lookup(ctx: *anyopaque, alloc: std.mem.Allocator, hashes: []const xet.Hash) !?xet.Upload.Match {
-        const self: *Index = @ptrCast(@alignCast(ctx));
+    pub fn find(self: *Index, input: []const xet.hash.Node) !?xet.Upload.Run {
         self.queries += 1;
-        const start = self.by_hash.get(hashes[0]) orelse return null;
+        const start = self.by_hash.get(input[0].hash) orelse return null;
         const nodes = self.nodes[start..];
         var n: usize = 1;
-        while (n < @min(hashes.len, nodes.len) and xet.hash.eql(hashes[n], nodes[n].hash)) n += 1;
-        return .{ .xorb_hash = self.object, .chunk_index_start = start, .nodes = try alloc.dupe(xet.hash.Node, nodes[0..n]) };
+        while (n < @min(input.len, nodes.len) and xet.hash.eql(input[n].hash, nodes[n].hash)) n += 1;
+        return .{ .xorb_hash = self.object, .chunk_index_start = start, .nodes = nodes[0..n] };
     }
 
     fn deinit(self: *Index) void {
@@ -139,7 +138,7 @@ fn exercise(
     };
     var upload = xet.Upload.init(memory.allocator(), out.store(), .{
         .report_references = which == .mixed_tree_events,
-        .dedup_source = if (is_warm) .{ .context = index, .query_fn = Index.lookup } else null,
+        .dedup_source = if (is_warm) .init(index) else null,
         .compute = .{ .io = out.io },
     });
     defer upload.deinit();

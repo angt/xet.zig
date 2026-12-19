@@ -13,8 +13,6 @@ const dedup = @import("dedup.zig");
 
 /// Finder of chunks that an earlier upload already stored
 pub const DedupSource = dedup.Source;
-/// One run of chunks that already exists in a stored Xorb
-pub const DedupMatch = dedup.Match;
 
 /// Kind of object a store receives
 pub const ObjectKind = enum { xorb, shard };
@@ -98,20 +96,10 @@ pub const NewXorbListener = struct {
     callback: *const fn (context: *anyopaque, object: shard.Xorb) anyerror!void,
 };
 
-/// A run of chunks the destination is known to hold
-pub const ReferenceOperation = struct {
-    /// Hash of the Xorb that holds the run
-    xorb_hash: hashing.Hash,
-    /// First chunk index of the run
-    chunk_index_start: u32,
-    /// Hashes and sizes of the run, borrowed
-    nodes: []const hashing.Node,
-};
-
 /// One storage step reported to an operation listener
 pub const Operation = union(enum) {
     /// A run that already exists
-    reference: ReferenceOperation,
+    reference: dedup.Run,
     /// A new object to store
     store: struct { item: Object, allocator: std.mem.Allocator },
 };
@@ -521,7 +509,7 @@ pub fn pack(
     var file_nodes: hashing.Aggregator = .{};
     if (opts.chunks) |list| try list.ensureUnusedCapacity(allocator, chunks.len);
     for (chunks) |chunk| {
-        const node = hashing.Node{ .hash = chunk.hash, .size = chunk.data.len };
+        const node = chunk.node();
         try file_nodes.add(node);
         if (opts.chunks) |list| list.appendAssumeCapacity(node);
     }
@@ -1112,7 +1100,7 @@ pub const Publisher = struct {
     /// Segments inspected while closing a Xorb
     resolve_visits: usize = 0,
     /// Verification hash of the segment being filled
-    segment_verification: std.crypto.hash.Blake3 = undefined,
+    segment_verification: hashing.Verification = undefined,
     /// Chunks of the file, used for the file ID
     file_nodes: hashing.Aggregator = undefined,
     /// Whole-file SHA-256 of the bytes written
@@ -1132,8 +1120,9 @@ pub const Publisher = struct {
     has_complete_sha256: bool = true,
     /// Index of the last segment extended by a reused run.
     reuse_index: ?usize = null,
-    /// Chunks waiting for a dedup answer
-    pending_chunks: [dedup_window]chunker.Chunk = undefined,
+    /// Keep nodes contiguous for lookup. Only data pointers and ownership flags wrap.
+    pending_nodes: [dedup_window]hashing.Node = undefined,
+    pending_data: [dedup_window][*]const u8 = undefined,
     /// True when a waiting chunk borrows the caller's buffer
     pending_borrowed: [dedup_window]bool = undefined,
     /// Bytes copied across writes for deduplication
@@ -1484,35 +1473,16 @@ pub const Publisher = struct {
     /// Appends a stored run. The caller guarantees that the destination holds the Xorb
     /// and that its nodes match the stored range. Splice only at chunk boundaries of
     /// the new file. Computes the Xet ID and omits the optional whole-file SHA-256.
-    pub fn reuse(
-        self: *Publisher,
-        object_hash: hashing.Hash,
-        chunk_index_start: u32,
-        nodes: []const hashing.Node,
-    ) !void {
-        return self.reuseWithHashes(object_hash, chunk_index_start, nodes, null);
-    }
-
-    /// Indexed reads already have the validated hashes in contiguous storage.
-    pub fn reuseWithHashes(
-        self: *Publisher,
-        object_hash: hashing.Hash,
-        chunk_index_start: u32,
-        nodes: []const hashing.Node,
-        hashes: ?[]const hashing.Hash,
-    ) !void {
+    pub fn reuse(self: *Publisher, run: dedup.Run) !void {
         if (self.failed) return error.WriteFailed;
         if (self.finished) return error.AlreadyFinished;
-        if (hashing.eql(object_hash, hashing.zero)) return error.InvalidDedupMatch;
-        const byte_total = try validateReuse(nodes, chunk_index_start);
+        const byte_total = try run.unpackedBytes();
         const tail = if (self.chunker.returned_pending) 0 else self.chunker.pending.items.len;
         var accepted = std.math.add(u64, self.size, tail) catch return error.FileTooLarge;
-        for (0..self.pending_len) |index| {
-            const chunk = self.pending_chunks[(self.pending_head + index) % dedup_window];
-            accepted = std.math.add(u64, accepted, chunk.data.len) catch return error.FileTooLarge;
-        }
+        for (self.pending_nodes[0..self.pending_len]) |node|
+            accepted = std.math.add(u64, accepted, node.size) catch return error.FileTooLarge;
         accepted = std.math.add(u64, accepted, byte_total) catch return error.FileTooLarge;
-        const continues = self.reuseContinues(object_hash, chunk_index_start);
+        const continues = self.reuseContinues(run);
         const buffered_new = self.open_index != null or tail != 0;
         if (self.pending_len == 0) {
             if (continues and !buffered_new) {
@@ -1526,19 +1496,7 @@ pub const Publisher = struct {
         }
         self.enter();
         defer self.leave();
-        self.reuseFallible(object_hash, chunk_index_start, nodes, hashes) catch |err| {
-            self.abort();
-            return err;
-        };
-    }
-
-    fn reuseFallible(
-        self: *Publisher,
-        object_hash: hashing.Hash,
-        chunk_index_start: u32,
-        nodes: []const hashing.Node,
-        hashes: ?[]const hashing.Hash,
-    ) !void {
+        errdefer self.abort();
         const final = try self.chunker.finish(self.allocator);
         try self.requireLive();
         if (final.chunk) |chunk| try self.queueChunk(chunk, true);
@@ -1546,42 +1504,18 @@ pub const Publisher = struct {
         try self.processPending();
         try self.requireLive();
         self.has_complete_sha256 = false;
-        try self.appendReuse(object_hash, chunk_index_start, nodes, hashes);
+        try self.appendReuse(run, byte_total);
     }
 
-    fn reuseContinues(
-        self: *const Publisher,
-        object_hash: hashing.Hash,
-        chunk_index_start: u32,
-    ) bool {
+    fn reuseContinues(self: *const Publisher, run: dedup.Run) bool {
         const index = self.reuse_index orelse return false;
         const segment = &self.segments.items[index];
-        return segment.chunk_index_end == chunk_index_start and hashing.eql(segment.xorb_hash, object_hash);
+        return segment.chunk_index_end == run.chunk_index_start and hashing.eql(segment.xorb_hash, run.xorb_hash);
     }
 
-    fn validateReuse(nodes: []const hashing.Node, chunk_index_start: u32) !u32 {
-        if (nodes.len == 0 or nodes.len > std.math.maxInt(u32) - chunk_index_start) {
-            return error.InvalidDedupMatch;
-        }
-        var total: u64 = 0;
-        for (nodes) |node| {
-            if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidDedupMatch;
-            total = std.math.add(u64, total, node.size) catch return error.FileTooLarge;
-            if (total > std.math.maxInt(u32)) return error.InvalidDedupMatch;
-        }
-        return @intCast(total);
-    }
-
-    fn appendReuse(
-        self: *Publisher,
-        object_hash: hashing.Hash,
-        chunk_index_start: u32,
-        nodes: []const hashing.Node,
-        hashes: ?[]const hashing.Hash,
-    ) !void {
-        const byte_total = try validateReuse(nodes, chunk_index_start);
+    fn appendReuse(self: *Publisher, run: dedup.Run, byte_total: u32) !void {
         if (self.size > std.math.maxInt(u64) - @as(u64, byte_total)) return error.FileTooLarge;
-        const continues = self.reuseContinues(object_hash, chunk_index_start);
+        const continues = self.reuseContinues(run);
         if (continues and
             self.segments.items[self.reuse_index.?].unpacked_segment_bytes > std.math.maxInt(u32) - byte_total)
             return error.InvalidDedupMatch;
@@ -1589,10 +1523,10 @@ pub const Publisher = struct {
             if (self.open_index != null) try self.flushXorb();
             try self.reserveReuseSegments(1);
             self.segments.appendAssumeCapacity(.{
-                .xorb_hash = object_hash,
+                .xorb_hash = run.xorb_hash,
                 .unpacked_segment_bytes = 0,
-                .chunk_index_start = chunk_index_start,
-                .chunk_index_end = chunk_index_start,
+                .chunk_index_start = run.chunk_index_start,
+                .chunk_index_end = run.chunk_index_start,
             });
             self.beginSegment();
             self.reuse_index = self.segments.items.len - 1;
@@ -1602,21 +1536,12 @@ pub const Publisher = struct {
         self.progress.reused += byte_total;
         self.held_index = null;
         self.open_index = null;
-        if (hashes) |run| {
-            std.debug.assert(run.len == nodes.len);
-            self.segment_verification.update(std.mem.sliceAsBytes(run));
-        } else {
-            for (nodes) |node| self.segment_verification.update(&node.hash);
-        }
         self.segments.items[last].unpacked_segment_bytes += byte_total;
-        self.segments.items[last].chunk_index_end += @intCast(nodes.len);
-        for (nodes) |node| try self.addNode(node);
+        self.segments.items[last].chunk_index_end += @intCast(run.nodes.len);
+        self.segment_verification.update(run.nodes);
+        for (run.nodes) |node| try self.addNode(node);
         if (self.opts.operation_listener) |listener| {
-            _ = try listener.callback(listener.context, .{ .reference = .{
-                .xorb_hash = object_hash,
-                .chunk_index_start = chunk_index_start,
-                .nodes = nodes,
-            } });
+            _ = try listener.callback(listener.context, .{ .reference = run });
             try self.requireLive();
         }
     }
@@ -1633,13 +1558,13 @@ pub const Publisher = struct {
 
     fn beginSegment(self: *Publisher) void {
         self.finishSegment();
-        self.segment_verification = .init(.{ .key = constants.verification_key });
+        self.segment_verification = .{};
         self.checks.appendAssumeCapacity(undefined);
     }
 
     fn finishSegment(self: *Publisher) void {
         if (self.checks.items.len != 0)
-            self.segment_verification.final(&self.checks.items[self.checks.items.len - 1]);
+            self.checks.items[self.checks.items.len - 1] = self.segment_verification.final();
     }
 
     fn queueChunk(self: *Publisher, chunk: chunker.Chunk, borrow: bool) !void {
@@ -1651,26 +1576,33 @@ pub const Publisher = struct {
         }
         if (self.pending_len == 0 and !try self.mayContain(source, chunk.hash)) return self.addNew(chunk);
         const index = (self.pending_head + self.pending_len) % dedup_window;
-        self.pending_chunks[index] = .{
-            .data = if (borrow) chunk.data else try self.allocator.dupe(u8, chunk.data),
-            .hash = chunk.hash,
-        };
+        const data = if (borrow) chunk.data else try self.allocator.dupe(u8, chunk.data);
+        self.pending_data[index] = data.ptr;
+        self.pending_nodes[self.pending_len] = chunk.node();
         if (!borrow) self.pending_bytes += chunk.data.len;
         self.pending_borrowed[index] = borrow;
         self.pending_len += 1;
+    }
+
+    fn pendingChunk(self: *const Publisher, index: usize) chunker.Chunk {
+        const slot = (self.pending_head + index) % dedup_window;
+        const node = self.pending_nodes[index];
+        return .{ .data = self.pending_data[slot][0..@intCast(node.size)], .hash = node.hash };
     }
 
     fn dropPending(self: *Publisher, count: usize) void {
         for (0..count) |index| {
             const slot = (self.pending_head + index) % dedup_window;
             if (!self.pending_borrowed[slot]) {
-                const bytes = self.pending_chunks[slot].data;
+                const bytes = self.pendingChunk(index).data;
                 self.pending_bytes -= bytes.len;
                 self.allocator.free(bytes);
             }
         }
         self.pending_head = (self.pending_head + count) % dedup_window;
         self.pending_len -= count;
+        if (self.pending_len == 0) return;
+        @memmove(self.pending_nodes[0..self.pending_len], self.pending_nodes[count..][0..self.pending_len]);
     }
 
     fn processPending(self: *Publisher) !void {
@@ -1686,44 +1618,20 @@ pub const Publisher = struct {
     }
 
     fn processOne(self: *Publisher, source: DedupSource) !void {
-        try self.queryPending(source);
-        while (self.pending_len != 0) {
-            const first = self.pending_chunks[self.pending_head];
-            if (try self.mayContain(source, first.hash)) break;
-            try self.addNew(first);
-            self.dropPending(1);
-        }
-    }
-
-    fn queryPending(self: *Publisher, source: DedupSource) !void {
-        var hashes: [dedup_window]hashing.Hash = undefined;
-        for (0..self.pending_len) |index| {
-            hashes[index] = self.pending_chunks[(self.pending_head + index) % dedup_window].hash;
-        }
-        var node: hashing.Node = undefined;
-        var scratch = std.heap.BufferFirstAllocator.init(std.mem.asBytes(&node), self.allocator);
-        const allocator = scratch.allocator();
-        if (try source.query(allocator, hashes[0..self.pending_len])) |found| {
-            var match = found;
-            defer match.deinit(allocator);
-            try self.requireLive();
-            try self.validatePendingSizes(match.nodes);
-            try self.appendReuse(match.xorb_hash, match.chunk_index_start, match.nodes, hashes[0..match.nodes.len]);
-            self.dropPending(match.nodes.len);
-            return;
-        }
+        const hit = try source.query(self.pending_nodes[0..self.pending_len]);
         try self.requireLive();
-        const first = self.pending_chunks[self.pending_head];
-        try self.addNew(first);
-        self.dropPending(1);
-    }
-
-    /// Returned sizes must describe the buffered bytes they replace
-    fn validatePendingSizes(self: *const Publisher, nodes: []const hashing.Node) !void {
-        for (nodes, 0..) |node, index| {
-            const chunk = self.pending_chunks[(self.pending_head + index) % dedup_window];
-            if (node.size != chunk.data.len) return error.InvalidDedupMatch;
+        var count: usize = 0;
+        if (hit) |run| {
+            try self.appendReuse(run, try run.unpackedBytes());
+            count = run.nodes.len;
         }
+        // Consume a miss and any following known misses before shifting the window.
+        while (count < self.pending_len) : (count += 1) {
+            const chunk = self.pendingChunk(count);
+            if (count != 0 and try self.mayContain(source, chunk.hash)) break;
+            try self.addNew(chunk);
+        }
+        self.dropPending(count);
     }
 
     fn addNew(self: *Publisher, chunk: chunker.Chunk) !void {
@@ -1759,8 +1667,8 @@ pub const Publisher = struct {
             if (self.first_unresolved == null) self.first_unresolved = index;
             self.open_index = index;
         }
-        self.segment_verification.update(&chunk.hash);
-        try self.addNode(.{ .hash = chunk.hash, .size = chunk.data.len });
+        self.segment_verification.add(chunk.hash);
+        try self.addNode(chunk.node());
         if (writer.count() >= self.opts.max_xorb_chunks or
             writer.rawSize() >= self.opts.max_xorb_size)
         {
@@ -1782,7 +1690,7 @@ pub const Publisher = struct {
 
     /// `index` is either the open segment or a segment about to be appended
     fn referenceHold(self: *Publisher, index: usize, chunk: chunker.Chunk, position: u32) !void {
-        const node = hashing.Node{ .hash = chunk.hash, .size = chunk.data.len };
+        const node = chunk.node();
         const size = std.math.add(u64, self.size, chunk.data.len) catch return error.FileTooLarge;
         const bytes = if (index < self.segments.items.len)
             std.math.add(
@@ -1807,7 +1715,7 @@ pub const Publisher = struct {
         }
         self.size = size;
         self.progress.reused += chunk.data.len;
-        self.segment_verification.update(&node.hash);
+        self.segment_verification.add(node.hash);
         self.segments.items[index].unpacked_segment_bytes = @intCast(bytes);
         self.segments.items[index].chunk_index_end = position + 1;
         try self.addNode(node);
@@ -1920,7 +1828,7 @@ fn testPublisherMetadataFailureAfterStore(offset: usize) !void {
 fn testRingFailure(fail_at: ?usize) !usize {
     const support = @import("test_support");
     const Context = struct {
-        fn query(_: *anyopaque, _: std.mem.Allocator, _: []const hashing.Hash) !?dedup.Match {
+        fn query(_: *anyopaque, _: []const hashing.Node) !?dedup.Run {
             return null;
         }
     };
@@ -2182,9 +2090,9 @@ fn exerciseReuseAllocationFailure(comptime failure: ReuseAllocationFailure) !voi
         };
         try publisher.segments.ensureTotalCapacityPrecise(tracker.allocator(), 4);
         try publisher.checks.ensureTotalCapacityPrecise(tracker.allocator(), 4);
-        try publisher.reuse(a_hash, 0, &a_nodes);
+        try publisher.reuse(.{ .xorb_hash = a_hash, .chunk_index_start = 0, .nodes = &a_nodes });
         while (publisher.segments.items.len < publisher.segments.capacity) {
-            try publisher.reuse(a_hash, 0, &a_nodes);
+            try publisher.reuse(.{ .xorb_hash = a_hash, .chunk_index_start = 0, .nodes = &a_nodes });
         }
         try std.testing.expectEqual(publisher.segments.items.len, publisher.checks.items.len);
         try std.testing.expectEqual(publisher.segments.capacity, publisher.checks.capacity);
@@ -2197,9 +2105,9 @@ fn exerciseReuseAllocationFailure(comptime failure: ReuseAllocationFailure) !voi
         const segment_count = publisher.segments.items.len;
 
         tracker.fail_at = tracker.allocation_count;
-        try std.testing.expectError(error.OutOfMemory, publisher.reuse(b_hash, 1, b_nodes[1..]));
+        try std.testing.expectError(error.OutOfMemory, publisher.reuse(.{ .xorb_hash = b_hash, .chunk_index_start = 1, .nodes = b_nodes[1..] }));
         tracker.fail_at = null;
-        try publisher.reuse(b_hash, 1, b_nodes[1..]);
+        try publisher.reuse(.{ .xorb_hash = b_hash, .chunk_index_start = 1, .nodes = b_nodes[1..] });
 
         var plan = try publisher.finishPlan();
         defer plan.deinit(tracker.allocator());
@@ -2253,13 +2161,13 @@ test "reuse preflights a fresh segment before flushing pending input" {
         const node = hashing.Node{ .hash = hashing.data("AAA"), .size = 3 };
         try publisher.segments.ensureTotalCapacityPrecise(tracker.allocator(), 1);
         try publisher.checks.ensureTotalCapacityPrecise(tracker.allocator(), 1);
-        try publisher.reuse(object_hash, 0, &.{node});
+        try publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = 0, .nodes = &.{node} });
         try publisher.write("BBB");
 
         tracker.fail_at = tracker.allocation_count;
-        try std.testing.expectError(error.OutOfMemory, publisher.reuse(object_hash, 1, &.{node}));
+        try std.testing.expectError(error.OutOfMemory, publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = 1, .nodes = &.{node} }));
         tracker.fail_at = null;
-        try publisher.reuse(object_hash, 1, &.{node});
+        try publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = 1, .nodes = &.{node} });
 
         var plan = try publisher.finishPlan();
         defer plan.deinit(tracker.allocator());
@@ -2293,16 +2201,13 @@ test "continued reuse rejects segment byte overflow without mutation" {
             .hash = support.syntheticHash(7, index),
             .size = chunk_size,
         };
-        try publisher.reuse(object_hash, @intCast(index), &.{node});
+        try publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = @intCast(index), .nodes = &.{node} });
     }
     const extra = hashing.Node{
         .hash = support.syntheticHash(7, node_count),
         .size = chunk_size,
     };
-    try std.testing.expectError(
-        error.InvalidDedupMatch,
-        publisher.reuse(object_hash, node_count, &.{extra}),
-    );
+    try std.testing.expectError(error.InvalidDedupMatch, publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = node_count, .nodes = &.{extra} }));
 
     var plan = try publisher.finishPlan();
     defer plan.deinit(allocator);
@@ -2349,10 +2254,14 @@ test "reuse preflight preserves a fragmented dedup hit on segment overflow" {
     defer a.free(extra);
     @memset(extra, .{ .hash = hash, .size = constants.max_chunk_size });
     extra[0].size -= 1;
-    try std.testing.expectError(error.InvalidDedupMatch, p.reuse(id, 1, extra));
+    try std.testing.expectError(error.InvalidDedupMatch, p.reuse(.{ .xorb_hash = id, .chunk_index_start = 1, .nodes = extra }));
     try std.testing.expect(!p.failed);
     try std.testing.expect(p.chunker.returned_pending);
-    try p.reuse(id, 1, &.{.{ .hash = hashing.data("cd"), .size = 2 }});
+    try p.reuse(.{
+        .xorb_hash = id,
+        .chunk_index_start = 1,
+        .nodes = &.{.{ .hash = hashing.data("cd"), .size = 2 }},
+    });
     try std.testing.expectEqual(4, p.size);
     try std.testing.expectEqual(1, p.segments.items.len);
 }
@@ -2366,11 +2275,11 @@ test "reuse rejects file size overflow without mutation" {
     defer publisher.deinit();
     const object_hash = hashing.data("existing xorb");
     const node = hashing.Node{ .hash = hashing.data("AAA"), .size = 3 };
-    try publisher.reuse(object_hash, 0, &.{node});
+    try publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = 0, .nodes = &.{node} });
     publisher.size = std.math.maxInt(u64) - 2;
     const before = publisher.segments.items[0];
 
-    try std.testing.expectError(error.FileTooLarge, publisher.reuse(object_hash, 1, &.{node}));
+    try std.testing.expectError(error.FileTooLarge, publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = 1, .nodes = &.{node} }));
     try std.testing.expectEqual(std.math.maxInt(u64) - 2, publisher.size);
     try std.testing.expectEqual(@as(usize, 1), publisher.segments.items.len);
     try std.testing.expectEqual(before, publisher.segments.items[0]);
@@ -2396,17 +2305,17 @@ fn checkReusePendingOverflow(
         std.testing.allocator.free(queued_before);
     }
     for (queued_before, 0..) |*copy, index| {
-        const chunk = publisher.pending_chunks[(pending_head_before + index) % dedup_window];
+        const chunk = publisher.pendingChunk(index);
         copy.* = try std.testing.allocator.dupe(u8, chunk.data);
         initialized += 1;
     }
     const node = hashing.Node{ .hash = hashing.data("abc"), .size = 3 };
 
-    try std.testing.expectError(error.FileTooLarge, publisher.reuse(
-        hashing.data("existing xorb"),
-        0,
-        &.{node},
-    ));
+    try std.testing.expectError(error.FileTooLarge, publisher.reuse(.{
+        .xorb_hash = hashing.data("existing xorb"),
+        .chunk_index_start = 0,
+        .nodes = &.{node},
+    }));
     try std.testing.expectEqual(size_before, publisher.size);
     try std.testing.expectEqual(puts_before, destination.puts);
     try std.testing.expectEqual(segment_count_before, publisher.segments.items.len);
@@ -2416,7 +2325,7 @@ fn checkReusePendingOverflow(
     try std.testing.expectEqualSlices(u8, buffered_before, publisher.chunker.pending.items);
     try std.testing.expect(publisher.has_complete_sha256);
     for (queued_before, 0..) |expected, index| {
-        const chunk = publisher.pending_chunks[(pending_head_before + index) % dedup_window];
+        const chunk = publisher.pendingChunk(index);
         try std.testing.expectEqualSlices(u8, expected, chunk.data);
     }
 }
@@ -2472,7 +2381,11 @@ test "reuse preflight excludes an already counted returned chunk view" {
     try std.testing.expectEqual(@as(u64, block.len), publisher.size);
     publisher.size = std.math.maxInt(u64) - 4;
     const node = hashing.Node{ .hash = hashing.data("abc"), .size = 3 };
-    try publisher.reuse(hashing.data("existing xorb"), 0, &.{node});
+    try publisher.reuse(.{
+        .xorb_hash = hashing.data("existing xorb"),
+        .chunk_index_start = 0,
+        .nodes = &.{node},
+    });
     try std.testing.expectEqual(std.math.maxInt(u64) - 1, publisher.size);
     try std.testing.expect(!publisher.has_complete_sha256);
     try std.testing.expect(!publisher.chunker.returned_pending);
@@ -2490,7 +2403,7 @@ test "reuse preflight preserves pending dedup chunks" {
     var destination = support.MemoryStore{ .allocator = allocator };
     defer destination.deinit();
     const Context = struct {
-        fn query(_: *anyopaque, _: std.mem.Allocator, _: []const hashing.Hash) !?dedup.Match {
+        fn query(_: *anyopaque, _: []const hashing.Node) !?dedup.Run {
             return null;
         }
     };
@@ -2507,7 +2420,7 @@ test "reuse preflight preserves pending dedup chunks" {
     try std.testing.expectEqualSlices(
         u8,
         &block,
-        publisher.pending_chunks[publisher.pending_head].data,
+        publisher.pendingChunk(0).data,
     );
     try checkReusePendingOverflow(&publisher, &destination);
 }
@@ -2555,11 +2468,7 @@ test "Publisher rejects every operation after a failed write" {
         tracker.fail_at = null;
         try std.testing.expectError(error.WriteFailed, publisher.write("AAA"));
         const node = hashing.Node{ .hash = hashing.data("AAA"), .size = 3 };
-        try std.testing.expectError(error.WriteFailed, publisher.reuse(
-            hashing.data("existing"),
-            0,
-            &.{node},
-        ));
+        try std.testing.expectError(error.WriteFailed, publisher.reuse(.{ .xorb_hash = hashing.data("existing"), .chunk_index_start = 0, .nodes = &.{node} }));
         try std.testing.expectError(error.WriteFailed, publisher.finishPlan());
         try std.testing.expectError(error.WriteFailed, publisher.finish());
         try std.testing.expectEqual(@as(usize, 0), destination.puts);
@@ -2584,7 +2493,11 @@ test "writes after reuse skip whole-file SHA-256 and honor the chunk strategy" {
         .{ .hash = hashing.data("CCC"), .size = 3 },
     };
     try publisher.write("AAA");
-    try publisher.reuse(hashing.data("existing xorb"), 0, nodes[1..2]);
+    try publisher.reuse(.{
+        .xorb_hash = hashing.data("existing xorb"),
+        .chunk_index_start = 0,
+        .nodes = nodes[1..2],
+    });
     const prefix_hash = publisher.file_sha256.peek();
     try publisher.write("C");
     try publisher.writeLast("CC");
@@ -2609,7 +2522,11 @@ test "direct reuse flushes pending input before the reused segment" {
     var publisher = try Publisher.init(allocator, destination.store(), .{ .compression = .none });
     defer publisher.deinit();
     try publisher.write("BBB");
-    try publisher.reuse(hashing.data("existing xorb"), 0, &nodes);
+    try publisher.reuse(.{
+        .xorb_hash = hashing.data("existing xorb"),
+        .chunk_index_start = 0,
+        .nodes = &nodes,
+    });
     var plan = try publisher.finishPlan();
     defer plan.deinit(allocator);
     try std.testing.expectEqual(file_hash, plan.file.hash);
@@ -2632,8 +2549,8 @@ test "adjacent reuse ranges continue from a nonzero chunk offset" {
         .{ .hash = hashing.data("CCC"), .size = 3 },
         .{ .hash = hashing.data("BBB"), .size = 3 },
     };
-    try publisher.reuse(object_hash, 2, nodes[0..1]);
-    try publisher.reuse(object_hash, 3, nodes[1..2]);
+    try publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = 2, .nodes = nodes[0..1] });
+    try publisher.reuse(.{ .xorb_hash = object_hash, .chunk_index_start = 3, .nodes = nodes[1..2] });
     var plan = try publisher.finishPlan();
     defer plan.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), plan.file.segments.len);

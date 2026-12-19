@@ -16,18 +16,6 @@ fn exerciseGlobalAllocationFailure(fail_at: ?usize) !usize {
     var index: xet.dedup.ShardIndex = .{};
     defer index.deinit(allocator);
     _ = try index.addOwned(allocator, shard_bytes, 0);
-    const Context = struct {
-        index: *xet.dedup.ShardIndex,
-        fn query(
-            raw: *anyopaque,
-            query_allocator: std.mem.Allocator,
-            hashes: []const xet.Hash,
-        ) !?xet.dedup.Match {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return self.index.find(query_allocator, hashes);
-        }
-    };
-    var context = Context{ .index = &index };
     var tracker = support.TrackingAllocator{ .backing = allocator, .fail_at = fail_at };
     defer tracker.deinit();
     var destination = support.MemoryStore{ .allocator = allocator };
@@ -35,10 +23,7 @@ fn exerciseGlobalAllocationFailure(fail_at: ?usize) !usize {
     _ = {
         var publisher = try xet.store.Publisher.init(tracker.allocator(), destination.store(), .{
             .compression = .none,
-            .dedup_source = .{
-                .context = &context,
-                .query_fn = Context.query,
-            },
+            .dedup_source = .init(&index),
         });
         defer publisher.deinit();
         try publisher.write(data);

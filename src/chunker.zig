@@ -12,6 +12,11 @@ pub const Chunk = struct {
     data: []const u8,
     /// Hash of `data`
     hash: hashing.Hash,
+
+    /// The hash and size, independent of the borrowed bytes.
+    pub fn node(self: Chunk) hashing.Node {
+        return .{ .hash = self.hash, .size = self.data.len };
+    }
 };
 
 /// One step through the input. Advance by `consumed` even when `chunk` is null.
