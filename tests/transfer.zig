@@ -2625,6 +2625,8 @@ test "cursor deinit releases a pending match when the locator allocation fails" 
         &fixture.chunks,
         base.base(),
     );
+    // Cache the full term so the partial fetch needs a second lookup.
+    _ = try cursor.locator.select(fixture.plan.terms[0]);
     try std.testing.expectError(error.OutOfMemory, cursor.next());
     try std.testing.expectEqual(@as(usize, 1), base.created);
     try std.testing.expectEqual(@as(usize, 1), base.releases);
@@ -2638,7 +2640,7 @@ test "cursor retries after a locator allocation failure and releases each handle
     var fixture = try TwoChunkPlan.init(allocator);
     defer fixture.deinit(allocator);
     var base = OwnedBase{ .matches = &.{ false, true } };
-    var tracker = support.TrackingAllocator{ .backing = allocator, .fail_at = 0 };
+    var tracker = support.TrackingAllocator{ .backing = allocator, .fail_at = 1 };
     defer tracker.deinit();
     var cursor = try xet.delta.Cursor.init(
         tracker.allocator(),
@@ -2646,6 +2648,8 @@ test "cursor retries after a locator allocation failure and releases each handle
         &fixture.chunks,
         base.base(),
     );
+    // Cache the full term so the partial fetch needs a second lookup.
+    _ = try cursor.locator.select(fixture.plan.terms[0]);
     try std.testing.expectError(error.OutOfMemory, cursor.next());
     try std.testing.expectEqual(@as(usize, 1), base.created);
     try std.testing.expectEqual(@as(usize, 1), base.releases);

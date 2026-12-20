@@ -1127,13 +1127,11 @@ pub const DownloadBatch = struct {
             f.* = .{
                 .out = out,
                 .plan = .{ .terms = terms, .locations = locations, .file_hash = out.id },
-                .loc = null,
+                .loc = if (terms.len == 1) recon.findLocation(locations, terms[0]) else null,
             };
-            _ = try f.plan.indexedLength(&locator);
-            if (terms.len == 1) {
-                const loc = recon.findLocation(locations, terms[0]) orelse return error.MissingLocation;
-                if (loc.byte_range != null) f.loc = loc;
-            }
+            if (f.loc) |loc| {
+                if (loc.byte_range == null) f.loc = null;
+            } else _ = try f.plan.indexedLength(&locator);
         }
         if (spare.ordered) return readFiles(client, files, spare);
         std.mem.sort(File, files, {}, File.less);

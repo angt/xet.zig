@@ -402,7 +402,7 @@ pub const Plan = struct {
             try validateTermRange(term);
             total = std.math.add(u64, total, term.unpacked_length) catch return error.InvalidSize;
             if (locator) |cache| {
-                if (try cache.find(term) != null) continue;
+                if (try cache.select(term) != null) continue;
             }
             try checkLocation(self.locations, term);
         }
@@ -468,13 +468,15 @@ pub fn consumeWith(
     sink: *std.Io.Writer,
     strategy: ?chunker.Strategy,
 ) !u64 {
-    return consumeRecording(allocator, plan, opener, sink, strategy, null, null);
+    var locator = Locator.init(allocator, plan.locations);
+    defer locator.deinit();
+    return consumeRecording(&locator, try plan.indexedLength(&locator), plan, opener, sink, strategy, null, null);
 }
 
-/// Appends chunks using `allocator` during whole-file verification. Discard appended
-/// entries on failure.
+/// Stream a validated plan, reusing its locator and checked output length.
 pub fn consumeRecording(
-    allocator: std.mem.Allocator,
+    locator: *Locator,
+    wanted: u64,
     plan: *const Plan,
     opener: Opener,
     sink: *std.Io.Writer,
@@ -482,23 +484,15 @@ pub fn consumeRecording(
     chunks: ?*std.ArrayList(hashing.Node),
     progress: ?*metrics.Progress,
 ) !u64 {
-    if (plan.file_hash) |expected| {
-        var verifier = verify.Verifier.initWith(allocator, sink, strategy);
-        verifier.chunks = chunks;
-        defer verifier.deinit();
-        const written = consumeUnverified(
-            allocator,
-            plan,
-            opener.verified(),
-            if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else &verifier.interface,
-            null,
-            progress,
-        ) catch |err|
-            return verifier.failure(err);
-        try verifier.finish(expected);
-        return written;
-    }
-    return consumeUnverified(allocator, plan, opener, sink, null, progress);
+    const expected = plan.file_hash orelse return consumeUnverified(locator, wanted, plan, opener, sink, null, progress);
+    var verifier = verify.Verifier.initWith(locator.allocator, sink, strategy);
+    verifier.chunks = chunks;
+    defer verifier.deinit();
+    const out = if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else &verifier.interface;
+    const written = consumeUnverified(locator, wanted, plan, opener.verified(), out, null, progress) catch |err|
+        return verifier.failure(err);
+    try verifier.finish(expected);
+    return written;
 }
 
 /// Decodes one opened term and checks every chunk against `expected`.
@@ -644,16 +638,14 @@ fn takeTermChunks(
 }
 
 fn consumeUnverified(
-    allocator: std.mem.Allocator,
+    locator: *Locator,
+    wanted: u64,
     plan: *const Plan,
     opener: Opener,
     sink: *std.Io.Writer,
     chunks: ?[]const ExpectedChunk,
     progress: ?*metrics.Progress,
 ) !u64 {
-    var locator = Locator.init(allocator, plan.locations);
-    defer locator.deinit();
-    const wanted = try plan.indexedLength(&locator);
     if (chunks) |expected| {
         try validatePlanChunks(plan, expected);
         if (plan.file_hash) |root| {
@@ -683,10 +675,9 @@ fn consumeUnverified(
         context.borrow();
         defer if (progress) |p| p.update(written);
         defer context.commit();
-        const count = try termChunkCount(term);
-        const term_chunks = takeTermChunks(chunks, &next_chunk, count);
+        const term_chunks = takeTermChunks(chunks, &next_chunk, term.range.end - term.range.start);
         const decoded = decodeTermAt(
-            allocator,
+            locator.allocator,
             term,
             location,
             source,
@@ -942,7 +933,10 @@ pub fn consumeVerified(
     if (plan.offset_into_first_range != 0 or plan.output_length != null) return error.UnsupportedRange;
     var verifier = ChunkVerifier{ .allocator = allocator, .expected = expected, .output = sink };
     defer verifier.pending.deinit(allocator);
-    const count = consumeUnverified(allocator, plan, opener.verified(), &verifier.writer, expected, null) catch |err|
+    var locator = Locator.init(allocator, plan.locations);
+    defer locator.deinit();
+    const wanted = try plan.indexedLength(&locator);
+    const count = consumeUnverified(&locator, wanted, plan, opener.verified(), &verifier.writer, expected, null) catch |err|
         return verifier.error_value orelse err;
     if (verifier.index != expected.len or verifier.pending.items.len != 0) return error.SizeMismatch;
     return count;
@@ -1034,20 +1028,19 @@ pub fn checkLocation(locations: []const Location, term: Term) !void {
 
 /// Returns the location that needs the smallest request, or null
 pub fn findLocation(locations: []const Location, term: Term) ?Location {
-    return locations[findLocationIndex(locations, term) orelse return null];
+    return (bestLocation(locations, term) orelse return null).*;
 }
 
-/// Returns the index of the smallest usable location covering the term.
-pub fn findLocationIndex(locations: []const Location, term: Term) ?usize {
-    var best: ?usize = null;
-    for (locations, 0..) |location, i| {
-        if (!covers(location, term) or !hasUsableRange(location)) continue;
-        if (best) |index| {
-            if (!betterRequest(location, locations[index])) continue;
-        }
-        best = i;
-    }
+fn bestLocation(locations: []const Location, term: Term) ?*const Location {
+    var best: ?*const Location = null;
+    for (locations) |*loc| best = choose(best, loc, term);
     return best;
+}
+
+inline fn choose(best: ?*const Location, loc: *const Location, term: Term) ?*const Location {
+    if (!covers(loc.*, term) or !hasUsableRange(loc.*)) return best;
+    if (best) |b| if (!betterRequest(loc.*, b.*)) return b;
+    return loc;
 }
 
 fn hasUsableRange(location: Location) bool {
@@ -1127,78 +1120,80 @@ pub fn RangeSet(comptime T: type) type {
     };
 }
 
-/// Caches the best location for each term during one pass
+/// Borrow the first match. Index on the next uncached query and
+/// memoize rankings only for Xorbs with multiple locations.
 pub const Locator = struct {
     allocator: std.mem.Allocator,
     locations: []const Location,
-    entries: std.AutoHashMapUnmanaged(Key, ?usize) = .empty,
-    heads: hashing.Map(usize) = .empty,
-    next: []usize = &.{},
-    scans: usize = 0,
+    links: []Link = &.{},
+    first: ?struct { range: Range, location: ?*const Location } = null,
+    ranked: std.AutoHashMapUnmanaged(Key, ?*const Location) = .empty,
 
-    const Key = struct {
-        hash: hashing.Hash,
-        range: Range,
-    };
+    const Link = struct { head: u32, next: u32 };
+    const Key = struct { index: u32, range: Range };
 
-    /// Creates a locator over `locations`
     pub fn init(allocator: std.mem.Allocator, locations: []const Location) Locator {
         return .{ .allocator = allocator, .locations = locations };
     }
 
-    /// Releases the cache
     pub fn deinit(self: *Locator) void {
-        self.entries.deinit(self.allocator);
-        self.heads.deinit(self.allocator);
-        self.allocator.free(self.next);
+        self.ranked.deinit(self.allocator);
+        self.allocator.free(self.links);
         self.* = undefined;
     }
 
+    fn bucket(self: *const Locator, hash: hashing.Hash) *Link {
+        return &self.links[@intCast(hashing.truncated(hash) % self.links.len)];
+    }
+
     fn index(self: *Locator) !void {
-        const next = try self.allocator.alloc(usize, self.locations.len);
-        errdefer self.allocator.free(next);
-        var heads: hashing.Map(usize) = .empty;
-        errdefer heads.deinit(self.allocator);
-        var i = next.len;
+        var i: u32 = @intCast(self.locations.len);
+        self.links = try self.allocator.alloc(Link, i);
+        for (self.links) |*link| link.head = i;
+        // Prepend in reverse so equal requests retain response order.
         while (i != 0) {
             i -= 1;
-            const e = try heads.getOrPut(self.allocator, self.locations[i].hash);
-            next[i] = if (e.found_existing) e.value_ptr.* else next.len;
-            e.value_ptr.* = i;
+            const head = &self.bucket(self.locations[i].hash).head;
+            self.links[i].next = head.*;
+            head.* = i;
         }
-        self.heads = heads;
-        self.next = next;
     }
 
-    fn ranked(self: *const Locator, term: Term) ?usize {
-        if (self.next.len == 0) return findLocationIndex(self.locations, term);
-        var i = self.heads.get(term.hash) orelse return null;
-        var best: ?usize = null;
-        while (i < self.next.len) : (i = self.next[i]) {
-            const loc = self.locations[i];
-            if (!covers(loc, term) or !hasUsableRange(loc)) continue;
-            if (best == null or betterRequest(loc, self.locations[best.?])) best = i;
-        }
-        return best;
+    fn match(self: *const Locator, start: u32, hash: hashing.Hash) ?u32 {
+        var i = start;
+        while (i < self.links.len) : (i = self.links[i].next)
+            if (hashing.eql(self.locations[i].hash, hash)) return i;
+        return null;
     }
 
-    /// Ranks only locations for this Xorb once the index sees several distinct queries.
     pub fn find(self: *Locator, term: Term) !?Location {
         return (try self.select(term) orelse return null).*;
     }
 
     pub fn select(self: *Locator, term: Term) !?*const Location {
-        if (self.locations.len <= 1) return &self.locations[findLocationIndex(self.locations, term) orelse return null];
-        const key = Key{ .hash = term.hash, .range = term.range };
-        const entry = try self.entries.getOrPut(self.allocator, key);
-        if (!entry.found_existing) {
-            errdefer _ = self.entries.remove(key);
-            if (self.scans != 0 and self.locations.len >= 32 and self.next.len == 0)
-                try self.index();
-            entry.value_ptr.* = self.ranked(term);
-            self.scans += 1;
+        const all = self.locations;
+        if (all.len <= 1 or all.len > std.math.maxInt(u32)) return bestLocation(all, term);
+        const first = self.first orelse {
+            const loc = bestLocation(all, term);
+            self.first = .{ .range = term.range, .location = loc };
+            return loc;
+        };
+        if (first.location) |loc| {
+            if (std.meta.eql(term.range, first.range) and hashing.eql(term.hash, loc.hash)) return loc;
         }
-        return &self.locations[entry.value_ptr.* orelse return null];
+
+        if (self.links.len == 0) try self.index();
+        const start = self.match(self.bucket(term.hash).head, term.hash) orelse return null;
+        const second = self.match(self.links[start].next, term.hash) orelse return choose(null, &all[start], term);
+        // The first matching index uniquely identifies the full hash.
+        const entry = try self.ranked.getOrPut(self.allocator, .{ .index = start, .range = term.range });
+        if (!entry.found_existing) {
+            var best = choose(null, &all[start], term);
+            var i = second;
+            while (i < all.len) : (i = self.links[i].next) best = choose(best, &all[i], term);
+            entry.value_ptr.* = best;
+        }
+        return entry.value_ptr.*;
     }
 };
 
@@ -1563,18 +1558,12 @@ test "locator reuses the ranked location for repeated queries" {
         .url = "memory://tight",
         .byte_range = .{ .start = 0, .end = 39 },
     };
-    const terms = try allocator.alloc(Term, count);
-    defer allocator.free(terms);
-    for (terms) |*term| term.* = .{
-        .hash = hash,
-        .unpacked_length = 1,
-        .range = .{ .start = 0, .end = 1 },
-    };
+    const term: Term = .{ .hash = hash, .unpacked_length = 1, .range = .{ .start = 0, .end = 1 } };
     var locator = Locator.init(allocator, locations);
     defer locator.deinit();
-    for (terms) |term|
+    for (0..count) |_|
         try std.testing.expectEqualStrings("memory://tight", (try locator.find(term)).?.url);
-    try std.testing.expectEqual(@as(usize, 1), locator.scans);
+    try std.testing.expectEqual(0, locator.links.len);
 }
 
 test "locator ranks each distinct query once while terms cycle through ranges" {
@@ -1590,21 +1579,14 @@ test "locator ranks each distinct query once while terms cycle through ranges" {
         .url = "memory://packed",
         .byte_range = .{ .start = 0, .end = 999 },
     };
-    const terms = try allocator.alloc(Term, count);
-    defer allocator.free(terms);
-    for (terms, 0..) |*term, index| {
-        const start: u32 = @intCast(index % cycle);
-        term.* = .{
-            .hash = hash,
-            .unpacked_length = 1,
-            .range = .{ .start = start, .end = start + 1 },
-        };
-    }
     var locator = Locator.init(allocator, locations);
     defer locator.deinit();
-    for (terms) |term|
-        try std.testing.expectEqualStrings("memory://packed", (try locator.find(term)).?.url);
-    try std.testing.expectEqual(@as(usize, cycle), locator.scans);
+    for (0..count) |index| {
+        const start: u32 = @intCast(index % cycle);
+        const term: Term = .{ .hash = hash, .unpacked_length = 1, .range = .{ .start = start, .end = start + 1 } };
+        try std.testing.expectEqual(&locations[0], (try locator.select(term)).?);
+    }
+    try std.testing.expectEqual(cycle - 1, locator.ranked.count());
 }
 
 test "repeated queries decode through the better location listed last" {
@@ -2612,7 +2594,9 @@ test "a complete file can decode and verify in the writer without allocation" {
     var buf: [8]u8 = @splat('!');
     var sink: std.Io.Writer = .fixed(&buf);
     try sink.writeByte('>');
-    const n = try consumeRecording(std.testing.failing_allocator, plan, source.opener(), &sink, null, &chunks, null);
+    var locator = Locator.init(std.testing.failing_allocator, plan.locations);
+    defer locator.deinit();
+    const n = try consumeRecording(&locator, try plan.indexedLength(&locator), plan, source.opener(), &sink, null, &chunks, null);
     try std.testing.expectEqual(6, n);
     try std.testing.expectEqualStrings(">abcdef", sink.buffered());
     try std.testing.expectEqualSlices(hashing.Node, &.{node}, chunks.items);
