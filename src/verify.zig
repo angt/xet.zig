@@ -273,11 +273,7 @@ pub const File = struct {
             const next = spare[0..@min(size - offset, spare.len)];
             var job = if (next.len != 0) src.io.async(advance, .{ src, offset, next, writer, part }) else null;
             errdefer if (job) |*work| work.cancel(src.io) catch {};
-            var it: chunker.Iterator = .{ .compute = opts.compute, .input = part, .final = src.whole and offset == size };
-            while (try it.next(&dest.chunker, dest.allocator)) |chunk| {
-                try dest.addNode(chunk.node());
-                if (opts.chunks) |list| try list.append(dest.allocator, chunk);
-            }
+            try collect(dest, opts.compute, part, src.whole and offset == size, opts.chunks);
             if (job) |*work| try work.await(src.io) else if (writer) |out| try out.writeAll(part);
             if (opts.progress) |p| metrics.add(p, part.len);
             spare = part;
@@ -300,9 +296,15 @@ fn feed(dest: anytype, input: []const u8, final: bool) !void {
 
 fn feedBatch(dest: anytype, compute: Compute, input: []const u8) !void {
     if (compute.width(input.len) == 1) return feed(dest, input, false);
-    var it = chunker.Iterator{ .input = input, .compute = compute };
-    while (try it.next(&dest.chunker, dest.allocator)) |chunk|
+    return collect(dest, compute, input, false, null);
+}
+
+fn collect(dest: anytype, compute: ?Compute, input: []const u8, final: bool, chunks: ?*std.ArrayList(chunker.Chunk)) !void {
+    var it = chunker.Iterator{ .input = input, .compute = compute, .final = final };
+    while (try it.next(&dest.chunker, dest.allocator)) |chunk| {
         try dest.addNode(chunk.node());
+        if (chunks) |list| try list.append(dest.allocator, chunk);
+    }
 }
 
 fn feedFrames(dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {

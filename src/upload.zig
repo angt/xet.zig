@@ -323,8 +323,7 @@ pub const Session = struct {
         var file: module.File = undefined;
         try self.beginFile(&file, file_id, opts);
         defer file.deinit();
-        if (input.len != 0) try file.publisher.writeLast(input);
-        return file.finish();
+        return finishBytes(&file, input);
     }
 
     /// Adds one complete file chunked by the caller, preserving session packing and deduplication.
@@ -736,12 +735,12 @@ fn readBuffer(file: *File, min: usize) ![]u8 {
 }
 
 // A local upload reads exactly the advertised extent, even if the file grows.
-fn readFile(reader: *std.Io.File.Reader, buffer: []u8) !usize {
+pub fn readFile(reader: *std.Io.File.Reader, buffer: []u8) ![]u8 {
     const left = (try reader.getSize()) - reader.logicalPos();
     const dst = buffer[0..@min(left, buffer.len)];
     const n = reader.interface.readSliceShort(dst) catch |err| return reader.err orelse err;
     if (n != dst.len) return error.UnexpectedEndOfFile;
-    return n;
+    return dst;
 }
 
 // Cut the next block while packing the previous one. Only the unfinished
@@ -753,11 +752,11 @@ const Block = struct {
     tail: []const u8 = &.{},
 
     fn read(b: *Block, reader: *std.Io.File.Reader, tail: []const u8, compute: Compute) !void {
-        @memcpy(b.buffer[0..tail.len], tail);
-        const dst = b.buffer[tail.len..];
-        const n = try readFile(reader, dst);
-        b.tail = b.buffer[0 .. tail.len + n];
-        b.chunks = if (n == dst.len) b.batch.collectMore(compute, b.tail) else &.{};
+        // The probe can borrow the beginning of this same buffer.
+        @memmove(b.buffer[0..tail.len], tail);
+        const bytes = try readFile(reader, b.buffer[tail.len..]);
+        b.tail = b.buffer[0 .. tail.len + bytes.len];
+        b.chunks = if (b.tail.len == b.buffer.len) b.batch.collectMore(compute, b.tail) else &.{};
         for (b.chunks) |chunk| b.tail = b.tail[chunk.data.len..];
     }
 };
@@ -781,19 +780,21 @@ fn probeBlock(file: *File, chunks: []const chunker.Chunk) !?usize {
     return 0;
 }
 
-pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !storage.PublishResult {
+pub fn finishFile(file: *File, reader: *std.Io.File.Reader, prefix: []const u8, probe: bool) !storage.PublishResult {
+    if (file.publisher.opts.strategy != null or try reader.getSize() < constants.target_xorb_size)
+        return finishReader(file, reader, prefix);
     const io = reader.io;
     const compute = file.publisher.opts.compute orelse Compute{ .io = io };
     const buffer = try readBuffer(file, 2 * constants.max_chunk_size);
     const block = buffer.len / 2;
     var blocks = [2]Block{ .{ .buffer = buffer[0..block] }, .{ .buffer = buffer[block..][0..block] } };
     var slot: u1 = 0;
-    try blocks[0].read(reader, &.{}, compute);
+    if (prefix.len >= block) return finishReader(file, reader, prefix);
+    try blocks[0].read(reader, prefix, compute);
     var misses = if (probe) try probeBlock(file, blocks[0].chunks) orelse {
         // The shard can cover the rest. Use the full buffer for matching.
         try file.publisher.writePrepared(blocks[0].chunks);
-        try file.write(blocks[0].tail);
-        return finishReader(file, reader);
+        return finishReader(file, reader, blocks[0].tail);
     } else 0;
     while (blocks[slot].chunks.len != 0) {
         const cur = &blocks[slot];
@@ -806,40 +807,50 @@ pub fn finishRewrite(file: *File, reader: *std.Io.File.Reader, probe: bool) !sto
         try next.await(io);
     }
     const tail = blocks[slot].tail;
-    if (tail.len == block) {
-        // Too many candidate cuts. Let the ordinary chunker resume here.
-        try file.write(tail);
-        return finishReader(file, reader);
-    }
-    if (tail.len != 0) try file.publisher.writeLast(tail);
-    return file.finish();
+    // A full block without a cut needs the ordinary chunker.
+    if (tail.len == block) return finishReader(file, reader, tail);
+    return finishBytes(file, tail);
 }
 
 /// Uses the caller's buffered bytes directly and reuses one large read buffer per session.
 pub fn finishPrefixed(file: *File, source: *std.Io.Reader, chunks: []const chunker.Chunk, tail: []const u8) !storage.PublishResult {
     if (chunks.len != 0) try file.publisher.writePrepared(chunks);
     if (tail.len != 0) try file.write(tail);
-    const buffered = source.buffered();
-    if (buffered.len != 0) {
-        try file.write(buffered);
-        source.toss(buffered.len);
-    }
-    return finishReader(file, source);
+    return finishReader(file, source, source.buffered());
 }
 
-pub fn finishReader(file: *File, source: anytype) !storage.PublishResult {
-    var first: [constants.max_chunk_size]u8 = undefined;
-    var buffer: []u8 = if (file.scratch.len >= first.len) try readBuffer(file, first.len) else &first;
-    while (true) {
-        const n = if (@TypeOf(source) == *std.Io.Reader) try source.readSliceShort(buffer) else try readFile(source, buffer);
-        if (n < buffer.len) {
-            if (n != 0) try file.publisher.writeLast(buffer[0..n]);
-            break;
-        }
-        try file.write(buffer);
-        buffer = try readBuffer(file, first.len);
-    }
+pub fn finishBytes(file: *File, bytes: []const u8) !storage.PublishResult {
+    if (bytes.len != 0) try file.publisher.writeLast(bytes);
     return file.finish();
+}
+
+fn finishReader(file: *File, source: anytype, prefix: []const u8) !storage.PublishResult {
+    const stream = @TypeOf(source) == *std.Io.Reader;
+    if (prefix.len != 0) {
+        try file.write(prefix);
+        if (stream) source.toss(prefix.len);
+    }
+    const min = constants.max_chunk_size;
+    if (file.scratch.len < min and file.session.read_buffer.len == 0) return startReader(file, source);
+    return pump(file, source, try readBuffer(file, min));
+}
+
+// Keep the small-input buffer off the stack when scratch is available.
+noinline fn startReader(file: *File, source: anytype) !storage.PublishResult {
+    var first: [constants.max_chunk_size]u8 = undefined;
+    return pump(file, source, &first);
+}
+
+fn pump(file: *File, source: anytype, initial: []u8) !storage.PublishResult {
+    const stream = @TypeOf(source) == *std.Io.Reader;
+    var buffer = initial;
+    while (true) {
+        const part = if (stream) buffer[0..try source.readSliceShort(buffer)] else try readFile(source, buffer);
+        if (part.len < buffer.len or (!stream and source.logicalPos() == try source.getSize()))
+            return finishBytes(file, part);
+        try file.write(part);
+        buffer = try readBuffer(file, constants.max_chunk_size);
+    }
 }
 
 test "finish refuses to publish when a worker fails while it drains" {
@@ -1127,11 +1138,13 @@ test "file read-ahead preserves canonical boundaries across buffers and dense cu
     var session = try Session.initConcurrent(a, io, dst.store(), .{ .max_requests = 1 });
     defer session.deinit();
     const block = constants.target_xorb_size / 2;
-    const bytes = try a.alloc(u8, 2 * block + 37);
+    const bytes = try a.alloc(u8, 3 * block + 37);
     defer a.free(bytes);
     var rng = std.Random.DefaultPrng.init(37);
     rng.random().bytes(bytes);
-    for ([_]usize{ block - 1, block, block + 1, bytes.len, bytes.len }, 0..) |len, i| {
+    const scratch = try a.alloc(u8, 2 * block);
+    defer a.free(scratch);
+    for ([_]usize{ constants.max_chunk_size, 3 * block - 1, 3 * block, 3 * block + 1, bytes.len }, 0..) |len, i| {
         if (i == 4) {
             // Many rolling hash hits in one lane force the scalar fallback.
             var c = chunker.Chunker.init();
@@ -1151,8 +1164,12 @@ test "file read-ahead preserves canonical boundaries across buffers and dense cu
         var file: File = undefined;
         try session.beginFile(&file, i, .{ .sha256 = false });
         defer file.deinit();
-        var reader = src.reader(io, &.{});
-        const result = try finishRewrite(&file, &reader, false);
+        var reader = std.Io.File.Reader.initSize(src, io, &.{}, len);
+        const overlap = i == 3;
+        file.scratch = if (i == 0) &.{} else scratch;
+        const prefix = if (overlap) try readFile(&reader, scratch[17..4096]) else &.{};
+        const result = try finishFile(&file, &reader, prefix, false);
+        try std.testing.expectEqual(0, session.core.read_buffer.len);
         try std.testing.expectEqual(len, result.size);
         try std.testing.expectEqual(try tree.fileHash(), result.file_hash);
     }

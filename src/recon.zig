@@ -323,51 +323,66 @@ pub const Location = struct {
     byte_range: ?ByteRange,
 };
 
-/// What to read for one file and where to read it
+// Consecutive ranges of a grant borrow the same slice. Compare identity,
+// not the text of potentially long signed URLs.
+fn endsGrant(locations: []const Location, i: usize) bool {
+    return i + 1 == locations.len or !std.meta.eql(locations[i].url, locations[i + 1].url);
+}
+
+/// Detach the URL slices in place, retaining one copy per grant.
+pub fn copyUrls(a: std.mem.Allocator, locations: []Location) ![]u8 {
+    var size: usize = 0;
+    for (locations, 0..) |loc, i| {
+        if (endsGrant(locations, i)) size = std.math.add(usize, size, loc.url.len) catch return error.OutOfMemory;
+    }
+    const urls = try a.alloc(u8, size);
+    var rest = urls;
+    for (locations, 0..) |*loc, i| {
+        const url = rest[0..loc.url.len];
+        if (endsGrant(locations, i)) {
+            @memcpy(url, loc.url);
+            rest = rest[url.len..];
+        }
+        loc.url = url;
+    }
+    return urls;
+}
+
+/// The slices in plan borrow this storage. Release once after the last reader.
+pub const OwnedPlan = struct {
+    plan: Plan,
+    urls: []u8 = &.{},
+
+    pub fn deinit(self: *OwnedPlan, a: std.mem.Allocator) void {
+        a.free(self.urls);
+        a.free(self.plan.locations);
+        a.free(self.plan.terms);
+        self.* = undefined;
+    }
+};
+
+/// A borrowed description of a reconstruction. The caller owns the slices.
 pub const Plan = struct {
-    /// Ranges to decode, in file order
-    terms: []Term,
-    /// Places any of the terms can be read from
-    locations: []Location,
-    /// Bytes to skip at the start of the plan
+    /// Ranges to decode in file order.
+    terms: []const Term,
+    /// Available sources for the ranges.
+    locations: []const Location,
+    /// Logical bytes to skip before producing output.
     offset_into_first_range: u64 = 0,
-    /// Bytes to produce, or null for the rest of the plan
+    /// Null requests the rest of the plan.
     output_length: ?u64 = null,
-    /// Trusted file ID to check after decoding
+    /// Trusted file ID for whole-file verification.
     file_hash: ?hashing.Hash = null,
 
-    /// Copies all terms, locations and URLs. Release the result with `deinit`.
-    pub fn init(
-        /// Allocator for the cache
-        allocator: std.mem.Allocator,
-        terms: []const Term,
-        /// Locations to choose from
-        locations: []const Location,
-    ) !Plan {
-        const owned_terms = try allocator.dupe(Term, terms);
-        errdefer allocator.free(owned_terms);
-        const owned_locations = try allocator.alloc(Location, locations.len);
-        errdefer allocator.free(owned_locations);
-        var initialized: usize = 0;
-        errdefer for (owned_locations[0..initialized]) |location| allocator.free(location.url);
-        for (locations, owned_locations) |location, *owned| {
-            owned.* = location;
-            owned.url = try allocator.dupe(u8, location.url);
-            initialized += 1;
-        }
-        return .{
-            .terms = owned_terms,
-            .locations = owned_locations,
-        };
-    }
-
-    /// Frees an owned plan with its original allocator. Borrowed plans, including
-    /// `Fetch.plan()`, must stay with their owner.
-    pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
-        for (self.locations) |location| allocator.free(location.url);
-        allocator.free(self.locations);
-        allocator.free(self.terms);
-        self.* = undefined;
+    /// Copy a plan, including all URL bytes.
+    pub fn dupe(self: Plan, a: std.mem.Allocator) !OwnedPlan {
+        var copy = self;
+        copy.terms = try a.dupe(Term, self.terms);
+        errdefer a.free(copy.terms);
+        const locations = try a.dupe(Location, self.locations);
+        errdefer a.free(locations);
+        copy.locations = locations;
+        return .{ .plan = copy, .urls = try copyUrls(a, locations) };
     }
 
     /// Decodes in file order and returns the byte count. Checks the file ID when
@@ -410,6 +425,49 @@ pub const Plan = struct {
         const length = self.output_length orelse available;
         if (length > available) return error.InvalidRange;
         return length;
+    }
+};
+
+/// Per-transfer lookup state. A fallback keeps the same checked bounds.
+pub const Prepared = struct {
+    plan: Plan,
+    locator: Locator,
+    length: u64,
+
+    pub fn init(a: std.mem.Allocator, plan: *const Plan) !Prepared {
+        var locator = Locator.init(a, plan.locations);
+        errdefer locator.deinit();
+        const length = try plan.indexedLength(&locator);
+        return .{ .plan = plan.*, .locator = locator, .length = length };
+    }
+
+    pub fn deinit(p: *Prepared) void {
+        p.locator.deinit();
+    }
+
+    pub const Bounds = struct { first: usize, end: usize, skip: u64 };
+
+    /// Keep a skipped prefix when the source has to be read in order.
+    pub fn bounds(p: *const Prepared, seekable: bool) Bounds {
+        const plan = &p.plan;
+        if (p.length == 0) return .{ .first = 0, .end = 0, .skip = 0 };
+        var first: usize = 0;
+        var skip = plan.offset_into_first_range;
+        if (seekable) while (skip >= plan.terms[first].unpacked_length) : (first += 1) {
+            skip -= plan.terms[first].unpacked_length;
+        };
+        var end = plan.terms.len;
+        if (plan.output_length != null or plan.terms[end - 1].unpacked_length == 0) {
+            var left = skip + p.length;
+            for (plan.terms[first..], first..) |term, i| {
+                if (left <= term.unpacked_length) {
+                    end = i + 1;
+                    break;
+                }
+                left -= term.unpacked_length;
+            }
+        }
+        return .{ .first = first, .end = end, .skip = skip };
     }
 };
 
@@ -468,28 +526,34 @@ pub fn consumeWith(
     sink: *std.Io.Writer,
     strategy: ?chunker.Strategy,
 ) !u64 {
-    var locator = Locator.init(allocator, plan.locations);
-    defer locator.deinit();
-    return consumeRecording(&locator, try plan.indexedLength(&locator), plan, opener, sink, strategy, null, null);
+    var read = try Prepared.init(allocator, plan);
+    defer read.deinit();
+    return consumeRecording(&read, null, opener, sink, strategy, null, null);
 }
 
 /// Stream a validated plan, reusing its locator and checked output length.
 pub fn consumeRecording(
-    locator: *Locator,
-    wanted: u64,
-    plan: *const Plan,
+    read: *Prepared,
+    bounds: ?Prepared.Bounds,
     opener: Opener,
     sink: *std.Io.Writer,
     strategy: ?chunker.Strategy,
     chunks: ?*std.ArrayList(hashing.Node),
     progress: ?*metrics.Progress,
 ) !u64 {
-    const expected = plan.file_hash orelse return consumeUnverified(locator, wanted, plan, opener, sink, null, progress);
+    const locator = &read.locator;
+    const wanted = read.length;
+    var plan = read.plan;
+    if (bounds) |b| {
+        plan.terms = plan.terms[b.first..b.end];
+        plan.offset_into_first_range = b.skip;
+    }
+    const expected = plan.file_hash orelse return consumeUnverified(locator, wanted, &plan, opener, sink, null, progress);
     var verifier = verify.Verifier.initWith(locator.allocator, sink, strategy);
     verifier.chunks = chunks;
     defer verifier.deinit();
     const out = if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else &verifier.interface;
-    const written = consumeUnverified(locator, wanted, plan, opener.verified(), out, null, progress) catch |err|
+    const written = consumeUnverified(locator, wanted, &plan, opener.verified(), out, null, progress) catch |err|
         return verifier.failure(err);
     try verifier.finish(expected);
     return written;
@@ -797,7 +861,8 @@ pub const ShardPlan = struct {
     /// Releases the plan and the expected chunks
     pub fn deinit(self: *ShardPlan, allocator: std.mem.Allocator) void {
         allocator.free(self.chunks);
-        self.plan.deinit(allocator);
+        allocator.free(self.plan.locations);
+        allocator.free(self.plan.terms);
         self.* = undefined;
     }
 };
@@ -933,10 +998,9 @@ pub fn consumeVerified(
     if (plan.offset_into_first_range != 0 or plan.output_length != null) return error.UnsupportedRange;
     var verifier = ChunkVerifier{ .allocator = allocator, .expected = expected, .output = sink };
     defer verifier.pending.deinit(allocator);
-    var locator = Locator.init(allocator, plan.locations);
-    defer locator.deinit();
-    const wanted = try plan.indexedLength(&locator);
-    const count = consumeUnverified(&locator, wanted, plan, opener.verified(), &verifier.writer, expected, null) catch |err|
+    var read = try Prepared.init(allocator, plan);
+    defer read.deinit();
+    const count = consumeUnverified(&read.locator, read.length, plan, opener.verified(), &verifier.writer, expected, null) catch |err|
         return verifier.error_value orelse err;
     if (verifier.index != expected.len or verifier.pending.items.len != 0) return error.SizeMismatch;
     return count;
@@ -1421,8 +1485,7 @@ test "repeated terms resolve the covering location and decode its chunk" {
             .byte_range = null,
         },
     };
-    var plan = try Plan.init(allocator, terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = terms, .locations = &locations };
     try plan.validate();
     for (plan.terms) |term|
         try std.testing.expectEqualStrings(
@@ -1621,8 +1684,7 @@ test "repeated queries decode through the better location listed last" {
         .url = "memory://better",
         .byte_range = .{ .start = packed_start, .end = packed_end },
     };
-    var plan = try Plan.init(allocator, terms, locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = terms, .locations = locations };
 
     const Context = struct {
         bytes: []const u8,
@@ -1699,8 +1761,7 @@ test "cycled ranges decode through their own selected location" {
             .byte_range = .{ .start = start, .end = start + 8 },
         };
     }
-    var plan = try Plan.init(allocator, terms, locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = terms, .locations = locations };
 
     const Context = struct {
         bytes: []const u8,
@@ -1781,8 +1842,7 @@ test "location lookup keeps a whole object when a packed range overflows" {
             fn close(_: *anyopaque, _: *std.Io.Reader) void {}
         };
         const terms = [_]Term{term};
-        var plan = try Plan.init(allocator, &terms, locations);
-        defer plan.deinit(allocator);
+        var plan = Plan{ .terms = &terms, .locations = locations };
         var context = Context{ .bytes = object.bytes };
         const result = try reconstruct(allocator, &plan, .{
             .context = &context,
@@ -1809,8 +1869,7 @@ test "recon rejects an overflow-only location before opening or writing" {
         .url = "memory://overflowing",
         .byte_range = .{ .start = 0, .end = std.math.maxInt(u64) },
     }};
-    var plan = try Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = &terms, .locations = &locations };
     try std.testing.expectError(error.InvalidRange, plan.validate());
     try std.testing.expect(findLocation(plan.locations, terms[0]) == null);
 
@@ -1899,8 +1958,7 @@ test "location lookup keeps a range without packed offsets as a fallback" {
     try std.testing.expectEqualStrings("memory://tight", findLocation(locations[1..], term).?.url);
 
     const terms = [_]Term{term};
-    var plan = try Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = &terms, .locations = &locations };
     var source: std.Io.Reader = .fixed(object.bytes);
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
@@ -1967,8 +2025,7 @@ test "location lookup ranks candidates by the transport request they serve" {
             fn close(_: *anyopaque, _: *std.Io.Reader) void {}
         };
         const terms = [_]Term{term};
-        var plan = try Plan.init(allocator, &terms, &locations);
-        defer plan.deinit(allocator);
+        var plan = Plan{ .terms = &terms, .locations = &locations };
         var context = Context{ .bytes = object.bytes };
         const result = try reconstruct(allocator, &plan, .{
             .context = &context,
@@ -2003,8 +2060,7 @@ test "whole-object locations decode terms from absolute chunk indices" {
         .url = "memory://whole",
         .byte_range = null,
     }};
-    var plan = try Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = &terms, .locations = &locations };
 
     const Context = struct {
         bytes: []const u8,
@@ -2054,8 +2110,7 @@ test "recon does not emit empty writes" {
         .url = "memory://object",
         .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
     }};
-    var plan = try Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = &terms, .locations = &locations };
     plan.output_length = 1;
 
     const Context = struct {
@@ -2310,8 +2365,7 @@ test "verified streaming reconstructs fragmented chunks and rejects wrong data" 
         .url = "memory://verified",
         .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
     }};
-    var plan = try Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = &terms, .locations = &locations };
     const expected = [_]ExpectedChunk{
         .{ .hash = hashing.data(first), .size = @intCast(first.len) },
         .{ .hash = hashing.data("second"), .size = 6 },
@@ -2358,8 +2412,7 @@ test "verified streaming reconstructs fragmented chunks and rejects wrong data" 
         null,
     ));
 
-    var ranged = try Plan.init(allocator, &terms, &locations);
-    defer ranged.deinit(allocator);
+    var ranged = Plan{ .terms = &terms, .locations = &locations };
     ranged.output_length = 5;
     try std.testing.expectError(error.UnsupportedRange, consumeVerified(
         allocator,
@@ -2389,8 +2442,7 @@ test "streaming recon honors offsets and closes every source" {
         .url = "memory://range",
         .byte_range = .{ .start = 8, .end = 20 },
     }};
-    var plan = try Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = &terms, .locations = &locations };
     plan.offset_into_first_range = 1;
     plan.output_length = 7;
 
@@ -2448,8 +2500,7 @@ test "reconstruct ranges through a generic opener" {
         .url = "memory://object",
         .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
     }};
-    var plan = try Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = Plan{ .terms = &terms, .locations = &locations };
     plan.offset_into_first_range = 2;
     plan.output_length = 5;
 
@@ -2533,7 +2584,8 @@ test "chunk verifier consumes complete splat chunks without staging" {
 
 const OpenedTerm = struct {
     object: xorb.Serialized,
-    plan: Plan,
+    terms: [1]Term,
+    locations: [1]Location,
     expected: []ExpectedChunk,
     reader: std.Io.Reader = undefined,
 
@@ -2565,13 +2617,15 @@ const OpenedTerm = struct {
             .url = "memory://object",
             .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
         }};
-        const plan = try Plan.init(allocator, &terms, &locations);
-        return .{ .object = object, .plan = plan, .expected = expected };
+        return .{ .object = object, .terms = terms, .locations = locations, .expected = expected };
+    }
+
+    fn view(self: *const OpenedTerm) Plan {
+        return .{ .terms = &self.terms, .locations = &self.locations };
     }
 
     fn deinit(self: *OpenedTerm, allocator: std.mem.Allocator) void {
         allocator.free(self.expected);
-        self.plan.deinit(allocator);
         self.object.deinit(allocator);
     }
 
@@ -2586,7 +2640,8 @@ test "a complete file can decode and verify in the writer without allocation" {
     var fixture = try OpenedTerm.init(a, &.{ "abc", "def" });
     defer fixture.deinit(a);
     var source = PackOpener{ .objects = (&fixture.object)[0..1] };
-    const plan = &fixture.plan;
+    var view = fixture.view();
+    const plan = &view;
     const node: hashing.Node = .{ .hash = hashing.data("abcdef"), .size = 6 };
     plan.file_hash = try hashing.file(a, &.{node});
     var storage: [1]hashing.Node = undefined;
@@ -2594,9 +2649,9 @@ test "a complete file can decode and verify in the writer without allocation" {
     var buf: [8]u8 = @splat('!');
     var sink: std.Io.Writer = .fixed(&buf);
     try sink.writeByte('>');
-    var locator = Locator.init(std.testing.failing_allocator, plan.locations);
-    defer locator.deinit();
-    const n = try consumeRecording(&locator, try plan.indexedLength(&locator), plan, source.opener(), &sink, null, &chunks, null);
+    var read = try Prepared.init(std.testing.failing_allocator, plan);
+    defer read.deinit();
+    const n = try consumeRecording(&read, null, source.opener(), &sink, null, &chunks, null);
     try std.testing.expectEqual(6, n);
     try std.testing.expectEqualStrings(">abcdef", sink.buffered());
     try std.testing.expectEqualSlices(hashing.Node, &.{node}, chunks.items);
@@ -2605,7 +2660,7 @@ test "a complete file can decode and verify in the writer without allocation" {
     plan.file_hash = hashing.zero;
     try std.testing.expectError(error.HashMismatch, plan.write(std.testing.failing_allocator, source.opener(), &sink));
     sink.end = 1;
-    plan.terms[0].unpacked_length -= 1;
+    fixture.terms[0].unpacked_length -= 1;
     try std.testing.expectError(error.SizeMismatch, plan.write(a, source.opener(), &sink));
     try std.testing.expectEqual('!', buf[7]);
 }
@@ -2618,7 +2673,7 @@ test "opened term verification writes every selected chunk" {
     defer output.deinit();
     const count = try decodeOpenedTermVerified(
         allocator,
-        &fixture.plan,
+        &fixture.view(),
         fixture.source(),
         fixture.expected,
         &output.writer,
@@ -2634,23 +2689,23 @@ test "opened term verification rejects empty and inverted term ranges before wri
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
 
-    fixture.plan.terms[0].range = .{ .start = 1, .end = 1 };
+    fixture.terms[0].range = .{ .start = 1, .end = 1 };
     try std.testing.expectError(
         error.InvalidRange,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &fixture.view(),
             fixture.source(),
             fixture.expected,
             &output.writer,
         ),
     );
-    fixture.plan.terms[0].range = .{ .start = 2, .end = 1 };
+    fixture.terms[0].range = .{ .start = 2, .end = 1 };
     try std.testing.expectError(
         error.InvalidRange,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &fixture.view(),
             fixture.source(),
             fixture.expected,
             &output.writer,
@@ -2663,14 +2718,15 @@ test "opened term verification rejects plan output ranges before writing" {
     const allocator = std.testing.allocator;
     var fixture = try OpenedTerm.init(allocator, &.{"abcdef"});
     defer fixture.deinit(allocator);
-    fixture.plan.output_length = 2;
+    var plan = fixture.view();
+    plan.output_length = 2;
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
     try std.testing.expectError(
         error.UnsupportedRange,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &plan,
             fixture.source(),
             fixture.expected,
             &output.writer,
@@ -2686,7 +2742,8 @@ test "opened term verification rejects plan file hashes before writing" {
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
 
-    fixture.plan.file_hash = try hashing.file(
+    var plan = fixture.view();
+    plan.file_hash = try hashing.file(
         allocator,
         &.{.{ .hash = hashing.data("abcdef"), .size = 6 }},
     );
@@ -2694,18 +2751,18 @@ test "opened term verification rejects plan file hashes before writing" {
         error.UnsupportedFileHash,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &plan,
             fixture.source(),
             fixture.expected,
             &output.writer,
         ),
     );
-    fixture.plan.file_hash = hashing.data("wrong file");
+    plan.file_hash = hashing.data("wrong file");
     try std.testing.expectError(
         error.UnsupportedFileHash,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &plan,
             fixture.source(),
             fixture.expected,
             &output.writer,
@@ -2728,7 +2785,7 @@ test "opened term verification rejects a chunk count the term does not select" {
         error.SizeMismatch,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &fixture.view(),
             fixture.source(),
             &split,
             &output.writer,
@@ -2749,7 +2806,7 @@ test "opened term verification rejects expected sizes that disagree with the ter
         error.SizeMismatch,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &fixture.view(),
             fixture.source(),
             &short,
             &output.writer,
@@ -2760,7 +2817,7 @@ test "opened term verification rejects expected sizes that disagree with the ter
         error.InvalidChunkSize,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &fixture.view(),
             fixture.source(),
             &empty,
             &output.writer,
@@ -2780,7 +2837,7 @@ test "opened term verification rejects a same-size chunk with the wrong hash" {
         error.HashMismatch,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &fixture.view(),
             fixture.source(),
             &wrong,
             &output.writer,
@@ -2802,7 +2859,7 @@ test "verified decoding rejects chunk splits the encoded records do not use" {
         error.SizeMismatch,
         decodeOpenedTermVerified(
             allocator,
-            &fixture.plan,
+            &fixture.view(),
             fixture.source(),
             fixture.expected,
             &output.writer,
@@ -2823,7 +2880,7 @@ test "verified decoding rejects chunk splits the encoded records do not use" {
     var context = Context{ .bytes = fixture.object.bytes };
     try std.testing.expectError(
         error.SizeMismatch,
-        consumeVerified(allocator, &fixture.plan, .{
+        consumeVerified(allocator, &fixture.view(), .{
             .context = &context,
             .open_fn = Context.open,
             .close_fn = Context.close,
@@ -2866,7 +2923,7 @@ test "opened term verification streams one-byte reads and repeated writes" {
     defer output.deinit();
     const count = try decodeOpenedTermVerified(
         allocator,
-        &fixture.plan,
+        &fixture.view(),
         &context.reader,
         fixture.expected,
         &output.writer,
@@ -2903,12 +2960,12 @@ test "verified consumption rejects expected chunks the plan does not select" {
     defer output.deinit();
     try std.testing.expectError(
         error.SizeMismatch,
-        consumeVerified(allocator, &fixture.plan, opener, &split, &output.writer),
+        consumeVerified(allocator, &fixture.view(), opener, &split, &output.writer),
     );
     const short = [_]ExpectedChunk{.{ .hash = hashing.data("abcde"), .size = 5 }};
     try std.testing.expectError(
         error.SizeMismatch,
-        consumeVerified(allocator, &fixture.plan, opener, &short, &output.writer),
+        consumeVerified(allocator, &fixture.view(), opener, &short, &output.writer),
     );
     try std.testing.expectEqual(@as(usize, 0), context.opens);
     try std.testing.expectEqual(@as(usize, 0), output.written().len);

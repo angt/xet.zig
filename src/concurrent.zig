@@ -829,33 +829,38 @@ fn consumePass(
 ) !u64 {
     if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
     if (opts.local) |local| if (local.offsets.len != plan.terms.len) return error.InvalidOptions;
-    var locator = recon.Locator.init(allocator, plan.locations);
-    defer locator.deinit();
-    const wanted = try plan.indexedLength(&locator);
+    var read = try recon.Prepared.init(allocator, plan);
+    defer read.deinit();
+    return consumePrepared(&read, io, opener, sink, opts, repeatable);
+}
+
+pub fn consumePrepared(
+    read: *recon.Prepared,
+    io: std.Io,
+    opener: stream.Opener,
+    sink: *std.Io.Writer,
+    opts: ConsumeOptions,
+    repeatable: bool,
+) !u64 {
+    const plan = &read.plan;
+    const locator = &read.locator;
+    const allocator = locator.allocator;
+    const wanted = read.length;
     const limit = if (opts.budget) |b| @min(opts.prefetch_bytes, b.staging_bytes) else opts.prefetch_bytes;
     if (repeatable and limit != 0 and opts.window > 1 and opts.strategy == null and plan.terms.len > 1) positional: {
         const out = fileWriter(sink) orelse break :positional;
         const slots = @min(opts.window, limit / frame_buffer_size);
         if (opts.local == null and !preferPositional(plan.terms, slots)) break :positional;
-        if (try writeIndependent(&locator, wanted, io, plan, opener, out, opts)) |n| return n;
+        if (try writeIndependent(locator, wanted, io, plan, opener, out, opts)) |n| return n;
     }
 
     if (wanted == 0 or (repeatable and opts.local == null and plan.terms.len == 1 and
         (plan.file_hash == null or opts.strategy != null or wanted < verify.parallel_threshold)))
-        return recon.consumeRecording(&locator, wanted, plan, opener, sink, opts.strategy, opts.chunks, opts.progress);
-    const end = plan.offset_into_first_range + wanted;
-    var needed: usize = 0;
-    var total: u64 = 0;
-    while (needed < plan.terms.len and total < end) {
-        total += plan.terms[needed].unpacked_length;
-        needed += 1;
-    }
-    var first: usize = 0;
-    var skip = plan.offset_into_first_range;
-    if (repeatable and skip != 0) {
-        while (skip >= plan.terms[first].unpacked_length) : (first += 1)
-            skip -= plan.terms[first].unpacked_length;
-    }
+        return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
+    const bounds = read.bounds(repeatable);
+    const first = bounds.first;
+    const needed = bounds.end;
+    const skip = bounds.skip;
     const width = if (opts.local != null) @min(opts.window, 4) else opts.window;
     var serial = opts.local == null and (limit == 0 or width == 1 or (repeatable and plan.terms.len == 1));
     const cpu = opts.compute orelse Compute{ .io = io };
@@ -869,12 +874,12 @@ fn consumePass(
     for (plan.terms[first..needed], first..) |term, i| {
         const location = try locator.select(term) orelse return error.MissingLocation;
         const byte_range = location.byte_range orelse
-            return recon.consumeRecording(&locator, wanted, plan, opener, sink, opts.strategy, opts.chunks, opts.progress);
+            return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
         if (term.unpacked_length > opts.max_term_size or
             term.range.end - term.range.start > constants.max_xorb_chunks) hash_terms = false;
         const size = try stream.rangeLength(byte_range);
         if (size > opts.max_term_size)
-            return recon.consumeRecording(&locator, wanted, plan, opener, sink, opts.strategy, opts.chunks, opts.progress);
+            return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
         // Encoded ranges need a full buffer unless we stream them in order.
         if (!hash_terms and size > limit) serial = true;
         largest = @max(largest, term.unpacked_length);
@@ -906,13 +911,10 @@ fn consumePass(
             const scratch = allocator.alloc(u8, bytes) catch null;
             if (scratch) |buffer| {
                 defer allocator.free(buffer);
-                return streamFile(allocator, plan, &locator, cpu, buffer, opener.verified(), sink, opts);
+                return streamFile(allocator, plan, locator, cpu, buffer, opener.verified(), sink, opts);
             }
         }
-        var selected = plan.*;
-        selected.terms = plan.terms[first..needed];
-        selected.offset_into_first_range = skip;
-        return recon.consumeRecording(&locator, wanted, &selected, opener, sink, opts.strategy, opts.chunks, opts.progress);
+        return recon.consumeRecording(read, bounds, opener, sink, opts.strategy, opts.chunks, opts.progress);
     }
     if (serial) hash_terms = false;
 
@@ -992,7 +994,7 @@ fn consumePass(
             }
             // We can still switch to the serial decoder before the first request.
             if (!room and submitted == 0 and opts.local == null and reuse.ranges.len == 0)
-                return recon.consumeRecording(&locator, wanted, plan, opener, sink, opts.strategy, opts.chunks, opts.progress);
+                return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
             task.bytes = if (room) bytes else 0;
             if (task.direct) {
                 task.data = dest[0..term.unpacked_length];
@@ -1416,8 +1418,7 @@ fn checkPrefetch(window: usize, ordered: bool) !void {
         .url = "memory://object",
         .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
     }};
-    var plan = try recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = &terms, .locations = &locations };
     var test_fetch = TestFetch{ .bytes = object.bytes, .ordered = ordered };
     defer test_fetch.output.deinit(allocator);
     const count = try consume(allocator, std.testing.io, &plan, .{
@@ -1460,8 +1461,7 @@ test "default concurrent reads cover normal xorb sizes without empty writes" {
         .url = "memory://object",
         .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
     }};
-    var plan = try recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = &terms, .locations = &locations };
     plan.output_length = 1;
     const Counting = struct {
         empty: usize = 0,
@@ -1620,8 +1620,7 @@ test "download failures cancel outstanding reads before freeing tasks" {
     }};
 
     for ([_]TestFetch.Failure{ .fetch, .decode, .sink }) |failure| {
-        var plan = try recon.Plan.init(allocator, &terms, &locations);
-        defer plan.deinit(allocator);
+        var plan = recon.Plan{ .terms = &terms, .locations = &locations };
         var test_fetch = TestFetch{ .bytes = object.bytes, .failure = failure };
         defer test_fetch.output.deinit(allocator);
         const expected = switch (failure) {
@@ -1670,8 +1669,7 @@ test "whole-file identity rejects corruption without changing the consume API" {
         .url = "memory://verified",
         .byte_range = .{ .start = 0, .end = @intCast(object.body_length - 1) },
     }};
-    var plan = try recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = &terms, .locations = &locations };
     const canonical = try @import("chunker.zig").chunkBuffer(allocator, "alphabeta!");
     defer allocator.free(canonical);
     const nodes = try allocator.alloc(hashing.Node, canonical.len);
@@ -1758,8 +1756,7 @@ test "concurrent fallbacks keep the caller chunk strategy for whole-file verific
         },
     };
     for (cases) |case| {
-        var plan = try recon.Plan.init(allocator, &terms, &[_]recon.Location{case.location});
-        defer plan.deinit(allocator);
+        var plan = recon.Plan{ .terms = &terms, .locations = &[_]recon.Location{case.location} };
         plan.file_hash = expected;
         var test_fetch = TestFetch{ .bytes = object.bytes };
         defer test_fetch.output.deinit(allocator);
@@ -1821,8 +1818,7 @@ test "concurrent prefetch verifies with the caller chunk strategy" {
         .hash = chunk.hash,
         .size = chunk.data.len,
     };
-    var plan = try recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = &terms, .locations = &locations };
     plan.file_hash = try hashing.file(allocator, nodes);
     var test_fetch = TestFetch{ .bytes = object.bytes };
     defer test_fetch.output.deinit(allocator);
@@ -1900,8 +1896,7 @@ test "concurrent prefetch decodes through the better location listed last" {
         .url = "memory://better",
         .byte_range = .{ .start = packed_start, .end = packed_end },
     };
-    var plan = try recon.Plan.init(allocator, terms, locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = terms, .locations = locations };
     var context = RangeFetch{
         .bytes = object.bytes,
         .start = packed_start,
@@ -1959,8 +1954,7 @@ test "concurrent prefetch decodes cycled ranges through their own location" {
             .byte_range = .{ .start = start, .end = start + 8 },
         };
     }
-    var plan = try recon.Plan.init(allocator, terms, locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = terms, .locations = locations };
 
     const CycledFetch = struct {
         bytes: []const u8,
@@ -2109,8 +2103,7 @@ test "range reads never prefetch terms beyond the requested output" {
         termLocation(object.hash, 0),
         termLocation(object.hash, 1),
     };
-    var plan = try recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = &terms, .locations = &locations };
     plan.output_length = 1;
     var source = GateFetch{ .bytes = object.bytes, .fail_index = 1 };
     defer source.output.deinit(allocator);
@@ -2149,8 +2142,7 @@ test "ordered prefetch accounts for skipped bytes and unequal ranges" {
         .{ .offset = 2, .length = 2, .expected = "CD" },
     };
     for (cases) |case| {
-        var plan = try recon.Plan.init(allocator, &terms, &locations);
-        defer plan.deinit(allocator);
+        var plan = recon.Plan{ .terms = &terms, .locations = &locations };
         plan.offset_into_first_range = case.offset;
         plan.output_length = case.length;
         var source = GateFetch{ .bytes = object.bytes };
@@ -2206,8 +2198,7 @@ test "prefetch reports a fetch error only when its term reaches file order" {
         termLocation(object.hash, 0),
         termLocation(object.hash, 1),
     };
-    var plan = try recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = &terms, .locations = &locations };
     var source = GateFetch{ .bytes = object.bytes, .fail_index = 1, .gate = true };
     defer source.output.deinit(allocator);
     try std.testing.expectError(error.InjectedFailure, consume(allocator, std.testing.io, &plan, .{
@@ -2237,8 +2228,7 @@ test "validated empty ranges write nothing without opening a source" {
         .{ .offset = 0, .length = 0 },
     };
     for (cases) |case| {
-        var plan = try recon.Plan.init(allocator, &terms, &locations);
-        defer plan.deinit(allocator);
+        var plan = recon.Plan{ .terms = &terms, .locations = &locations };
         plan.offset_into_first_range = case.offset;
         plan.output_length = case.length;
         var source = GateFetch{ .bytes = object.bytes };
@@ -2259,8 +2249,7 @@ test "validated empty ranges write nothing without opening a source" {
 
 test "whole empty files still verify their file hash" {
     const allocator = std.testing.allocator;
-    var plan = try recon.Plan.init(allocator, &.{}, &.{});
-    defer plan.deinit(allocator);
+    var plan = recon.Plan{ .terms = &.{}, .locations = &.{} };
     plan.file_hash = hashing.zero;
     var source = GateFetch{ .bytes = "" };
     defer source.output.deinit(allocator);

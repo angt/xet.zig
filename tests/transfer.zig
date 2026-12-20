@@ -2196,8 +2196,7 @@ test "download cursor narrows the term before selecting a transport location" {
             .byte_range = .{ .start = 10, .end = 19 },
         },
     };
-    var plan = try xet.recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = xet.recon.Plan{ .terms = &terms, .locations = &locations };
     const expected = [_]xet.recon.ExpectedChunk{
         .{ .hash = xet.hash.data("aa"), .size = 2 },
         .{ .hash = xet.hash.data("bb"), .size = 2 },
@@ -2272,8 +2271,7 @@ test "download cursor picks a packed range over a whole-object fallback" {
         .{ whole, bounded },
     };
     for (orders) |locations| {
-        var plan = try xet.recon.Plan.init(allocator, &terms, &locations);
-        defer plan.deinit(allocator);
+        var plan = xet.recon.Plan{ .terms = &terms, .locations = &locations };
         const expected = [_]xet.recon.ExpectedChunk{
             .{ .hash = xet.hash.data("aa"), .size = 2 },
             .{ .hash = xet.hash.data("bb"), .size = 2 },
@@ -2337,8 +2335,7 @@ test "download cursor tracks the term as it advances through later terms" {
         .url = "memory://object",
         .byte_range = .{ .start = 0, .end = @intCast(object.bytes.len - 1) },
     }};
-    var plan = try xet.recon.Plan.init(allocator, &terms, &locations);
-    defer plan.deinit(allocator);
+    var plan = xet.recon.Plan{ .terms = &terms, .locations = &locations };
     const expected = [_]xet.recon.ExpectedChunk{
         .{ .hash = xet.hash.data("aa"), .size = 2 },
         .{ .hash = xet.hash.data("bb"), .size = 2 },
@@ -2580,7 +2577,7 @@ test "cursor deinit after a failed first probe releases nothing" {
 
 /// One term of two one-byte chunks with a whole-object location
 const TwoChunkPlan = struct {
-    plan: xet.recon.Plan,
+    owned: xet.recon.OwnedPlan,
     chunks: [2]xet.recon.ExpectedChunk,
 
     fn init(allocator: std.mem.Allocator) !TwoChunkPlan {
@@ -2599,7 +2596,7 @@ const TwoChunkPlan = struct {
         var mirror = location;
         mirror.url = "memory://mirror";
         return .{
-            .plan = try xet.recon.Plan.init(allocator, &terms, &.{ location, mirror }),
+            .owned = try (xet.recon.Plan{ .terms = &terms, .locations = &.{ location, mirror } }).dupe(allocator),
             .chunks = .{
                 .{ .hash = xet.hash.data("a"), .size = 1 },
                 .{ .hash = xet.hash.data("b"), .size = 1 },
@@ -2608,7 +2605,7 @@ const TwoChunkPlan = struct {
     }
 
     fn deinit(self: *TwoChunkPlan, allocator: std.mem.Allocator) void {
-        self.plan.deinit(allocator);
+        self.owned.deinit(allocator);
     }
 };
 
@@ -2621,12 +2618,12 @@ test "cursor deinit releases a pending match when the locator allocation fails" 
     defer tracker.deinit();
     var cursor = try xet.delta.Cursor.init(
         tracker.allocator(),
-        &fixture.plan,
+        &fixture.owned.plan,
         &fixture.chunks,
         base.base(),
     );
     // Cache the full term so the partial fetch needs a second lookup.
-    _ = try cursor.locator.select(fixture.plan.terms[0]);
+    _ = try cursor.locator.select(fixture.owned.plan.terms[0]);
     try std.testing.expectError(error.OutOfMemory, cursor.next());
     try std.testing.expectEqual(@as(usize, 1), base.created);
     try std.testing.expectEqual(@as(usize, 1), base.releases);
@@ -2644,12 +2641,12 @@ test "cursor retries after a locator allocation failure and releases each handle
     defer tracker.deinit();
     var cursor = try xet.delta.Cursor.init(
         tracker.allocator(),
-        &fixture.plan,
+        &fixture.owned.plan,
         &fixture.chunks,
         base.base(),
     );
     // Cache the full term so the partial fetch needs a second lookup.
-    _ = try cursor.locator.select(fixture.plan.terms[0]);
+    _ = try cursor.locator.select(fixture.owned.plan.terms[0]);
     try std.testing.expectError(error.OutOfMemory, cursor.next());
     try std.testing.expectEqual(@as(usize, 1), base.created);
     try std.testing.expectEqual(@as(usize, 1), base.releases);

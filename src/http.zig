@@ -276,20 +276,21 @@ pub const Client = struct {
         }
         const io = self.http_client.io;
         const start = if (opts.window > 8 and opts.range == null) std.Io.Timestamp.now(io, .awake) else null;
-        var plan = try self.getPlan(id, opts.range);
-        defer plan.deinit(self.allocator);
+        var read: recon.Prepared = undefined;
+        var owned = try self.fetchPlan(id, opts.range, .download, &read);
+        defer owned.deinit(self.allocator);
+        defer read.deinit();
+        const plan = &owned.plan;
         var effective = opts;
         const extra = if (spare) |b| b.borrow(plan.terms.len, &effective) else 0;
         defer if (spare) |b| b.release(extra);
         if (opts.base) |base| reuse: {
-            var size: u64 = 0;
-            for (plan.terms) |term| size +|= term.unpacked_length;
-            const mark = try Checkpoint.save(sink, size) orelse break :reuse;
-            const offsets = try self.reusable(base.id, &plan) orelse break :reuse;
+            const mark = try Checkpoint.save(sink, read.length) orelse break :reuse;
+            const offsets = try self.reusable(base.id, plan) orelse break :reuse;
             defer self.allocator.free(offsets);
             const count = if (opts.chunks) |list| list.items.len else 0;
             const local: concurrent.Local = .{ .file = base.file, .offsets = offsets };
-            return self.downloadPlan(&plan, sink, effective, local) catch |err| switch (err) {
+            return self.downloadPlan(&read, sink, effective, local) catch |err| switch (err) {
                 error.HashMismatch, error.InvalidBase => {
                     try mark.restore(sink);
                     if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
@@ -301,14 +302,14 @@ pub const Client = struct {
         if (start) |t| {
             if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
         }
-        return self.downloadPlan(&plan, sink, effective, null);
+        return self.downloadPlan(&read, sink, effective, null);
     }
 
     fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
         if (hashing.eql(id, plan.file_hash.?)) return recon.reuseOffsets(self.allocator, plan.terms, plan.terms);
         var old = try self.previousPlan(id) orelse return null;
         defer old.deinit(self.allocator);
-        return recon.reuseOffsets(self.allocator, old.terms, plan.terms);
+        return recon.reuseOffsets(self.allocator, old.plan.terms, plan.terms);
     }
 
     /// Borrows decoded data, fetching missing runs as needed. Release the result after
@@ -326,11 +327,13 @@ pub const Client = struct {
             }
         }
         if (opts.base != null) return null;
-        var plan = try self.getPlan(id, opts.range);
-        defer plan.deinit(self.allocator);
-        const read = try cache.borrowPlan(self.allocator, &plan, self.opener(), opts.cacheOptions(self)) orelse return null;
-        metrics.download(self.stats, read.len, read.reused, read.verified);
-        return read;
+        var read: recon.Prepared = undefined;
+        var owned = try self.fetchPlan(id, opts.range, .download, &read);
+        defer owned.deinit(self.allocator);
+        defer read.deinit();
+        const hit = try cache.borrowPrepared(&read, self.opener(), opts.cacheOptions(self)) orelse return null;
+        metrics.download(self.stats, hit.len, hit.reused, hit.verified);
+        return hit;
     }
 
     /// A byte offset and a caller-owned destination for one file.
@@ -493,16 +496,16 @@ pub const Client = struct {
 
     fn downloadPlan(
         self: *Client,
-        plan: *const recon.Plan,
+        read: *recon.Prepared,
         sink: *std.Io.Writer,
         opts: DownloadOptions,
         local: ?concurrent.Local,
     ) !u64 {
         if (self.cache) |cache| {
             if (local == null and opts.strategy == null) {
-                if (try cache.borrowPlan(self.allocator, plan, self.opener(), opts.cacheOptions(self))) |result| {
-                    var read = result;
-                    const n = try read.write(sink);
+                if (try cache.borrowPrepared(read, self.opener(), opts.cacheOptions(self))) |result| {
+                    var hit = result;
+                    const n = try hit.write(sink);
                     metrics.download(self.stats, n, result.reused, result.verified);
                     return n;
                 }
@@ -510,8 +513,8 @@ pub const Client = struct {
         }
         var progress: metrics.Progress = .{ .stats = self.stats };
         errdefer progress.rollback();
-        const opener_ = if (plan.file_hash != null) self.opener().verified() else self.opener();
-        const n = try concurrent.consumeFile(self.allocator, self.http_client.io, plan, opener_, sink, .{
+        const opener_ = if (read.plan.file_hash != null) self.opener().verified() else self.opener();
+        const n = try concurrent.consumePrepared(read, self.http_client.io, opener_, sink, .{
             .window = self.requestLimit(opts.window),
             .progress = if (self.stats != null) &progress else null,
             .compute = self.compute(),
@@ -521,8 +524,8 @@ pub const Client = struct {
             .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
             .strategy = opts.strategy,
             .chunks = opts.chunks,
-        });
-        progress.finish(n, plan.file_hash != null);
+        }, true);
+        progress.finish(n, read.plan.file_hash != null);
         return n;
     }
 
@@ -699,19 +702,19 @@ pub const Client = struct {
         return readResponse(self.allocator, &res, if (binary) 64 * 1024 else 32 * 1024 * 1024);
     }
 
-    /// Fetches an owned plan. Release it with `plan.deinit(client.allocator)`.
+    /// Fetches an owned plan. Use `owned.plan` until `owned.deinit(client.allocator)`.
     /// A whole-file plan stores the expected ID for verification during decoding.
     /// Fetching metadata alone does not verify the file.
     pub fn getPlan(
         self: *Client,
         file_hash: hashing.Hash,
         range: ?recon.ByteRange,
-    ) !recon.Plan {
-        return self.fetchPlan(file_hash, range, .download);
+    ) !recon.OwnedPlan {
+        return self.fetchPlan(file_hash, range, .download, null);
     }
 
-    fn previousPlan(self: *Client, id: hashing.Hash) !?recon.Plan {
-        return self.fetchPlan(id, null, .reuse) catch |err| switch (err) {
+    fn previousPlan(self: *Client, id: hashing.Hash) !?recon.OwnedPlan {
+        return self.fetchPlan(id, null, .reuse, null) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled, error.SystemResources => return err,
             else => null,
         };
@@ -722,7 +725,8 @@ pub const Client = struct {
         file_hash: hashing.Hash,
         range: ?recon.ByteRange,
         comptime purpose: enum { download, reuse },
-    ) !recon.Plan {
+        read: ?*recon.Prepared,
+    ) !recon.OwnedPlan {
         var retry: Transport.Retry = if (purpose == .reuse) .none else .{};
         const hex = hashing.toHex(file_hash);
         const known = self.recon_version.load(.monotonic);
@@ -740,13 +744,16 @@ pub const Client = struct {
                 return err;
             };
             defer self.allocator.free(body);
-            var plan = if (purpose == .reuse)
-                try parsePlan(self.allocator, body, null, .terms)
+            var owned = if (purpose == .reuse)
+                try parsePlan(self.allocator, body, null, .terms, null)
             else if (version == 2)
-                try parsePlan(self.allocator, body, range, .v2)
+                try parsePlan(self.allocator, body, range, .v2, read)
             else
-                try parsePlan(self.allocator, body, range, .v1);
-            if (range == null) plan.file_hash = file_hash;
+                try parsePlan(self.allocator, body, range, .v1, read);
+            if (range == null) {
+                owned.plan.file_hash = file_hash;
+                if (read) |r| r.plan.file_hash = file_hash;
+            }
             if (version != known) {
                 if (version == 2) {
                     self.recon_version.store(2, .monotonic);
@@ -754,7 +761,7 @@ pub const Client = struct {
                     _ = self.recon_version.cmpxchgStrong(known, 1, .monotonic, .monotonic);
                 }
             }
-            return plan;
+            return owned;
         }
     }
 
@@ -987,7 +994,14 @@ pub const DownloadBatch = struct {
     const File = struct {
         out: Client.Output,
         plan: recon.Plan,
-        loc: ?recon.Location,
+        loc: ?*const recon.Location,
+        length: u64,
+
+        fn download(f: *const File, client: *Client, sink: *std.Io.Writer, opts: Client.DownloadOptions) !u64 {
+            var read = recon.Prepared{ .plan = f.plan, .locator = .init(client.allocator, f.plan.locations), .length = f.length };
+            defer read.deinit();
+            return client.downloadPlan(&read, sink, opts, null);
+        }
 
         fn less(_: void, a: File, b: File) bool {
             const left = a.loc orelse return b.loc == null and
@@ -1124,14 +1138,14 @@ pub const DownloadBatch = struct {
             const hex = hashing.toHex(out.id);
             const values = response.files.map.get(&hex) orelse return error.NotFound;
             const terms = try parseTerms(allocator, values);
+            const plan: recon.Plan = .{ .terms = terms, .locations = locations, .file_hash = out.id };
+            const loc = if (terms.len == 1) try locator.select(terms[0]) else null;
             f.* = .{
                 .out = out,
-                .plan = .{ .terms = terms, .locations = locations, .file_hash = out.id },
-                .loc = if (terms.len == 1) recon.findLocation(locations, terms[0]) else null,
+                .plan = plan,
+                .loc = if (loc != null and loc.?.byte_range != null) loc else null,
+                .length = if (loc != null) terms[0].unpacked_length else try plan.indexedLength(&locator),
             };
-            if (f.loc) |loc| {
-                if (loc.byte_range == null) f.loc = null;
-            } else _ = try f.plan.indexedLength(&locator);
         }
         if (spare.ordered) return readFiles(client, files, spare);
         std.mem.sort(File, files, {}, File.less);
@@ -1190,15 +1204,13 @@ pub const DownloadBatch = struct {
             var end = i + 1;
             while (end < files.len and hashing.eql(f.out.id, files[end].out.id)) end += 1;
             if (end > i + 1) {
-                var length: u64 = 0;
-                for (plan.terms) |term| length += term.unpacked_length;
-                if (length <= max_bytes) {
-                    try writeCopies(client, files[i..end], @intCast(length), null, opts.window);
+                if (f.length <= max_bytes) {
+                    try writeCopies(client, files[i..end], @intCast(f.length), null, opts.window);
                     i = end;
                     continue;
                 }
             }
-            _ = try client.downloadPlan(plan, f.out.writer, opts, null);
+            _ = try f.download(client, f.out.writer, opts);
             i += 1;
         }
     }
@@ -1226,7 +1238,7 @@ pub const DownloadBatch = struct {
                 .chunks = capture,
             });
         } else {
-            _ = try client.downloadPlan(&first.plan, &sink, .{ .chunks = capture, .window = window }, null);
+            _ = try first.download(client, &sink, .{ .chunks = capture, .window = window });
         }
         for (files, 0..) |f, i| {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
@@ -1247,11 +1259,11 @@ pub const DownloadBatch = struct {
         var count: usize = 1;
         while (count < files.len) : (count += 1) {
             const next = files[count].loc orelse break;
-            if (!sameLocation(first, next) or
+            if (!sameLocation(first.*, next.*) or
                 files[count].plan.terms[0].range.start < files[count - 1].plan.terms[0].range.end) break;
         }
         if (count > 1) {
-            try readShared(client, first, files[0..count]);
+            try readShared(client, first.*, files[0..count]);
             return count;
         }
 
@@ -1270,7 +1282,7 @@ pub const DownloadBatch = struct {
             range.end = bytes.end;
         }
         if (count <= 1) return 0;
-        if (try readJoined(client, first, range, files[0..count])) return count;
+        if (try readJoined(client, first.*, range, files[0..count])) return count;
         return 0;
     }
 
@@ -1408,7 +1420,7 @@ pub const UploadSession = struct {
         context: *anyopaque,
         call: *const fn (*anyopaque) anyerror!void,
     } = null,
-    pending_base: ?recon.Plan = null,
+    pending_base: ?recon.OwnedPlan = null,
     global: GlobalDedup,
     /// Disable before the first file if the caller consumes each result directly.
     retain_results: bool = true,
@@ -1520,8 +1532,7 @@ pub const UploadSession = struct {
         var file: UploadFile = undefined;
         try self.beginFile(&file);
         defer file.deinit();
-        if (input.len != 0) try file.publisher.writeLast(input);
-        return file.finish();
+        return uploading.finishBytes(&file, input);
     }
 
     /// Adds one complete file chunked by the caller, preserving session packing and deduplication.
@@ -1545,39 +1556,36 @@ pub const UploadSession = struct {
         defer file.deinit();
         file.scratch = scratch;
         const n = constants.max_chunk_size;
-        const buf = try self.core.allocator.alloc(u8, 2 * n);
-        defer self.core.allocator.free(buf);
+        const buf = if (scratch.len >= 2 * n) scratch[0 .. 2 * n] else try self.core.allocator.alloc(u8, 2 * n);
+        defer if (scratch.len < 2 * n) self.core.allocator.free(buf);
         const warm = self.core.index.global.coversFile(base);
-        var reader = std.Io.File.Reader.initSize(source, io, if (warm) buf else buf[0..n], size);
-        var chunks = chunker.Chunker.init();
-        defer chunks.deinit(self.core.allocator);
-        const head = reader.interface.peek(reader.interface.buffer.len) catch return reader.err orelse error.UnexpectedEndOfFile;
-        const first = (try chunks.next(self.core.allocator, head, false)).chunk.?;
+        var reader = std.Io.File.Reader.initSize(source, io, &.{}, size);
+        const head = try uploading.readFile(&reader, if (warm) buf else buf[0..n]);
+        var chunks = chunker.Iterator{ .input = head, .compute = null };
+        const first = chunks.nextBorrowed().?;
         if (try file.publisher.opts.dedup_source.?.query(&.{first.node()}) != null) return null;
         var missing = false;
         if (warm) {
             // A prepend can miss the first chunk but hit the very next one.
-            const next = (try chunks.next(self.core.allocator, head[first.data.len..], false)).chunk.?;
+            const next = chunks.nextBorrowed().?;
             if (self.core.index.contains(next.hash)) return null;
             try file.publisher.writeMisses(&.{first});
             try file.publisher.writePrepared(&.{next});
-            reader.interface.toss(first.data.len + next.data.len);
         } else {
             if (try self.basePlan(base)) |value| {
-                var plan = value;
-                errdefer plan.deinit(self.client.allocator);
-                if (try recon.XorbMatches.possible(plan.terms, io, source, size, buf[n..])) {
-                    self.pending_base = plan;
+                var owned = value;
+                errdefer owned.deinit(self.client.allocator);
+                if (try recon.XorbMatches.possible(owned.plan.terms, io, source, size, buf[n..])) {
+                    self.pending_base = owned;
                     return null;
                 }
-                plan.deinit(self.client.allocator);
+                owned.deinit(self.client.allocator);
             } else missing = true;
             // A missing plan also leaves only normal chunk deduplication.
             // The probe already hashed the first chunk.
             try file.publisher.writeMisses(&.{first});
-            reader.interface.toss(first.data.len);
         }
-        return try uploading.finishRewrite(&file, &reader, missing and self.dedup_source == null);
+        return try uploading.finishFile(&file, &reader, chunks.input, missing and self.dedup_source == null);
     }
 
     pub const AddFileOptions = struct {
@@ -1602,9 +1610,7 @@ pub const UploadSession = struct {
         file.scratch = opts.scratch;
         if (opts.data == .none) {
             var reader = std.Io.File.Reader.initSize(source, io, &.{}, opts.size);
-            if (self.opts.strategy == null and try reader.getSize() >= constants.target_xorb_size)
-                return uploading.finishRewrite(&file, &reader, false);
-            return uploading.finishReader(&file, &reader);
+            return uploading.finishFile(&file, &reader, &.{}, false);
         }
 
         const nodes = opts.data.nodes;
@@ -1617,9 +1623,9 @@ pub const UploadSession = struct {
         if (prefix == nodes.len) return file.finish();
         var start = prefix;
         if (try self.basePlan(id)) |value| {
-            var plan = value;
-            defer plan.deinit(self.client.allocator);
-            var matches = try recon.XorbMatches.init(plan.terms, nodes);
+            var owned = value;
+            defer owned.deinit(self.client.allocator);
+            var matches = try recon.XorbMatches.init(owned.plan.terms, nodes);
             if (prefix == 0) matches.source = .{ .io = io, .file = source };
             while (try matches.next(self.core.allocator)) |match| {
                 if (match.end <= start) continue;
@@ -1640,11 +1646,11 @@ pub const UploadSession = struct {
         return file.finish();
     }
 
-    fn basePlan(self: *UploadSession, id: hashing.Hash) !?recon.Plan {
-        if (self.pending_base) |*plan| {
+    fn basePlan(self: *UploadSession, id: hashing.Hash) !?recon.OwnedPlan {
+        if (self.pending_base) |*owned| {
             defer self.pending_base = null;
-            if (hashing.eql(plan.file_hash.?, id)) return plan.*;
-            plan.deinit(self.client.allocator);
+            if (hashing.eql(owned.plan.file_hash.?, id)) return owned.*;
+            owned.deinit(self.client.allocator);
         }
         if (self.core.index.global.coversFile(id)) return null;
         try self.requestSlot();
@@ -2189,12 +2195,15 @@ fn parseTerms(allocator: std.mem.Allocator, terms: []const WireTerm) ![]recon.Te
     return result;
 }
 
-fn parseLocations(allocator: std.mem.Allocator, fetches: anytype) ![]recon.Location {
-    var locations = try std.ArrayList(recon.Location).initCapacity(allocator, fetches.map.count());
-    errdefer {
-        for (locations.items) |loc| allocator.free(loc.url);
-        locations.deinit(allocator);
-    }
+// Locations borrow URLs from the response until a plan is detached.
+fn parseLocations(a: std.mem.Allocator, fetches: anytype) ![]recon.Location {
+    var count: usize = 0;
+    for (fetches.map.values()) |items| for (items) |item| {
+        count += if (@TypeOf(fetches) == Xorbs) item.ranges.len else 1;
+    };
+    const locations = try a.alloc(recon.Location, count);
+    errdefer a.free(locations);
+    var i: usize = 0;
     var iter = fetches.map.iterator();
     while (iter.next()) |entry| {
         const hash = hashing.fromHex(entry.key_ptr.*) catch return error.InvalidResponse;
@@ -2202,20 +2211,15 @@ fn parseLocations(allocator: std.mem.Allocator, fetches: anytype) ![]recon.Locat
             const ranges = if (@TypeOf(fetches) == Xorbs) item.ranges else &[_]WireRange{
                 .{ .chunks = item.range, .bytes = item.url_range },
             };
-            try locations.ensureUnusedCapacity(allocator, ranges.len);
             for (ranges) |r| {
                 const bytes: recon.ByteRange = .{ .start = r.bytes.start.value, .end = r.bytes.end.value };
                 if (bytes.start > bytes.end) return error.InvalidResponse;
-                locations.appendAssumeCapacity(.{
-                    .hash = hash,
-                    .range = try r.chunks.decode(),
-                    .byte_range = bytes,
-                    .url = try allocator.dupe(u8, item.url.value),
-                });
+                locations[i] = .{ .hash = hash, .range = try r.chunks.decode(), .byte_range = bytes, .url = item.url.value };
+                i += 1;
             }
         }
     }
-    return locations.toOwnedSlice(allocator);
+    return locations;
 }
 
 fn parsePlan(
@@ -2223,7 +2227,8 @@ fn parsePlan(
     body: []const u8,
     range: ?recon.ByteRange,
     comptime kind: enum { terms, v1, v2 },
-) !recon.Plan {
+    read: ?*recon.Prepared,
+) !recon.OwnedPlan {
     // Previous files only supply reuse hints. Skip both versions' fetch metadata.
     const Offset = Scalar(u64);
     const Response = switch (kind) {
@@ -2231,26 +2236,37 @@ fn parsePlan(
         .v1 => struct { terms: []const WireTerm, offset_into_first_range: Offset = .{ .value = 0 }, fetch_info: FetchInfo },
         .v2 => struct { terms: []const WireTerm, offset_into_first_range: Offset = .{ .value = 0 }, xorbs: Xorbs },
     };
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    defer arena.deinit();
-    const response = try parseReconstruction(Response, arena.allocator(), body);
-    const offset = response.offset_into_first_range.value;
-    var plan = recon.Plan{ .terms = try parseTerms(allocator, response.terms), .locations = &.{} };
-    errdefer plan.deinit(allocator);
-    if (kind == .terms) {
-        if (offset != 0) return error.UnsupportedRange;
-        return plan;
-    }
-    plan.locations = try parseLocations(allocator, if (kind == .v2) response.xorbs else response.fetch_info);
-    var locator = recon.Locator.init(allocator, plan.locations);
-    defer locator.deinit();
-    const total = try plan.indexedLength(&locator);
+    var owned = recon.OwnedPlan{ .plan = .{ .terms = &.{}, .locations = &.{} } };
+    errdefer owned.deinit(allocator);
+    const plan = &owned.plan;
+    const offset = blk: {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const response = try parseReconstruction(Response, arena.allocator(), body);
+        plan.terms = try parseTerms(allocator, response.terms);
+        if (kind == .terms) {
+            if (response.offset_into_first_range.value != 0) return error.UnsupportedRange;
+            return owned;
+        }
+        const locations = try parseLocations(allocator, if (kind == .v2) response.xorbs else response.fetch_info);
+        plan.locations = locations;
+        owned.urls = try recon.copyUrls(allocator, locations);
+        break :blk response.offset_into_first_range.value;
+    };
+    var prepared = try recon.Prepared.init(allocator, plan);
+    errdefer prepared.deinit();
+    const total = prepared.length;
     if (offset > total) return error.InvalidResponse;
     if (range) |requested| {
         plan.offset_into_first_range = offset;
         plan.output_length = @min(try rangeLength(requested), total - offset);
     } else if (offset != 0) return error.UnsupportedRange;
-    return plan;
+    if (read) |out| {
+        prepared.plan = plan.*;
+        prepared.length = plan.output_length orelse total;
+        out.* = prepared;
+    } else prepared.deinit();
+    return owned;
 }
 
 /// Number of hint files per CAS origin in the caller's private directory.
@@ -2337,6 +2353,36 @@ fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Obj
     try tmp.replace(io);
 }
 
+test "detached grants survive the response and share their URL across ranges" {
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const json =
+                \\{"terms":[{"hash":"1111111111111111111111111111111111111111111111111111111111111111",
+                \\"range":{"start":1,"end":2},"unpacked_length":4}],"offset_into_first_range":1,
+                \\"xorbs":{"1111111111111111111111111111111111111111111111111111111111111111":[
+                \\{"url":"ignored","ranges":[]},{"url":"https:\/\/example.test\/a","ranges":[
+                \\{"chunks":{"start":0,"end":1},"bytes":{"start":0,"end":7}},
+                \\{"chunks":{"start":1,"end":2},"bytes":{"start":8,"end":19}}]}]}}
+            ;
+            var read: recon.Prepared = undefined;
+            var owned = try parsePlan(a, json, .{ .start = 5, .end = 10 }, .v2, &read);
+            defer owned.deinit(a);
+            defer read.deinit();
+            const locations = read.plan.locations;
+            try std.testing.expectEqual(2, locations.len);
+            try std.testing.expectEqualStrings("https://example.test/a", locations[0].url);
+            try std.testing.expect(locations[0].url.ptr == locations[1].url.ptr);
+            try std.testing.expectEqual(3, read.length);
+            var copy = try read.plan.dupe(a);
+            defer copy.deinit(a);
+            try std.testing.expectEqualDeep(read.plan, copy.plan);
+            try std.testing.expect(copy.plan.locations[0].url.ptr != locations[0].url.ptr);
+            try std.testing.expectEqual(owned.urls.len, copy.urls.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
 test "only downloads require a matching location" {
     const a = std.testing.allocator;
     const body =
@@ -2345,12 +2391,12 @@ test "only downloads require a matching location" {
         \\ "fetch_info":{"2222222222222222222222222222222222222222222222222222222222222222":[
         \\   {"url":"https://example.invalid/object","range":{"start":0,"end":1},"url_range":{"start":0,"end":10}}]}}
     ;
-    var previous = try parsePlan(a, body, null, .terms);
+    var previous = try parsePlan(a, body, null, .terms, null);
     defer previous.deinit(a);
-    try std.testing.expectEqual(1, previous.terms.len);
-    try std.testing.expectEqual(@as(hashing.Hash, @splat(0x11)), previous.terms[0].hash);
-    try std.testing.expectEqual(0, previous.locations.len);
-    try std.testing.expectError(error.MissingLocation, parsePlan(a, body, null, .v1));
+    try std.testing.expectEqual(1, previous.plan.terms.len);
+    try std.testing.expectEqual(@as(hashing.Hash, @splat(0x11)), previous.plan.terms[0].hash);
+    try std.testing.expectEqual(0, previous.plan.locations.len);
+    try std.testing.expectError(error.MissingLocation, parsePlan(a, body, null, .v1, null));
 }
 
 test "reuse requires valid terms even when skipping Xorb URLs" {
@@ -2360,8 +2406,8 @@ test "reuse requires valid terms even when skipping Xorb URLs" {
     ;
     inline for (.{ "\"3\"", "3.0", "-1", "4294967296" }) |bad| {
         const body = prefix ++ bad ++ "}]}";
-        try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, body, null, .terms));
-        try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, body, null, .v2));
+        try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, body, null, .terms, null));
+        try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, body, null, .v2, null));
     }
 }
 
@@ -2587,10 +2633,11 @@ test "parse a CAS recon plan strictly" {
         \\ "fetch_info":{"1111111111111111111111111111111111111111111111111111111111111111":[
         \\   {"url":"https://example.invalid/object","range":{"start":0,"end":3},"url_range":{"start":10,"end":99}}]}}
     ;
-    try std.testing.expectError(error.UnsupportedRange, parsePlan(a, body, null, .terms));
-    try std.testing.expectError(error.UnsupportedRange, parsePlan(a, body, null, .v1));
-    var plan = try parsePlan(a, body, .{ .start = 2, .end = 6 }, .v1);
-    defer plan.deinit(a);
+    try std.testing.expectError(error.UnsupportedRange, parsePlan(a, body, null, .terms, null));
+    try std.testing.expectError(error.UnsupportedRange, parsePlan(a, body, null, .v1, null));
+    var result = try parsePlan(a, body, .{ .start = 2, .end = 6 }, .v1, null);
+    defer result.deinit(a);
+    const plan = result.plan;
     try std.testing.expectEqual(@as(u64, 2), plan.offset_into_first_range);
     try std.testing.expectEqual(@as(?u64, 5), plan.output_length);
     try std.testing.expectEqual(@as(u64, 99), plan.locations[0].byte_range.?.end);
@@ -2601,12 +2648,7 @@ test "recon ranges reject inclusive length overflow" {
         .start = 0,
         .end = std.math.maxInt(u64),
     }));
-    try std.testing.expectError(error.InvalidResponse, parsePlan(
-        std.testing.allocator,
-        empty_plan_json,
-        .{ .start = 0, .end = std.math.maxInt(u64) },
-        .v1,
-    ));
+    try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, empty_plan_json, .{ .start = 0, .end = std.math.maxInt(u64) }, .v1, null));
 }
 
 test "a later first chunk locates the unchanged suffix after a miss" {
@@ -2754,12 +2796,12 @@ test "GlobalDedup caches remote misses but retries errors for the same hash" {
 }
 
 test "CAS recon plan rejects missing fields" {
-    try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, "{}", null, .v1));
-    try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, "{}", null, .terms));
+    try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, "{}", null, .v1, null));
+    try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, "{}", null, .terms, null));
 }
 
 test "CAS recon plan rejects malformed JSON" {
-    try std.testing.expectError(error.SyntaxError, parsePlan(std.testing.allocator, "not json", null, .v1));
+    try std.testing.expectError(error.SyntaxError, parsePlan(std.testing.allocator, "not json", null, .v1, null));
 }
 
 test "colliding shard hints use free slots and repeated saves refresh in place" {
@@ -2886,6 +2928,7 @@ test "failed plans return their range slots" {
         .out = .{ .id = hashing.zero, .writer = &writer },
         .plan = .{ .terms = &terms, .locations = &.{}, .file_hash = hashing.zero },
         .loc = null,
+        .length = terms.len,
     };
     try std.testing.expectError(error.MissingLocation, DownloadBatch.readIndependent(&client, &.{file}, &budget));
     try std.testing.expectEqual(3, budget.idle.load(.monotonic));
@@ -2933,6 +2976,7 @@ test "independent reads borrow a worker released after the first group" {
             .out = .{ .id = id, .writer = writer },
             .plan = .{ .terms = term[0..1], .locations = loc[0..1], .file_hash = id },
             .loc = null,
+            .length = term.unpacked_length,
         };
     }
     try DownloadBatch.readIndependent(&client, &files, &spare);
@@ -3222,8 +3266,8 @@ test "confirmed v2 returns a missing file without probing v1" {
     try server.start();
     var client = try Client.init(a, std.testing.io, server.origin, "");
     defer client.deinit();
-    var plan = try client.getPlan(hashing.data("empty"), null);
-    defer plan.deinit(a);
+    var plan_owner = try client.getPlan(hashing.data("empty"), null);
+    defer plan_owner.deinit(a);
     try std.testing.expectError(error.NotFound, client.getPlan(hashing.data("missing"), null));
     try std.testing.expectEqual(2, server.exchanges.items.len);
 }
@@ -3383,8 +3427,8 @@ test "rewrite probing replaces a skipped plan and streams only after both alignm
     // The caller can skip addFile when the scan finds a known file.
     for ([_]hashing.Hash{ hashing.data("skipped"), base }) |id| {
         try std.testing.expect(try session.tryRewrite(file, size - 1, id, &.{}) == null);
-        try std.testing.expectEqual(id, session.pending_base.?.file_hash.?);
-        try std.testing.expectEqual(0, session.pending_base.?.locations.len);
+        try std.testing.expectEqual(id, session.pending_base.?.plan.file_hash.?);
+        try std.testing.expectEqual(0, session.pending_base.?.plan.locations.len);
         try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
     }
     try file.setLength(io, size);

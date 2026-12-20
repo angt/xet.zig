@@ -313,8 +313,9 @@ fn exerciseFileRange(
     try server.start();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
-    var plan = try client.getPlan(xet.hash.data("file"), range);
-    defer plan.deinit(allocator);
+    var plan_owner = try client.getPlan(xet.hash.data("file"), range);
+    defer plan_owner.deinit(allocator);
+    var plan = plan_owner.plan;
     try std.testing.expectEqual(range.start, plan.offset_into_first_range);
     try std.testing.expectEqual(@as(u32, @intCast(object.raw_size)), plan.terms[0].unpacked_length);
     const output = try xet.recon.reconstruct(allocator, &plan, client.opener());
@@ -369,8 +370,9 @@ test "short decoded term fails independently of EOF clipping" {
     try server.start();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
-    var plan = try client.getPlan(xet.hash.data("file"), .{ .start = 0, .end = 1 });
-    defer plan.deinit(allocator);
+    var plan_owner = try client.getPlan(xet.hash.data("file"), .{ .start = 0, .end = 1 });
+    defer plan_owner.deinit(allocator);
+    var plan = plan_owner.plan;
     try std.testing.expectError(error.SizeMismatch, xet.recon.reconstruct(
         allocator,
         &plan,
@@ -384,17 +386,18 @@ fn makeHttpRangePlan(
     allocator: std.mem.Allocator,
     object: *const xet.xorb.Serialized,
     url: []const u8,
-) !xet.recon.Plan {
-    return xet.recon.Plan.init(allocator, &.{.{
+) !xet.recon.OwnedPlan {
+    const plan: xet.recon.Plan = .{ .terms = &.{.{
         .hash = object.hash,
         .unpacked_length = 3,
         .range = .{ .start = 1, .end = 2 },
-    }}, &.{.{
+    }}, .locations = &.{.{
         .hash = object.hash,
         .range = .{ .start = 1, .end = 2 },
         .url = url,
         .byte_range = .{ .start = 11, .end = 21 },
-    }});
+    }} };
+    return plan.dupe(allocator);
 }
 
 const RangeScenario = enum { matching, ignored, wrong, missing };
@@ -430,8 +433,9 @@ fn exerciseHttpRanges(allocator: std.mem.Allocator, io: std.Io, scenario: RangeS
     try server.start();
     const url = try server.objectUrl(allocator);
     defer allocator.free(url);
-    var plan = try makeHttpRangePlan(allocator, &object, url);
-    defer plan.deinit(allocator);
+    var plan_owner = try makeHttpRangePlan(allocator, &object, url);
+    defer plan_owner.deinit(allocator);
+    var plan = plan_owner.plan;
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
     var sink = std.Io.Writer.Allocating.init(allocator);
@@ -538,8 +542,9 @@ test "compressed recon JSON still negotiates gzip" {
     try server.start();
     var client = try xet.Client.init(allocator, std.testing.io, server.origin, "");
     defer client.deinit();
-    var plan = try client.getPlan(xet.hash.data("file"), null);
-    defer plan.deinit(allocator);
+    var plan_owner = try client.getPlan(xet.hash.data("file"), null);
+    defer plan_owner.deinit(allocator);
+    const plan = plan_owner.plan;
     try std.testing.expectEqual(@as(usize, 0), plan.terms.len);
     try server.finish();
     try std.testing.expectEqual(@as(usize, 1), server.exchanges.items.len);
@@ -618,8 +623,9 @@ test "V2 recon splits multi-range descriptors and reconstructs in order" {
     try server.start();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
-    var plan = try client.getPlan(fixture.file_hash, null);
-    defer plan.deinit(allocator);
+    var plan_owner = try client.getPlan(fixture.file_hash, null);
+    defer plan_owner.deinit(allocator);
+    var plan = plan_owner.plan;
     try std.testing.expectEqual(@as(usize, 2), plan.locations.len);
     const output = try xet.recon.reconstruct(allocator, &plan, client.opener());
     defer allocator.free(output);
@@ -647,10 +653,10 @@ test "V1 recon fallback is cached across plans" {
     try server.start();
     var client = try xet.Client.init(allocator, io, server.origin, "");
     defer client.deinit();
-    var first = try client.getPlan(fixture.file_hash, null);
-    defer first.deinit(allocator);
-    var second = try client.getPlan(fixture.file_hash, null);
-    defer second.deinit(allocator);
+    var first_owner = try client.getPlan(fixture.file_hash, null);
+    defer first_owner.deinit(allocator);
+    var second_owner = try client.getPlan(fixture.file_hash, null);
+    defer second_owner.deinit(allocator);
     try server.finish();
     try std.testing.expectEqual(@as(usize, 3), server.exchanges.items.len);
     try std.testing.expect(std.mem.startsWith(
@@ -790,8 +796,9 @@ test "a verified plan accepts an exact 206 slice without Content-Range" {
     try server.start();
     const url = try server.objectUrl(a);
     defer a.free(url);
-    var plan = try makeHttpRangePlan(a, &object, url);
-    defer plan.deinit(a);
+    var plan_owner = try makeHttpRangePlan(a, &object, url);
+    defer plan_owner.deinit(a);
+    var plan = plan_owner.plan;
     var client = try xet.Client.init(a, std.testing.io, server.origin, "");
     defer client.deinit();
     var result: [3]u8 = undefined;
@@ -1730,8 +1737,8 @@ test "HTTP retry recovers an interrupted plan and resumes the original signed ra
     defer client.deinit();
     var stats: xet.Stats = .{};
     client.stats = &stats;
-    var plan = try client.getPlan(xet.hash.data("file"), null);
-    defer plan.deinit(a);
+    var plan_owner = try client.getPlan(xet.hash.data("file"), null);
+    defer plan_owner.deinit(a);
     const op = client.opener();
     const reader = try op.open(.{ .hash = xet.hash.zero, .url = server.origin, .byte_range = .{ .start = 3, .end = 8 } });
     defer op.close(reader);
@@ -1785,8 +1792,8 @@ test "HTTP retry distinguishes interrupted compression from malformed content" {
     defer client.deinit();
     try std.testing.expectError(error.ReadFailed, client.getPlan(xet.hash.zero, null));
     try std.testing.expectError(error.ReadFailed, client.getPlan(xet.hash.zero, null));
-    var plan = try client.getPlan(xet.hash.zero, null);
-    defer plan.deinit(a);
+    var plan_owner = try client.getPlan(xet.hash.zero, null);
+    defer plan_owner.deinit(a);
     try server.finish();
     try std.testing.expectEqual(replies.len, server.exchanges.items.len);
 }

@@ -37,21 +37,30 @@ const Source = struct {
         a.destroy(reader);
     }
 
-    fn plan(s: *Source, first: u32, end: u32, url: []const u8) !xet.recon.Plan {
+    const Piece = struct {
+        terms: [1]xet.recon.Term,
+        locations: [1]xet.recon.Location,
+
+        fn view(p: *const Piece) xet.recon.Plan {
+            return .{ .terms = &p.terms, .locations = &p.locations };
+        }
+    };
+
+    fn piece(s: *Source, first: u32, end: u32, url: []const u8) !Piece {
         var size: u32 = 0;
         for (s.object.nodes[first..end]) |node| size += @intCast(node.size);
         const range: xet.recon.Range = .{ .start = first, .end = end };
         const frames = try xet.xorb.Frames.init(s.object.bytes);
-        return xet.recon.Plan.init(a, &.{.{
+        return .{ .terms = .{.{
             .hash = s.object.hash,
             .range = range,
             .unpacked_length = size,
-        }}, &.{.{
+        }}, .locations = .{.{
             .hash = s.object.hash,
             .range = range,
             .byte_range = try frames.range(first, end),
             .url = url,
-        }});
+        }} };
     }
 };
 
@@ -78,11 +87,11 @@ fn waitFor(counter: anytype, expected: usize) !void {
 test "Xorb cache shares a verified fill with another file and a canceled reader without retaining data" {
     var source = try Source.init();
     defer source.object.deinit(a);
-    var full = try source.plan(0, 3, "first-grant");
-    defer full.deinit(a);
+    const full_data = try source.piece(0, 3, "first-grant");
+    var full = full_data.view();
     full.file_hash = try fileId("aaaBBBBcc");
-    var other = try source.plan(1, 2, "independent-grant");
-    defer other.deinit(a);
+    const other_data = try source.piece(1, 2, "independent-grant");
+    var other = other_data.view();
     other.offset_into_first_range = 1;
     other.output_length = 2;
     var c = try Cache.init(a, io, .{ .retain = false, .max_entries = 1, .max_bytes = 33 });
@@ -113,11 +122,11 @@ test "Xorb cache shares a verified fill with another file and a canceled reader 
 test "Xorb cache pins verified views, evicts idle runs and bypasses oversized transfers" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var full = try s.plan(0, 3, "first");
-    defer full.deinit(a);
+    const full_data = try s.piece(0, 3, "first");
+    var full = full_data.view();
     full.file_hash = try fileId("aaaBBBBcc");
-    var other = try s.plan(2, 3, "second");
-    defer other.deinit(a);
+    var other_data = try s.piece(2, 3, "second");
+    var other = other_data.view();
     var c = try Cache.init(a, io, .{ .max_entries = 1, .max_bytes = 33 });
     defer c.deinit();
     var buf: [9]u8 = undefined;
@@ -125,8 +134,8 @@ test "Xorb cache pins verified views, evicts idle runs and bypasses oversized tr
     try read(&c, &s, &other, buf[0..2]);
     try std.testing.expectEqualStrings("cc", buf[0..2]);
     try std.testing.expectEqual(1, s.opens.load(.monotonic));
-    other.terms[0].hash = xet.hash.data("another object");
-    other.locations[0].hash = other.terms[0].hash;
+    other_data.terms[0].hash = xet.hash.data("another object");
+    other_data.locations[0].hash = other.terms[0].hash;
     {
         var view = (try c.get(full.file_hash.?, .{ .start = 2, .end = 6 })).?;
         defer view.release();
@@ -146,8 +155,8 @@ test "Xorb cache pins verified views, evicts idle runs and bypasses oversized tr
 test "Xorb cache never publishes a failed verification and drops poisoned range data" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var plan = try s.plan(0, 3, "grant");
-    defer plan.deinit(a);
+    const plan_data = try s.piece(0, 3, "grant");
+    var plan = plan_data.view();
     const id = try fileId("aaaBBBBcc");
     var buf: [9]u8 = @splat(0);
     var c = try Cache.init(a, io, .{});
@@ -175,8 +184,8 @@ test "Xorb cache never publishes a failed verification and drops poisoned range 
 test "Xorb cache releases failed reservations and wakes followers on producer cancellation" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var plan = try s.plan(0, 3, "grant");
-    defer plan.deinit(a);
+    const plan_data = try s.piece(0, 3, "grant");
+    var plan = plan_data.view();
     var c = try Cache.init(a, io, .{});
     defer c.deinit();
     s.blocked = true;
@@ -199,8 +208,8 @@ test "Xorb cache releases failed reservations and wakes followers on producer ca
 test "Xorb cache handles allocation failure at every reservation and decode" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var plan = try s.plan(0, 3, "grant");
-    defer plan.deinit(a);
+    const plan_data = try s.piece(0, 3, "grant");
+    var plan = plan_data.view();
     plan.file_hash = try fileId("aaaBBBBcc");
     const Check = struct {
         fn run(alloc: std.mem.Allocator, source: *Source, p: *const xet.recon.Plan) !void {
@@ -216,8 +225,7 @@ test "Xorb cache handles allocation failure at every reservation and decode" {
         }
     };
     try std.testing.checkAllAllocationFailures(a, Check.run, .{ &s, &plan });
-    var repeated = try xet.recon.Plan.init(a, &.{ plan.terms[0], plan.terms[0] }, plan.locations);
-    defer repeated.deinit(a);
+    var repeated = xet.recon.Plan{ .terms = &.{ plan.terms[0], plan.terms[0] }, .locations = plan.locations };
     repeated.file_hash = try fileId("aaaBBBBccaaaBBBBcc");
     try std.testing.checkAllAllocationFailures(a, Check.run, .{ &s, &repeated });
 }
@@ -225,12 +233,10 @@ test "Xorb cache handles allocation failure at every reservation and decode" {
 test "Xorb cache writes verified spans across terms and only fetches the requested prefix" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var first = try s.plan(0, 1, "first");
-    defer first.deinit(a);
-    var last = try s.plan(1, 3, "last");
-    defer last.deinit(a);
-    var plan = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
-    defer plan.deinit(a);
+    const first = try s.piece(0, 1, "first");
+    var last_data = try s.piece(1, 3, "last");
+    var last = last_data.view();
+    var plan = xet.recon.Plan{ .terms = &.{ first.terms[0], last.terms[0] }, .locations = &.{ first.locations[0], last.locations[0] } };
     const id = try fileId("aaaBBBBcc");
     var c = try Cache.init(a, io, .{ .max_entries = 2 });
     defer c.deinit();
@@ -253,8 +259,8 @@ test "Xorb cache writes verified spans across terms and only fetches the request
     try std.testing.expectEqualStrings("aaaBBBBcc", out.buffered());
     var borrow = (try c.get(id, .{ .start = 0, .end = 0 })).?;
     defer borrow.release();
-    last.terms[0].hash = xet.hash.data("replacement");
-    last.locations[0].hash = last.terms[0].hash;
+    last_data.terms[0].hash = xet.hash.data("replacement");
+    last_data.locations[0].hash = last.terms[0].hash;
     try read(&c, &s, &last, buf[0..6]);
     out.end = 0;
     try std.testing.expect(try c.write(id, null, &out) == null);
@@ -264,13 +270,11 @@ test "Xorb cache writes verified spans across terms and only fetches the request
 test "Xorb cache lends repeated spans and shared subranges after verifying each file" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var full = try s.plan(0, 3, "a");
-    defer full.deinit(a);
-    var mid = try s.plan(1, 2, "b");
-    defer mid.deinit(a);
+    const full = try s.piece(0, 3, "a");
+    const mid_data = try s.piece(1, 2, "b");
+    var mid = mid_data.view();
     mid.file_hash = try fileId("BBBB");
-    var repeated = try xet.recon.Plan.init(a, &.{ full.terms[0], mid.terms[0], full.terms[0] }, full.locations);
-    defer repeated.deinit(a);
+    var repeated = xet.recon.Plan{ .terms = &.{ full.terms[0], mid.terms[0], full.terms[0] }, .locations = &full.locations };
     const bytes = "aaaBBBBccBBBBaaaBBBBcc";
     repeated.file_hash = try fileId(bytes);
     var c = try Cache.init(a, io, .{ .max_entries = 3, .max_bytes = 33 });
@@ -302,12 +306,9 @@ test "Xorb cache verifies repeated subranges across frame groups and partial chu
     chunks[33] = tail;
     var s = Source{ .object = try xet.xorb.serialize(a, &chunks, .lz4) };
     defer s.object.deinit(a);
-    var full = try s.plan(0, chunks.len, "full");
-    defer full.deinit(a);
-    var sub = try s.plan(15, 18, "other");
-    defer sub.deinit(a);
-    var plan = try xet.recon.Plan.init(a, &.{ full.terms[0], sub.terms[0], sub.terms[0] }, full.locations);
-    defer plan.deinit(a);
+    const full = try s.piece(0, chunks.len, "full");
+    const sub = try s.piece(15, 18, "other");
+    var plan = xet.recon.Plan{ .terms = &.{ full.terms[0], sub.terms[0], sub.terms[0] }, .locations = &full.locations };
 
     const data = try a.alloc(u8, 39 * size + 3);
     defer a.free(data);
@@ -360,12 +361,9 @@ test "Xorb cache verifies repeated subranges across frame groups and partial chu
 test "Xorb cache borrows a clipped vector, pins every run and releases after writer failure" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var first = try s.plan(0, 1, "first");
-    defer first.deinit(a);
-    var last = try s.plan(1, 3, "last");
-    defer last.deinit(a);
-    var plan = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
-    defer plan.deinit(a);
+    const first = try s.piece(0, 1, "first");
+    const last = try s.piece(1, 3, "last");
+    var plan = xet.recon.Plan{ .terms = &.{ first.terms[0], last.terms[0] }, .locations = &.{ first.locations[0], last.locations[0] } };
     const id = try fileId("aaaBBBBcc");
     plan.file_hash = id;
     var c = try Cache.init(a, io, .{ .max_entries = 2, .retain = false });
@@ -384,8 +382,8 @@ test "Xorb cache borrows a clipped vector, pins every run and releases after wri
     };
     {
         defer sub.release();
-        var other = try s.plan(0, 3, "other");
-        defer other.deinit(a);
+        const other_data = try s.piece(0, 3, "other");
+        const other = other_data.view();
         try std.testing.expect(try c.borrowPlan(a, &other, s.opener(), .{}) == null);
         try std.testing.expectEqual(2, c.stats().entries);
         var tiny: Io.Writer = .fixed(&.{});
@@ -426,12 +424,9 @@ test "Xorb cache borrows a clipped vector, pins every run and releases after wri
 test "Xorb cache unwinds every pin if growing a borrowed vector fails" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var first = try s.plan(0, 1, "first");
-    defer first.deinit(a);
-    var last = try s.plan(1, 3, "last");
-    defer last.deinit(a);
-    var plan = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
-    defer plan.deinit(a);
+    const first = try s.piece(0, 1, "first");
+    const last = try s.piece(1, 3, "last");
+    var plan = xet.recon.Plan{ .terms = &.{ first.terms[0], last.terms[0] }, .locations = &.{ first.locations[0], last.locations[0] } };
     plan.file_hash = try fileId("aaaBBBBcc");
     const Check = struct {
         fn run(alloc: std.mem.Allocator, source: *Source, p: *const xet.recon.Plan) !void {
@@ -450,10 +445,10 @@ test "Xorb cache unwinds every pin if growing a borrowed vector fails" {
 test "Xorb cache borrows a prefix once per ID and rolls back pins on cancellation" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var first = try s.plan(0, 1, "first");
-    defer first.deinit(a);
-    var next = try s.plan(1, 2, "next");
-    defer next.deinit(a);
+    const first_data = try s.piece(0, 1, "first");
+    var first = first_data.view();
+    const next_data = try s.piece(1, 2, "next");
+    var next = next_data.view();
     const id = try fileId("aaa");
     first.file_hash = id;
     next.file_hash = try fileId("BBBB");
@@ -487,12 +482,10 @@ test "Xorb cache borrows a prefix once per ID and rolls back pins on cancellatio
 test "verified offsets survive repeated aliases and eviction" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var first = try s.plan(0, 1, "first");
-    defer first.deinit(a);
+    const first = try s.piece(0, 1, "first");
     const count = 128;
     const terms: [count]xet.recon.Term = @splat(first.terms[0]);
-    var plan = try xet.recon.Plan.init(a, &terms, first.locations);
-    defer plan.deinit(a);
+    var plan = xet.recon.Plan{ .terms = &terms, .locations = &first.locations };
     const expected: [3 * count]u8 = @splat('a');
     const id = try fileId(&expected);
     plan.file_hash = id;
@@ -516,8 +509,8 @@ test "verified offsets survive repeated aliases and eviction" {
         try std.testing.expectEqual(expected.len - 1, hit.len);
         try std.testing.expectEqual(count, hit.buffers().len);
     }
-    var full = try s.plan(0, 3, "full");
-    defer full.deinit(a);
+    const full_data = try s.piece(0, 3, "full");
+    var full = full_data.view();
     full.file_hash = try fileId("aaaBBBBcc");
     try read(&c, &s, &full, buf[0..9]);
     try std.testing.expectEqual(0, c.extra_aliases);
@@ -528,16 +521,13 @@ test "verified offsets survive repeated aliases and eviction" {
 test "a verified whole run and a split layout can share file offsets" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var first = try s.plan(0, 1, "first");
-    defer first.deinit(a);
-    var last = try s.plan(1, 3, "last");
-    defer last.deinit(a);
-    var split = try xet.recon.Plan.init(a, &.{ first.terms[0], last.terms[0] }, &.{ first.locations[0], last.locations[0] });
-    defer split.deinit(a);
+    const first = try s.piece(0, 1, "first");
+    const last = try s.piece(1, 3, "last");
+    var split = xet.recon.Plan{ .terms = &.{ first.terms[0], last.terms[0] }, .locations = &.{ first.locations[0], last.locations[0] } };
     const id = try fileId("aaaBBBBcc");
     split.file_hash = id;
-    var full = try s.plan(0, 3, "full");
-    defer full.deinit(a);
+    const full_data = try s.piece(0, 3, "full");
+    var full = full_data.view();
     full.file_hash = id;
     var c = try Cache.init(a, io, .{ .max_entries = 3 });
     defer c.deinit();
@@ -556,15 +546,15 @@ test "a verified whole run and a split layout can share file offsets" {
 test "packed chunks reuse covering runs and survive collisions and eviction" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var one = try s.plan(1, 2, "chunk");
-    defer one.deinit(a);
-    var whole = try s.plan(0, 3, "whole");
-    defer whole.deinit(a);
+    const one_data = try s.piece(1, 2, "chunk");
+    var one = one_data.view();
+    const whole_data = try s.piece(0, 3, "whole");
+    var whole = whole_data.view();
     whole.file_hash = try fileId("aaaBBBBcc");
-    var other = try s.plan(2, 3, "other");
-    defer other.deinit(a);
-    other.terms[0].hash[31] ^= 1;
-    other.locations[0].hash = other.terms[0].hash;
+    var other_data = try s.piece(2, 3, "other");
+    var other = other_data.view();
+    other_data.terms[0].hash[31] ^= 1;
+    other_data.locations[0].hash = other.terms[0].hash;
     var c = try Cache.init(a, io, .{ .max_entries = 2 });
     defer c.deinit();
 
@@ -611,18 +601,14 @@ test "concurrent single reads and batch releases share pins under eviction press
     var s = try Source.init();
     defer s.object.deinit(a);
     var plans: [3]xet.recon.Plan = undefined;
-    plans[0] = try s.plan(0, 1, "a");
-    defer plans[0].deinit(a);
-    plans[1] = try s.plan(1, 2, "b");
-    defer plans[1].deinit(a);
-    plans[2] = try s.plan(2, 3, "c");
-    defer plans[2].deinit(a);
+    const pieces = [_]Source.Piece{ try s.piece(0, 1, "a"), try s.piece(1, 2, "b"), try s.piece(2, 3, "c") };
+    for (&plans, &pieces) |*plan, *piece| plan.* = piece.view();
     for (&plans, 0..) |*plan, i| plan.file_hash = try fileId(Source.parts[i]);
     var c = try Cache.init(a, io, .{ .max_entries = 2 });
     defer c.deinit();
     try xet.concurrent.runWorkers(a, io, 4, Worker.run, .{ &c, &s, &plans });
-    var last = try s.plan(0, 3, "all");
-    defer last.deinit(a);
+    const last_data = try s.piece(0, 3, "all");
+    var last = last_data.view();
     var buf: [9]u8 = undefined;
     try read(&c, &s, &last, &buf);
     try std.testing.expectEqualStrings("aaaBBBBcc", &buf);
@@ -632,17 +618,13 @@ test "concurrent single reads and batch releases share pins under eviction press
 test "interleaved terms charge each decoded range once and publish verified aliases" {
     var s = try Source.init();
     defer s.object.deinit(a);
-    var left = try s.plan(0, 1, "left");
-    defer left.deinit(a);
-    var right = try s.plan(1, 3, "right");
-    defer right.deinit(a);
-    var tail = try s.plan(2, 3, "tail");
-    defer tail.deinit(a);
+    const left = try s.piece(0, 1, "left");
+    const right = try s.piece(1, 3, "right");
+    const tail = try s.piece(2, 3, "tail");
     const data = "aaaBBBBccaaaccaaaBBBBcc";
-    var plan = try xet.recon.Plan.init(a, &.{
+    var plan = xet.recon.Plan{ .terms = &.{
         left.terms[0], right.terms[0], left.terms[0], tail.terms[0], left.terms[0], right.terms[0],
-    }, &.{ left.locations[0], right.locations[0], tail.locations[0] });
-    defer plan.deinit(a);
+    }, .locations = &.{ left.locations[0], right.locations[0], tail.locations[0] } };
     plan.file_hash = try fileId(data);
     var c = try Cache.init(a, io, .{ .max_entries = 6, .max_bytes = 33 });
     defer c.deinit();

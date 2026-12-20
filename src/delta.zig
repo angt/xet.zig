@@ -95,7 +95,7 @@ pub const Fetch = struct {
     }
 
     /// Returns a borrowed plan valid while the fetch and its target metadata remain
-    /// alive. Do not call `Plan.deinit` on it.
+    /// alive.
     pub fn plan(self: *Fetch) recon.Plan {
         return .{
             .terms = &self.terms,
@@ -149,6 +149,7 @@ pub const Cursor = struct {
     pub const TargetChunk = module.TargetChunk;
     /// What to read for one file and where to read it
     pub const Plan = recon.Plan;
+    pub const OwnedPlan = recon.OwnedPlan;
     /// The size and hash a decoded chunk must have
     pub const ExpectedChunk = recon.ExpectedChunk;
     /// One range of chunks inside one Xorb

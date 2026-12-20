@@ -536,6 +536,17 @@ A custom backend can use `cache.borrowPlan` or `cache.tryConsume` with a
 A null result requests the ordinary streaming path. A successful borrow
 can outlive the plan.
 
+A `Download.File.Plan` borrows its terms, locations and URLs. Keep them
+immutable until the last read finishes. Each reader has its own lookup
+state. Use `plan.dupe(allocator)` for a detached copy or `client.getPlan`
+for an owned HTTP reconstruction.
+
+```zig
+var owned = try client.getPlan(id, null);
+defer owned.deinit(client.allocator);
+const n = try owned.plan.write(allocator, client.opener(), sink);
+```
+
 ## Read an immutable pack
 
 Build a pack from one `xet.Pack.Entry` per distinct file ID. The client

@@ -426,7 +426,7 @@ fn charge(term: recon.Term) usize {
 
 const Part = struct {
     entry: *Entry,
-    location: ?recon.Location = null,
+    location: ?*const recon.Location = null,
     producer: ?*Batch = null,
     repeated: bool = false,
     nodes: []hashing.Node = &.{},
@@ -499,7 +499,7 @@ const Batch = struct {
             const i = b.next.fetchAdd(1, .monotonic);
             if (i >= b.count) return;
             const part = &b.parts[i];
-            const loc = part.location orelse continue;
+            const loc = (part.location orelse continue).*;
             const e = part.entry;
             const term = e.term;
             try e.allocate(a);
@@ -668,33 +668,29 @@ pub fn borrowPlan(
 ) !?Read {
     if (opts.window == 0) return error.InvalidConcurrency;
     if (plan.terms.len == 0 or plan.terms.len > c.options.max_entries) return null;
-    var locator = recon.Locator.init(a, plan.locations);
-    defer locator.deinit();
-    const length = try plan.indexedLength(&locator);
-    if (length == 0) return null;
-    var terms = plan.terms;
+    var read = try recon.Prepared.init(a, plan);
+    defer read.deinit();
+    return c.borrowPrepared(&read, opener, opts);
+}
+
+/// The caller retains the locator if cache admission fails.
+pub fn borrowPrepared(c: *Cache, read: *recon.Prepared, opener: stream.Opener, opts: ReadOptions) !?Read {
+    const plan = &read.plan;
+    const a = read.locator.allocator;
+    const length = read.length;
+    if (length == 0 or plan.terms.len > c.options.max_entries) return null;
+    const bounds = read.bounds(true);
+    var skip = bounds.skip;
+    const terms = plan.terms[bounds.first..bounds.end];
     var budget = c.options.max_bytes;
     var held: recon.RangeSet(recon.Term) = .{};
     var cursor: usize = 0;
-    var skip = plan.offset_into_first_range;
-    while (skip >= terms[0].unpacked_length) {
-        skip -= terms[0].unpacked_length;
-        terms = terms[1..];
-    }
-    var wanted = skip + length;
-    for (terms, 0..) |term, i| {
-        if (!c.fits(term)) return null;
-        if (held.find(&terms[i]) == null) {
-            if (charge(term) > budget) return null;
-            budget -= charge(term);
-            held.put(cursor, &terms[i]);
-            cursor = (cursor + 1) % held.items.len;
-        }
-        if (wanted <= term.unpacked_length) {
-            terms = terms[0 .. i + 1];
-            break;
-        }
-        wanted -= term.unpacked_length;
+    for (terms) |*term| {
+        if (!c.fits(term.*)) return null;
+        if (held.find(term) != null) continue;
+        budget = std.math.sub(usize, budget, charge(term.*)) catch return null;
+        held.put(cursor, term);
+        cursor = (cursor + 1) % held.items.len;
     }
 
     var local: [8]Part = undefined;
@@ -708,7 +704,7 @@ pub fn borrowPlan(
         .parts = parts,
         .compute = if (plan.file_hash != null and opts.window > 1) compute else null,
     };
-    for (parts, terms) |*part, term| part.location = try locator.find(term) orelse return error.MissingLocation;
+    for (parts, terms) |*part, term| part.location = try read.locator.select(term) orelse return error.MissingLocation;
     var outcome: Batch.Outcome = .release;
     defer batch.release(outcome);
     if (!try batch.reserve(terms, plan.file_hash, length)) return null;

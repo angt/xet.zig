@@ -75,8 +75,9 @@ fn seed(out: *Output, tmp: *const std.Io.File.Atomic, bytes: []const u8) !Index 
     if (try reader.readPositionalAll(out.io, stored, 0) != stored.len) return error.IncompleteSeed;
     const split = stored.len - out.counts.shard_bytes;
     if (std.hash.Wyhash.hash(0, stored[0..split]) != checksum) return error.InvalidSeed;
-    var target = try xet.Manifest.fromShard(Temp, stored[split..], file.file_hash);
-    defer target.plan.deinit(Temp);
+    const target = try xet.Manifest.fromShard(Temp, stored[split..], file.file_hash);
+    defer Temp.free(target.plan.terms);
+    defer Temp.free(target.plan.locations);
     errdefer Temp.free(target.chunks);
     if (target.plan.terms.len != 1 or target.plan.terms[0].range.start != 0 or target.chunks.len < 3) return error.InvalidFixture;
     var index: Index = .{
