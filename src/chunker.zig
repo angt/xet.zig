@@ -192,89 +192,89 @@ pub const Chunker = struct {
     }
 
     fn findDefault(self: *Chunker, input: []const u8) ?usize {
-        if (input.len == 0) return null;
-        const previous_len = self.pending.items.len;
-        var index: usize = 0;
-        if (previous_len + 64 < constants.min_chunk_size) {
-            index = @min(
-                constants.min_chunk_size - previous_len - 64 - 1,
-                input.len,
-            );
-        }
-        const read_end = @min(input.len, constants.max_chunk_size - previous_len);
-        const minimum_end = constants.min_chunk_size -| previous_len;
-        var hash = self.hash;
+        const previous = self.pending.items.len;
+        const room = constants.max_chunk_size - previous;
+        const bytes = input[0..@min(input.len, room)];
 
-        const warmup_end = @min(read_end, minimum_end -| 1);
-        while (index < warmup_end) : (index += 1) {
-            hash = hash +% hash +% constants.gear_table[input[index]];
-        }
-        if (read_end - index >= 64) {
-            const b = input[index];
-            if (hash == 0 -% constants.gear_table[b] and hash & constants.gear_mask != 0) {
-                const repeated: @Vector(32, u8) = @splat(b);
-                while (read_end - index >= 32) : (index += 32) {
-                    const v: @Vector(32, u8) = input[index..][0..32].*;
-                    if (!@reduce(.And, v == repeated)) break;
-                }
-            }
-        }
-        while (read_end - index >= 4) : (index += 4) {
-            inline for (0..4) |lane| {
-                hash = hash +% hash +% constants.gear_table[input[index + lane]];
-                if (hash & constants.gear_mask == 0) return index + lane + 1;
-            }
-        }
-        while (index < read_end) : (index += 1) {
-            hash = hash +% hash +% constants.gear_table[input[index]];
-            if ((hash & constants.gear_mask) == 0) {
-                return index + 1;
-            }
-        }
-        self.hash = hash;
-        if (read_end + previous_len >= constants.max_chunk_size) {
-            return constants.max_chunk_size - previous_len;
-        }
-        return null;
+        // Bytes older than 64 shifts cannot affect the first eligible cut.
+        const first = (constants.min_chunk_size - 1) -| previous;
+        const warm = @min(first, bytes.len);
+        const skip = @min(first -| 64, warm);
+        for (bytes[skip..warm]) |b| self.hash = self.hash *% 2 +% constants.gear_table[b];
+        if (nextCut(&self.hash, bytes[warm..])) |n| return warm + n;
+        return if (bytes.len == room) room else null;
     }
 };
 
-/// Returns whether these bytes end at the first canonical chunk boundary.
-pub fn isCompleteChunk(input: []const u8) bool {
-    if (input.len < constants.min_chunk_size or input.len > constants.max_chunk_size) return false;
-    const end = input.len;
-    const mask = constants.gear_mask;
-    if (end != constants.max_chunk_size and gearHash(input[end - 64 .. end]) & mask != 0) return false;
+const lane_size = 384;
 
-    const first = constants.min_chunk_size - 1;
-    const width = (end - 1 - first) / 4;
-    const initial = gearHash(input[first - 64 .. first]);
-    if (initial == 0 -% constants.gear_table[input[first]]) {
-        var current = Chunker.init();
-        return current.findDefault(input) == end;
+// Return the number of bytes through the first cut. Keep the rolling
+// hash for candidate scans. Only the chunker resets it at a boundary.
+fn nextCut(state: *u64, input: []const u8) ?usize {
+    var hash = state.*;
+    defer state.* = hash;
+    // Keep probes short so we can skip padding and replay cuts cheaply.
+    const block = 4 * lane_size;
+    var i: usize = 0;
+    while (input.len - i >= 64) {
+        const byte = input[i];
+        if (hash == 0 -% constants.gear_table[byte] and hash & constants.gear_mask != 0) {
+            const repeated: @Vector(64, u8) = @splat(byte);
+            while (input.len - i >= 64) : (i += 64) {
+                const run: @Vector(64, u8) = input[i..][0..64].*;
+                if (!@reduce(.And, run == repeated)) break;
+            }
+        }
+        if (input.len - i < block) break;
+        hash = checkBlock(hash, input[i..][0..block]) orelse break;
+        i += block;
     }
-    // A byte older than 64 shifts cannot affect the rolling hash.
-    var lanes_hash: [4]u64 = undefined;
-    lanes_hash[0] = initial;
+    while (i < input.len) : (i += 1) {
+        hash = hash *% 2 +% constants.gear_table[input[i]];
+        if (hash & constants.gear_mask == 0) return i + 1;
+    }
+    return null;
+}
+
+// After 64 shifts, each lane is independent of earlier bytes. Return the
+// final hash if there is no cut, or null if any lane saw a cut.
+inline fn checkBlock(initial: u64, bytes: []const u8) ?u64 {
+    const width = bytes.len / 4;
+    std.debug.assert(width >= 64 and bytes.len == 4 * width);
+    var hashes: [4]u64 = undefined;
+    hashes[0] = initial;
     inline for (1..4) |lane| {
-        const pos = first + lane * width;
-        lanes_hash[lane] = gearHash(input[pos - 64 .. pos]);
+        const pos = lane * width;
+        hashes[lane] = gearHash(bytes[pos - 64 .. pos]);
     }
     for (0..width) |i| {
         var cut: u8 = 0;
         inline for (0..4) |lane| {
-            const h = lanes_hash[lane] *% 2 +% constants.gear_table[input[first + lane * width + i]];
-            lanes_hash[lane] = h;
-            cut |= @intFromBool(h & mask == 0);
+            const h = hashes[lane] *% 2 +% constants.gear_table[bytes[lane * width + i]];
+            hashes[lane] = h;
+            cut |= @intFromBool(h & constants.gear_mask == 0);
         }
-        if (cut != 0) return false;
+        if (cut != 0) return null;
     }
-    var h = lanes_hash[3];
-    for (input[first + 4 * width .. end - 1]) |b| {
-        h = h *% 2 +% constants.gear_table[b];
-        if (h & mask == 0) return false;
+    return hashes[3];
+}
+
+/// Returns whether these bytes end at the first canonical chunk boundary.
+pub fn isCompleteChunk(input: []const u8) bool {
+    if (input.len < constants.min_chunk_size or input.len > constants.max_chunk_size) return false;
+    if (input.len < constants.max_chunk_size and gearHash(input[input.len - 64 ..]) & constants.gear_mask != 0) return false;
+
+    const first = constants.min_chunk_size - 1;
+    var hash = gearHash(input[first - 64 .. first]);
+    var rest = input[first .. input.len - 1];
+
+    // Any earlier cut disqualifies the frame. No need to locate it.
+    const n = rest.len / 4 * 4;
+    if (n >= 4 * 64 and hash != 0 -% constants.gear_table[rest[0]]) {
+        hash = checkBlock(hash, rest[0..n]) orelse return false;
+        rest = rest[n..];
     }
-    return true;
+    return nextCut(&hash, rest) == null;
 }
 
 fn gearHash(bytes: []const u8) u64 {
@@ -316,40 +316,14 @@ const Candidates = struct {
     count: usize = 0,
 
     fn scan(self: *Candidates, input: []const u8, start: usize, end: usize) void {
-        var hash: u64 = 0;
-        for (input[start -| 64..start]) |b| hash = hash *% 2 +% constants.gear_table[b];
+        var hash = gearHash(input[start -| 64..start]);
         var i = start;
-        while (i < end) {
-            const byte = input[i];
-            if (hash == 0 -% constants.gear_table[byte] and hash & constants.gear_mask != 0) {
-                const repeated: @Vector(32, u8) = @splat(byte);
-                while (end - i >= 32) : (i += 32) {
-                    const run: @Vector(32, u8) = input[i..][0..32].*;
-                    if (!@reduce(.And, run == repeated)) break;
-                }
-            }
-            const group_end = @min(i + 128, end);
-            while (group_end - i >= 8) : (i += 8) {
-                inline for (0..8) |j| {
-                    hash = hash *% 2 +% constants.gear_table[input[i + j]];
-                    if (hash & constants.gear_mask == 0) {
-                        @branchHint(.unlikely);
-                        if (!self.hit(i + j + 1)) return;
-                    }
-                }
-            }
-            while (i < group_end) : (i += 1) {
-                hash = hash *% 2 +% constants.gear_table[input[i]];
-                if (hash & constants.gear_mask == 0 and !self.hit(i + 1)) return;
-            }
+        while (nextCut(&hash, input[i..end])) |n| {
+            i += n;
+            defer self.count += 1;
+            if (self.count == self.offsets.len) return;
+            self.offsets[self.count] = @intCast(i);
         }
-    }
-
-    fn hit(self: *Candidates, offset: usize) bool {
-        defer self.count += 1;
-        if (self.count == self.offsets.len) return false;
-        self.offsets[self.count] = @intCast(offset);
-        return true;
     }
 };
 
@@ -594,6 +568,21 @@ test "canonical one-megabyte boundaries" {
     for (chunks, expected) |chunk, end| {
         offset += chunk.data.len;
         try std.testing.expectEqual(end, offset);
+    }
+}
+
+test "candidate scans preserve cuts across lane and block edges" {
+    const data = try std.testing.allocator.alloc(u8, 150_000);
+    defer std.testing.allocator.free(data);
+    fillRandom(data, 0);
+    // Place the first known cut just before, on and after a lane edge.
+    for (1..5) |lane| {
+        for (0..3) |shift| {
+            const start = 84493 - lane_size * lane + 1 - shift;
+            var cuts: Candidates = .{};
+            cuts.scan(data, start, data.len);
+            try std.testing.expectEqualSlices(u32, &.{ 84493, 134421, 144853 }, cuts.offsets[0..cuts.count]);
+        }
     }
 }
 
