@@ -486,7 +486,6 @@ const frame_buffer_size = 2 * verify.frame_group * constants.max_chunk_size;
 const serial_buffer_size = frame_buffer_size / 2;
 
 const positional_workers = 8;
-const local_buffer_size = 2 * constants.max_chunk_size;
 
 pub fn fileWriter(w: *std.Io.Writer) ?*std.Io.File.Writer {
     if (w.vtable.drain != std.Io.File.Writer.drain) return null;
@@ -516,9 +515,6 @@ fn writeIndependent(
     out: *std.Io.File.Writer,
     opts: ConsumeOptions,
 ) !?u64 {
-    const local = opts.local;
-    const compute = opts.compute orelse Compute{ .io = io };
-    const chunks = opts.chunks;
     const id = plan.file_hash orelse return null;
     if (out.mode != .positional or out.interface.end != 0 or !try canOverwrite(out)) return null;
     const terms = plan.terms;
@@ -534,12 +530,11 @@ fn writeIndependent(
     for (terms, 0..) |term, i| {
         if (term.unpacked_length > constants.max_xorb_size or
             term.range.end - term.range.start > constants.max_xorb_chunks) return null;
-        if (local) |base| if (base.offsets[i] != null) continue;
+        if (opts.local) |base| if (base.offsets[i] != null) continue;
         if ((try seen.getOrPut(a, term.hash)).found_existing) return null;
         const loc = try locator.select(term) orelse return error.MissingLocation;
         const range = loc.byte_range orelse return null;
-        if (try stream.rangeLength(range) > constants.max_xorb_size + 2 * constants.max_chunk_size)
-            return null;
+        if (try stream.rangeLength(range) > constants.max_xorb_size + 2 * constants.max_chunk_size) return null;
     }
 
     // A split may need readback. Fall back before fetching any terms.
@@ -548,15 +543,18 @@ fn writeIndependent(
         error.Canceled, error.SystemResources => return err,
         else => return null,
     };
-    const saved = if (chunks) |list| list.items.len else 0;
-    errdefer if (chunks) |list| list.shrinkRetainingCapacity(saved);
+    const saved = if (opts.chunks) |list| list.items.len else 0;
+    errdefer if (opts.chunks) |list| list.shrinkRetainingCapacity(saved);
     var file_hash: FileHash = .{
         .out = .{ .io = out.io, .file = out.file, .pos = out.pos },
-        .verifier = .{ .allocator = a, .chunks = chunks },
+        .verifier = .{ .allocator = a, .chunks = opts.chunks },
     };
     defer file_hash.deinit();
-    var pos = out.pos;
+    var dest = file_hash.out;
     const width = @min(opts.window, positional_workers);
+    // Use smaller buffers when many short local ranges share the window.
+    const fragmented = opts.local != null and terms.len > width and length / terms.len < verify.parallel_threshold;
+    const block: usize = if (fragmented) constants.max_chunk_size else 2 * constants.max_chunk_size;
     var staged: usize = 0;
     defer budgets.releaseBytes(opts.budget, io, staged);
     var parts: [positional_workers]Part = @splat(.{});
@@ -566,38 +564,44 @@ fn writeIndependent(
     var jobs = std.Io.Select(Completion).init(io, &slots);
     defer jobs.cancelDiscard();
 
-    // Release staging on completion. Reuse the slot after merging its hashes.
-    // Once started, run the head alone if another transfer took the spare staging.
+    // A job covers one remote term or a bounded run of contiguous local bytes.
     var next: usize = 0;
+    var submitted: usize = 0;
     var merged: usize = 0;
-    while (merged < terms.len) {
+    while (next < terms.len or merged < submitted) {
         var room = true;
-        while (room and next < terms.len and next - merged < width) : (next += 1) {
+        while (room and next < terms.len and submitted - merged < width) : (submitted += 1) {
             const term = terms[next];
-            const loc = try locator.select(term) orelse return error.MissingLocation;
-            const dest = verify.File{ .io = out.io, .file = out.file, .pos = pos };
-            const base = if (local) |src| src.range(io, next) else null;
-            const part = &parts[next % width];
-            const bytes: usize = if (base != null) @min(term.unpacked_length, local_buffer_size) else frame_buffer_size;
+            var end = next + 1;
+            const part = &parts[submitted % width];
+            part.base = if (opts.local) |src| src.range(io, next) else null;
+            part.size = term.unpacked_length;
+            if (part.base) |src| {
+                while (end < terms.len and part.size + terms[end].unpacked_length <= verify.parallel_threshold and
+                    opts.local.?.offsets[end] == src.pos + part.size) : (end += 1)
+                    part.size += terms[end].unpacked_length;
+            }
+            const bytes = if (part.base != null) @min(part.size, block) else verify.frame_group * block;
             room = opts.reserve(io, &staged, bytes);
-            if (!room and next != merged) break;
-            if (!room and next == 0) return null;
+            if (!room and merged != submitted) break;
+            if (!room and submitted == 0) return null;
             part.bytes = if (room) bytes else 0;
-            const args = .{ a, compute, opener, term, loc.*, dest, part, next + 1 == terms.len, base };
+            next = end;
+            const loc = if (part.base == null) try locator.select(term) else null;
+            const args = .{ a, opts.compute orelse Compute{ .io = io }, opener, term, loc, dest, part, next == terms.len, bytes };
             jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
-            pos += term.unpacked_length;
+            dest.pos += part.size;
         }
         const done = try (try jobs.await()).done;
         budgets.releaseBytes(opts.budget, io, done.bytes);
         staged -= done.bytes;
         done.ready = true;
-        while (merged < next) : (merged += 1) {
+        while (merged < submitted) : (merged += 1) {
             const part = &parts[merged % width];
             if (!part.ready) break;
-            const n = terms[merged].unpacked_length;
-            try file_hash.merge(n, part.nodes.items);
+            try file_hash.merge(part.size, part.nodes.items);
             if (opts.progress) |p| {
-                if (local != null and local.?.offsets[merged] != null) p.reused += n;
+                if (part.base != null) p.reused += part.size;
                 p.update(file_hash.pos);
             }
             part.nodes.clearRetainingCapacity();
@@ -605,7 +609,7 @@ fn writeIndependent(
         }
     }
     try file_hash.verifier.finish(id);
-    out.pos = pos;
+    out.pos = dest.pos;
     return length;
 }
 
@@ -646,6 +650,8 @@ const FileHash = struct {
 };
 
 const Part = struct {
+    base: ?verify.File = null,
+    size: u32 = 0,
     bytes: usize = 0,
     nodes: std.ArrayList(hashing.Node) = .empty,
     ready: bool = false,
@@ -656,29 +662,30 @@ fn writeRange(
     compute: Compute,
     opener: stream.Opener,
     term: recon.Term,
-    loc: recon.Location,
+    location: ?*const recon.Location,
     dest: verify.File,
     slot: *Part,
     last: bool,
-    base: ?verify.File,
+    bytes: usize,
 ) !*Part {
-    // Skip intermediate allocations for chunks guaranteed by the byte length.
-    var capacity = slot.nodes.capacity;
-    while (capacity < term.unpacked_length / constants.max_chunk_size)
-        capacity = @TypeOf(slot.nodes).growCapacity(capacity + 1);
-    try slot.nodes.ensureTotalCapacityPrecise(a, capacity);
+    try slot.nodes.ensureTotalCapacity(a, slot.size / constants.max_chunk_size);
     var collector: verify.Collector = .{ .allocator = a, .chunks = &slot.nodes };
     defer collector.deinit();
     var sink = dest;
-    if (base) |src| {
-        // Each range already has its own worker. Verify the same bytes we write.
-        const buf = try a.alloc(u8, @min(term.unpacked_length, local_buffer_size));
-        defer a.free(buf);
-        try src.scan(&collector, term.unpacked_length, buf, &sink, .{});
-    } else {
-        const source = try openRange(opener, loc);
+    const buf = try a.alloc(u8, bytes);
+    defer a.free(buf);
+    if (location) |loc| {
+        const source = try openRange(opener, loc.*);
         defer opener.close(source);
-        try streamFrames(a, compute, opener, term, loc, source, &sink, &collector, .{});
+        try streamFrames(a, compute, opener, term, loc.*, source, &sink, &collector, .{ .buffer = buf });
+    } else {
+        var offset: usize = 0;
+        while (offset < slot.size) : (offset += buf.len) {
+            const block = buf[0..@min(buf.len, slot.size - offset)];
+            try slot.base.?.read(block, offset);
+            try collector.update(null, block);
+            try sink.writeAll(block);
+        }
     }
     // Only EOF can turn a partial chunk into a complete node.
     if (last) try collector.finish();
@@ -822,9 +829,7 @@ fn consumePass(
     repeatable: bool,
 ) !u64 {
     if (opts.window == 0 or opts.max_term_size == 0) return error.InvalidConcurrency;
-    if (opts.local) |local| {
-        if (local.offsets.len != plan.terms.len) return error.InvalidOptions;
-    }
+    if (opts.local) |local| if (local.offsets.len != plan.terms.len) return error.InvalidOptions;
     const limit = if (opts.budget) |b| @min(opts.prefetch_bytes, b.staging_bytes) else opts.prefetch_bytes;
     if (repeatable and limit != 0 and opts.window > 1 and opts.strategy == null and plan.terms.len > 1) positional: {
         const out = fileWriter(sink) orelse break :positional;
@@ -3180,11 +3185,11 @@ test "positional downloads verify split chunks across windows and keep the prefi
     src.fail = false;
     src.third.set(io);
 
-    // The local term starts at a nonzero offset and has no usable remote data.
+    // A contiguous local suffix starts at a nonzero offset and includes EOF.
     try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = bytes });
     const old = try tmp.dir.openFile(io, "old", .{ .mode = .read_write });
     defer old.close(io);
-    const base: Local = .{ .file = old, .offsets = &.{ null, size, null } };
+    const base: Local = .{ .file = old, .offsets = &.{ null, size, 2 * size } };
     locs[1].url = "0";
     try out.seekTo(6);
     budget.staging_bytes = frame_buffer_size + size;

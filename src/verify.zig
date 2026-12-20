@@ -258,36 +258,28 @@ pub const File = struct {
     }
 
     // Only a whole-file scan ends the last chunk. A local range leaves it open.
-    pub fn scan(src: File, dest: anytype, size: u64, buffer: []u8, writer: anytype, opts: struct {
+    pub fn scan(src: File, dest: *Verifier, size: u64, buffer: []u8, writer: ?*Io.Writer, opts: struct {
         compute: ?Compute = null,
         chunks: ?*std.ArrayList(chunker.Chunk) = null,
         progress: ?*std.atomic.Value(u64) = null,
     }) !void {
-        // Positional workers already run in parallel and use one block each.
-        const ordered = @TypeOf(dest) == *Verifier;
-        const block = if (ordered and size > buffer.len) buffer.len / 2 else buffer.len;
+        const block = if (size > buffer.len) buffer.len / 2 else buffer.len;
         var part = buffer[0..@min(size, block)];
-        var spare = if (ordered) buffer[block..] else buffer;
+        var spare = buffer[block..];
         try src.read(part, 0);
         var offset: u64 = 0;
         while (part.len != 0) {
             offset += part.len;
             const next = spare[0..@min(size - offset, spare.len)];
-            if (ordered) {
-                var job = if (next.len != 0) src.io.async(advance, .{ src, offset, next, writer, part }) else null;
-                errdefer if (job) |*work| work.cancel(src.io) catch {};
-                var it: chunker.Iterator = .{ .compute = opts.compute, .input = part, .final = src.whole and offset == size };
-                while (try it.next(&dest.chunker, dest.allocator)) |chunk| {
-                    try dest.addNode(chunk.node());
-                    if (opts.chunks) |list| try list.append(dest.allocator, chunk);
-                }
-                if (job) |*work| try work.await(src.io) else if (writer) |out| try out.writeAll(part);
-                if (opts.progress) |p| metrics.add(p, part.len);
-            } else {
-                try dest.update(null, part);
-                try writer.writeAll(part);
-                if (next.len != 0) try src.read(next, offset);
+            var job = if (next.len != 0) src.io.async(advance, .{ src, offset, next, writer, part }) else null;
+            errdefer if (job) |*work| work.cancel(src.io) catch {};
+            var it: chunker.Iterator = .{ .compute = opts.compute, .input = part, .final = src.whole and offset == size };
+            while (try it.next(&dest.chunker, dest.allocator)) |chunk| {
+                try dest.addNode(chunk.node());
+                if (opts.chunks) |list| try list.append(dest.allocator, chunk);
             }
+            if (job) |*work| try work.await(src.io) else if (writer) |out| try out.writeAll(part);
+            if (opts.progress) |p| metrics.add(p, part.len);
             spare = part;
             part = next;
         }

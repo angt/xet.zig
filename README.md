@@ -318,7 +318,7 @@ buffer need no extra staging.
 Set `client.prefetch_bytes` before sharing the client. This per-file
 target defaults to 128 MiB outside the cache. Ordered reads reserve the
 bytes staged for each range until consumed. Up to eight positional
-workers reserve 4 MiB each for remote reads or up to 256 KiB for local
+workers each reserve up to 4 MiB for remote reads or 256 KiB for local
 reads. Zero turns off read-ahead on these paths. A single term can
 always make progress. Cache storage, repeated ranges, transport buffers
 and verification use separate memory. For a strict allocation budget,
@@ -382,8 +382,8 @@ without the base. The retry must still match the requested ID.
 
 The ordered reader uses up to 4 MiB of scratch per slot for local reads.
 When the writer has room for a whole term, Xet reads directly into it.
-Positional workers use at most 256 KiB each for local reads. These limits
-cover the local read buffers only.
+Positional workers group adjacent local ranges into jobs of up to 4 MiB
+and stream larger terms alone. Each uses at most 256 KiB of read scratch.
 
 Keep the base open and stable until the call returns. Use `.base` only
 for complete files with canonical chunk boundaries. Batch outputs accept
