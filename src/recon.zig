@@ -30,19 +30,26 @@ pub const Term = struct {
     range: Range,
 };
 
-/// Walks an old reconstruction and a local scan in order. A prefix uses
-/// offsets from the start, a shifted suffix uses offsets from the end.
+/// Yields verified runs in local file order. Prefer matches at the old
+/// distance from either end, then search the gaps for moved Xorbs.
 pub const XorbMatches = struct {
     terms: []const Term,
     nodes: []const hashing.Node,
     delta: i128,
-    pos: u64 = 0,
-    used: usize = 0,
+    old: Cursor = .{},
+    used: Cursor = .{},
+    pending: ?Match = null,
+    hint: usize = 0,
+    budget: usize,
     front: Cursor = .{},
     back: Cursor = .{},
     source: ?struct { io: std.Io, file: std.Io.File } = null,
 
     const Match = struct { term: Term, start: usize, end: usize, offset: u64 };
+
+    fn whole(term: Term) bool {
+        return term.range.start == 0 and term.range.end > 0 and term.range.end <= constants.max_xorb_chunks;
+    }
 
     const Cursor = struct {
         pos: u64 = 0,
@@ -73,7 +80,12 @@ pub const XorbMatches = struct {
             if (node.size == 0 or node.size > constants.max_chunk_size) return error.InvalidChunkSize;
             size = std.math.add(u64, size, node.size) catch return error.FileTooLarge;
         }
-        return .{ .terms = terms, .nodes = nodes, .delta = @as(i128, size) - old };
+        return .{
+            .terms = terms,
+            .nodes = nodes,
+            .delta = @as(i128, size) - old,
+            .budget = nodes.len *| 32,
+        };
     }
 
     // Test alternate interior edges, including the last, so every term
@@ -156,24 +168,86 @@ pub const XorbMatches = struct {
         return .{ .term = rest, .start = start.index, .end = end.index, .offset = start.pos };
     }
 
-    pub fn next(m: *XorbMatches, a: std.mem.Allocator) !?Match {
-        while (m.terms.len != 0) {
-            const term = m.terms[0];
-            m.terms = m.terms[1..];
-            const pos = m.pos;
-            m.pos += term.unpacked_length;
-            if (term.range.start != 0 or term.range.end == 0 or term.range.end > constants.max_xorb_chunks) continue;
-            const hit = try m.front.find(a, m.nodes, pos, term, m.used) orelse blk: {
-                if (m.delta == 0) continue;
-                const shifted = std.math.cast(u64, pos + m.delta) orelse continue;
-                if (try m.back.find(a, m.nodes, shifted, term, m.used)) |hit| break :blk hit;
-                if (pos != 0) continue;
-                break :blk try m.afterPrepend(a, term, shifted) orelse continue;
-            };
-            m.used = hit.end;
-            return hit;
+    fn aligned(m: *XorbMatches, a: std.mem.Allocator) !?Match {
+        while (m.old.index < m.terms.len) {
+            const term = m.terms[m.old.index];
+            m.old.index += 1;
+            const pos = m.old.pos;
+            m.old.pos += term.unpacked_length;
+            if (!whole(term)) continue;
+            if (try m.front.find(a, m.nodes, pos, term, m.used.index)) |hit| return hit;
+            if (m.delta == 0) continue;
+            const shifted = std.math.cast(u64, pos + m.delta) orelse continue;
+            if (try m.back.find(a, m.nodes, shifted, term, m.used.index)) |hit| return hit;
+            if (pos == 0) {
+                if (try m.afterPrepend(a, term, shifted)) |hit| return hit;
+            }
         }
         return null;
+    }
+
+    // Slide exactly one Xorb's worth of chunks. Only a matching decoded
+    // length warrants a Merkle root. Charge both operations to the same
+    // budget so repeated lengths cannot cause quadratic hashing.
+    fn slide(m: *XorbMatches, a: std.mem.Allocator, term: Term, gap: []const hashing.Node) !?Match {
+        const n = term.range.end;
+        if (!whole(term) or n > gap.len) return null;
+        var size: u64 = 0;
+        var offset = m.used.pos;
+        for (gap, 1..) |node, i| {
+            if (m.budget == 0) break;
+            m.budget -= 1;
+            size += node.size;
+            if (i < n) continue;
+            const run = gap[i - n .. i];
+            if (size == term.unpacked_length and m.budget >= 4 * n) {
+                m.budget -= 4 * n;
+                if (hashing.eql(try hashing.xorb(a, run), term.hash)) {
+                    const start = m.used.index + (i - n);
+                    return .{ .term = term, .start = start, .end = start + n, .offset = offset };
+                }
+            }
+            size -= run[0].size;
+            offset += run[0].size;
+        }
+        return null;
+    }
+
+    // Try nearby terms first, including the previous neighbor for moves
+    // in reverse order. A hit leaves only the gap before it to search.
+    fn relocated(m: *XorbMatches, a: std.mem.Allocator, end: usize) !?Match {
+        var gap = m.nodes[m.used.index..end];
+        var best: ?Match = null;
+        for ([_]usize{ 6, std.math.maxInt(usize) }) |span| {
+            var index = (m.hint + m.terms.len -| 2) % m.terms.len;
+            for (0..@min(span, m.terms.len)) |_| {
+                if (m.budget == 0) return best;
+                m.budget -= 1;
+                const term = m.terms[index];
+                index = if (index + 1 == m.terms.len) 0 else index + 1;
+                const window = gap[0..@min(gap.len, term.range.end *| span)];
+                const hit = try m.slide(a, term, window) orelse continue;
+                m.hint = index;
+                if (hit.start == m.used.index) return hit;
+                best = hit;
+                gap = gap[0 .. hit.start - m.used.index];
+            }
+            if (best != null) break;
+        }
+        return best;
+    }
+
+    pub fn next(m: *XorbMatches, a: std.mem.Allocator) !?Match {
+        if (m.pending == null) m.pending = try m.aligned(a);
+        const end = if (m.pending) |hit| hit.start else m.nodes.len;
+        const moved = if (end > m.used.index and m.terms.len > 0) try m.relocated(a, end) else null;
+        const hit = moved orelse m.pending orelse return null;
+        if (moved == null) {
+            m.pending = null;
+            m.hint = m.old.index;
+        }
+        m.used = .{ .index = hit.end, .pos = hit.offset + hit.term.unpacked_length };
+        return hit;
     }
 };
 
@@ -2918,6 +2992,37 @@ test "partial Xorbs, incorrect sizes and different bytes never qualify for cold 
     var m = try XorbMatches.init(&terms, &@as([5]hashing.Node, @splat(node)));
     try std.testing.expect(try m.next(a) == null);
     try std.testing.expectError(error.InvalidChunkSize, XorbMatches.init(&terms, &.{.{ .hash = node.hash, .size = 0 }}));
+}
+
+test "cold reuse finds moved Xorbs in file order between aligned matches" {
+    const a = std.testing.allocator;
+    var nodes: [9]hashing.Node = undefined;
+    for (&nodes, 0..) |*node, i| node.* = .{ .hash = hashing.data(&.{@intCast(i)}), .size = i + 1 };
+    const first: Term = .{ .hash = nodes[0].hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+    const middle: Term = .{ .hash = try hashing.xorb(a, nodes[5..7]), .range = .{ .start = 0, .end = 2 }, .unpacked_length = 13 };
+    const other: Term = .{ .hash = try hashing.xorb(a, nodes[2..4]), .range = .{ .start = 0, .end = 2 }, .unpacked_length = 7 };
+    const last: Term = .{ .hash = nodes[8].hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 9 };
+    var m = try XorbMatches.init(&.{ first, middle, other, last }, &nodes);
+    for ([_]usize{ 0, 2, 5, 8 }, [_]u64{ 0, 3, 15, 36 }) |start, offset| {
+        const hit = (try m.next(a)).?;
+        try std.testing.expectEqual(start, hit.start);
+        try std.testing.expectEqual(offset, hit.offset);
+        try std.testing.expectEqual(hit.term.hash, try hashing.xorb(a, nodes[start..hit.end]));
+    }
+    try std.testing.expect(try m.next(a) == null);
+}
+
+test "equal-size relocation is bounded and preserves the aligned suffix" {
+    const a = std.testing.allocator;
+    const node: hashing.Node = .{ .hash = hashing.data("a"), .size = 1 };
+    const last: Term = .{ .hash = hashing.data("z"), .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+    var nodes: [512]hashing.Node = @splat(node);
+    nodes[nodes.len - 1].hash = last.hash;
+    const miss: Term = .{ .hash = hashing.data("different"), .range = .{ .start = 0, .end = 32 }, .unpacked_length = 32 };
+    var m = try XorbMatches.init(&.{ miss, last }, &nodes);
+    try std.testing.expectEqual(nodes.len - 1, (try m.next(a)).?.start);
+    try std.testing.expectEqual(0, m.budget);
+    try std.testing.expect(try m.next(a) == null);
 }
 
 test "cold reuse verifies a prepended Xorb across shifted chunk boundaries" {

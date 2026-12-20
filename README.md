@@ -622,15 +622,15 @@ boundaries and hashes. The scan determines the size in both cases. Only
 scratch separate from nodes. It may overlap borrowed chunks, which need
 no scratch. With `.none`, Xet reads the file normally.
 
-If the first chunk lookup misses, the client can ask the CAS for the
-previous reconstruction. It compares complete Xorbs against local chunks
-at the same distance from either end of the file. This also covers a
-suffix shifted by an insertion or deletion. A match requires the same
-decoded length and Xorb hash. After a prepend, the client can also
-re-chunk up to four chunks at the old start and verify the first Xorb
-before reusing its unchanged tail. The client uses normal chunk
-deduplication for gaps or if the old plan is unavailable. The lookup
-fetches metadata only.
+On a chunk lookup miss, the client can ask the CAS for the previous
+reconstruction. It first checks Xorbs at the same distance from either
+end of the file. After a prepend, it can also re-chunk up to four chunks
+at the old start to verify and reuse the tail of the first Xorb.
+
+In the gaps, the client searches the scanned nodes for relocated Xorbs.
+A match requires the same chunk count, decoded length and Xorb hash.
+This search has a per-file work limit and needs no extra file reads or
+CAS requests. Remaining gaps use normal chunk deduplication.
 
 For a range, both HTTP and custom upload sessions accept the original
 byte offset and the ordered nodes for that range.
