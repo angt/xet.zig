@@ -306,10 +306,7 @@ pub const Client = struct {
 
     fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
         if (hashing.eql(id, plan.file_hash.?)) return recon.reuseOffsets(self.allocator, plan.terms, plan.terms);
-        var old = self.fetchPlan(id, null, .none) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled, error.SystemResources => return err,
-            else => return null,
-        };
+        var old = try self.previousPlan(id) orelse return null;
         defer old.deinit(self.allocator);
         return recon.reuseOffsets(self.allocator, old.terms, plan.terms);
     }
@@ -710,11 +707,23 @@ pub const Client = struct {
         file_hash: hashing.Hash,
         range: ?recon.ByteRange,
     ) !recon.Plan {
-        return self.fetchPlan(file_hash, range, .{});
+        return self.fetchPlan(file_hash, range, .download);
     }
 
-    fn fetchPlan(self: *Client, file_hash: hashing.Hash, range: ?recon.ByteRange, policy: Transport.Retry) !recon.Plan {
-        var retry = policy;
+    fn previousPlan(self: *Client, id: hashing.Hash) !?recon.Plan {
+        return self.fetchPlan(id, null, .reuse) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.SystemResources => return err,
+            else => null,
+        };
+    }
+
+    fn fetchPlan(
+        self: *Client,
+        file_hash: hashing.Hash,
+        range: ?recon.ByteRange,
+        comptime purpose: enum { download, reuse },
+    ) !recon.Plan {
+        var retry: Transport.Retry = if (purpose == .reuse) .none else .{};
         const hex = hashing.toHex(file_hash);
         const known = self.recon_version.load(.monotonic);
         var version: u8 = if (known == 1) 1 else 2;
@@ -731,8 +740,12 @@ pub const Client = struct {
                 return err;
             };
             defer self.allocator.free(body);
-            var plan = try parsePlan(self.allocator, body, range, version);
-            errdefer plan.deinit(self.allocator);
+            var plan = if (purpose == .reuse)
+                try parsePlan(self.allocator, body, null, .terms)
+            else if (version == 2)
+                try parsePlan(self.allocator, body, range, .v2)
+            else
+                try parsePlan(self.allocator, body, range, .v1);
             if (range == null) plan.file_hash = file_hash;
             if (version != known) {
                 if (version == 2) {
@@ -1098,22 +1111,19 @@ pub const DownloadBatch = struct {
             return;
         };
         defer client.allocator.free(body);
-        const json = try std.json.parseFromSliceLeaky(std.json.Value, allocator, body, .{});
-        const root = try object(json);
-        const records = try object(try field(root, "files"));
-        const locations = try parseLocations(
-            allocator,
-            try object(try field(root, "fetch_info")),
-            1,
-        );
+        const response = try parseReconstruction(struct {
+            files: std.json.ArrayHashMap([]const WireTerm),
+            fetch_info: FetchInfo,
+        }, allocator, body);
+        const locations = try parseLocations(allocator, response.fetch_info);
         var locator = recon.Locator.init(client.allocator, locations);
         defer locator.deinit();
         var buf: [limit]File = undefined;
         const files = buf[0..outputs.len];
         for (outputs, files) |out, *f| {
             const hex = hashing.toHex(out.id);
-            const values = records.get(&hex) orelse return error.NotFound;
-            const terms = try parseTerms(allocator, try array(values));
+            const values = response.files.map.get(&hex) orelse return error.NotFound;
+            const terms = try parseTerms(allocator, values);
             f.* = .{
                 .out = out,
                 .plan = .{ .terms = terms, .locations = locations, .file_hash = out.id },
@@ -1640,10 +1650,7 @@ pub const UploadSession = struct {
         }
         if (self.core.index.global.coversFile(id)) return null;
         try self.requestSlot();
-        return self.client.fetchPlan(id, null, .none) catch |err| switch (err) {
-            error.OutOfMemory, error.SystemResources, error.Canceled => return err,
-            else => null,
-        };
+        return self.client.previousPlan(id);
     }
 
     /// Consume the reader from its current position to EOF and queue one file.
@@ -2125,143 +2132,118 @@ fn object(value: std.json.Value) !std.json.ObjectMap {
     };
 }
 
-fn array(value: std.json.Value) !std.json.Array {
-    return switch (value) {
-        .array => |item| item,
-        else => error.InvalidResponse,
-    };
-}
-
-fn field(parent: std.json.ObjectMap, name: []const u8) !std.json.Value {
-    return parent.get(name) orelse error.InvalidResponse;
-}
-
-fn integer(comptime T: type, parent: std.json.ObjectMap, name: []const u8) !T {
-    return switch (try field(parent, name)) {
-        .integer => |value| std.math.cast(T, value) orelse error.InvalidResponse,
-        else => error.InvalidResponse,
-    };
-}
-
 fn string(parent: std.json.ObjectMap, name: []const u8) ![]const u8 {
-    return switch (try field(parent, name)) {
+    return switch (parent.get(name) orelse return error.InvalidResponse) {
         .string => |value| value,
         else => error.InvalidResponse,
     };
 }
 
-fn parseRange(parent: std.json.ObjectMap, name: []const u8) !recon.Range {
-    const value = try object(try field(parent, name));
-    const result = recon.Range{
-        .start = try integer(u32, value, "start"),
-        .end = try integer(u32, value, "end"),
+// The wire format requires JSON integers and strings, without coercion.
+fn Scalar(comptime T: type) type {
+    return struct {
+        value: T,
+
+        pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+            if (T == []const u8) return switch (try source.nextAllocMax(a, .alloc_if_needed, options.max_value_len.?)) {
+                inline .string, .allocated_string => |s| .{ .value = s },
+                else => error.UnexpectedToken,
+            };
+            const token = try source.next();
+            if (token != .number) return error.UnexpectedToken;
+            const n = try std.fmt.parseInt(i64, token.number, 10);
+            return .{ .value = std.math.cast(T, n) orelse return error.Overflow };
+        }
     };
-    if (result.start >= result.end) return error.InvalidResponse;
-    return result;
 }
 
-fn parseByteRange(value: std.json.Value) !recon.ByteRange {
-    const parent = try object(value);
-    const result = recon.ByteRange{
-        .start = try integer(u64, parent, "start"),
-        .end = try integer(u64, parent, "end"),
+const Text = Scalar([]const u8);
+const Chunks = struct {
+    start: Scalar(u32),
+    end: Scalar(u32),
+
+    fn decode(self: Chunks) !recon.Range {
+        if (self.start.value >= self.end.value) return error.InvalidResponse;
+        return .{ .start = self.start.value, .end = self.end.value };
+    }
+};
+const Bytes = struct { start: Scalar(u64), end: Scalar(u64) };
+const WireTerm = struct { hash: Text, range: Chunks, unpacked_length: Scalar(u32) };
+const FetchInfo = std.json.ArrayHashMap([]const struct { url: Text, range: Chunks, url_range: Bytes });
+const WireRange = struct { chunks: Chunks, bytes: Bytes };
+const Xorbs = std.json.ArrayHashMap([]const struct { url: Text, ranges: []const WireRange });
+
+fn parseReconstruction(comptime T: type, arena: std.mem.Allocator, body: []const u8) !T {
+    return std.json.parseFromSliceLeaky(T, arena, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.MissingField, error.UnexpectedToken, error.Overflow, error.InvalidCharacter => error.InvalidResponse,
+        else => err,
     };
-    if (result.start > result.end) return error.InvalidResponse;
-    return result;
 }
 
-fn parseTerms(allocator: std.mem.Allocator, terms: std.json.Array) ![]recon.Term {
-    const result = try allocator.alloc(recon.Term, terms.items.len);
+fn parseTerms(allocator: std.mem.Allocator, terms: []const WireTerm) ![]recon.Term {
+    const result = try allocator.alloc(recon.Term, terms.len);
     errdefer allocator.free(result);
-    for (terms.items, result) |value, *term| {
-        const item = try object(value);
-        term.* = .{
-            .hash = hashing.fromHex(try string(item, "hash")) catch return error.InvalidResponse,
-            .unpacked_length = try integer(u32, item, "unpacked_length"),
-            .range = try parseRange(item, "range"),
-        };
-    }
+    for (terms, result) |item, *term| term.* = .{
+        .hash = hashing.fromHex(item.hash.value) catch return error.InvalidResponse,
+        .unpacked_length = item.unpacked_length.value,
+        .range = try item.range.decode(),
+    };
     return result;
 }
 
-fn parseLocations(
-    allocator: std.mem.Allocator,
-    fetches: std.json.ObjectMap,
-    version: u8,
-) ![]recon.Location {
-    var count: usize = 0;
-    var iterator = fetches.iterator();
-    while (iterator.next()) |entry| {
-        const values = try array(entry.value_ptr.*);
-        if (version == 2) {
-            for (values.items) |value| {
-                const ranges = try array(try field(try object(value), "ranges"));
-                count = std.math.add(usize, count, ranges.items.len) catch
-                    return error.InvalidResponse;
-            }
-        } else {
-            count = std.math.add(usize, count, values.items.len) catch
-                return error.InvalidResponse;
-        }
-    }
-    const locations = try allocator.alloc(recon.Location, count);
-    for (locations) |*location| location.url = "";
+fn parseLocations(allocator: std.mem.Allocator, fetches: anytype) ![]recon.Location {
+    var locations = try std.ArrayList(recon.Location).initCapacity(allocator, fetches.map.count());
     errdefer {
-        for (locations) |location| allocator.free(location.url);
-        allocator.free(locations);
+        for (locations.items) |loc| allocator.free(loc.url);
+        locations.deinit(allocator);
     }
-    iterator = fetches.iterator();
-    var index: usize = 0;
-    while (iterator.next()) |entry| {
+    var iter = fetches.map.iterator();
+    while (iter.next()) |entry| {
         const hash = hashing.fromHex(entry.key_ptr.*) catch return error.InvalidResponse;
-        const values = try array(entry.value_ptr.*);
-        for (values.items) |value| {
-            const item = try object(value);
-            if (version == 2) {
-                const url = try string(item, "url");
-                const ranges = try array(try field(item, "ranges"));
-                for (ranges.items) |range_value| {
-                    const descriptor = try object(range_value);
-                    locations[index] = .{
-                        .hash = hash,
-                        .range = try parseRange(descriptor, "chunks"),
-                        .byte_range = try parseByteRange(try field(descriptor, "bytes")),
-                        .url = try allocator.dupe(u8, url),
-                    };
-                    index += 1;
-                }
-            } else {
-                locations[index] = .{
+        for (entry.value_ptr.*) |item| {
+            const ranges = if (@TypeOf(fetches) == Xorbs) item.ranges else &[_]WireRange{
+                .{ .chunks = item.range, .bytes = item.url_range },
+            };
+            try locations.ensureUnusedCapacity(allocator, ranges.len);
+            for (ranges) |r| {
+                const bytes: recon.ByteRange = .{ .start = r.bytes.start.value, .end = r.bytes.end.value };
+                if (bytes.start > bytes.end) return error.InvalidResponse;
+                locations.appendAssumeCapacity(.{
                     .hash = hash,
-                    .range = try parseRange(item, "range"),
-                    .byte_range = try parseByteRange(try field(item, "url_range")),
-                    .url = try allocator.dupe(u8, try string(item, "url")),
-                };
-                index += 1;
+                    .range = try r.chunks.decode(),
+                    .byte_range = bytes,
+                    .url = try allocator.dupe(u8, item.url.value),
+                });
             }
         }
     }
-    return locations;
+    return locations.toOwnedSlice(allocator);
 }
 
 fn parsePlan(
     allocator: std.mem.Allocator,
     body: []const u8,
     range: ?recon.ByteRange,
-    version: u8,
+    comptime kind: enum { terms, v1, v2 },
 ) !recon.Plan {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
-    defer parsed.deinit();
-    const root = try object(parsed.value);
-    const terms = try array(try field(root, "terms"));
-    var plan = recon.Plan{ .terms = &.{}, .locations = &.{} };
+    // Previous files only supply reuse hints. Skip both versions' fetch metadata.
+    const Offset = Scalar(u64);
+    const Response = switch (kind) {
+        .terms => struct { terms: []const WireTerm, offset_into_first_range: Offset = .{ .value = 0 } },
+        .v1 => struct { terms: []const WireTerm, offset_into_first_range: Offset = .{ .value = 0 }, fetch_info: FetchInfo },
+        .v2 => struct { terms: []const WireTerm, offset_into_first_range: Offset = .{ .value = 0 }, xorbs: Xorbs },
+    };
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const response = try parseReconstruction(Response, arena.allocator(), body);
+    const offset = response.offset_into_first_range.value;
+    var plan = recon.Plan{ .terms = try parseTerms(allocator, response.terms), .locations = &.{} };
     errdefer plan.deinit(allocator);
-    plan.terms = try parseTerms(allocator, terms);
-
-    const fetches = try object(try field(root, if (version == 2) "xorbs" else "fetch_info"));
-    plan.locations = try parseLocations(allocator, fetches, version);
-
-    const offset = if (root.get("offset_into_first_range") != null) try integer(u64, root, "offset_into_first_range") else 0;
+    if (kind == .terms) {
+        if (offset != 0) return error.UnsupportedRange;
+        return plan;
+    }
+    plan.locations = try parseLocations(allocator, if (kind == .v2) response.xorbs else response.fetch_info);
     var locator = recon.Locator.init(allocator, plan.locations);
     defer locator.deinit();
     const total = try plan.indexedLength(&locator);
@@ -2357,48 +2339,32 @@ fn saveHint(dir: std.Io.Dir, io: std.Io, endpoint: []const u8, item: storage.Obj
     try tmp.replace(io);
 }
 
-test "parsePlan releases terms locations and URLs after final validation failure" {
-    const allocator = std.testing.allocator;
-    const hash = "cfc5d07f6f03c29bbf424132963fe08d19a37d5757aaf520bf08119f05cd56d6";
-    const other = "118a53328412787fee04011dcf82fdc4acf3a4a1eddec341c910d30a306aaf97";
-    const terms = [_]struct {
-        hash: []const u8,
-        unpacked_length: u32,
-        range: recon.Range,
-    }{.{
-        .hash = hash,
-        .unpacked_length = 3,
-        .range = .{ .start = 0, .end = 1 },
-    }};
-    const locations = [_]struct {
-        range: recon.Range,
-        url: []const u8,
-        url_range: recon.ByteRange,
-    }{.{
-        .range = .{ .start = 0, .end = 1 },
-        .url = "https://example.invalid/object",
-        .url_range = .{ .start = 0, .end = 10 },
-    }};
+test "only downloads require a matching location" {
+    const a = std.testing.allocator;
+    const body =
+        \\{"terms":[{"hash":"1111111111111111111111111111111111111111111111111111111111111111",
+        \\           "unpacked_length":3,"range":{"start":0,"end":1}}],
+        \\ "fetch_info":{"2222222222222222222222222222222222222222222222222222222222222222":[
+        \\   {"url":"https://example.invalid/object","range":{"start":0,"end":1},"url_range":{"start":0,"end":10}}]}}
+    ;
+    var previous = try parsePlan(a, body, null, .terms);
+    defer previous.deinit(a);
+    try std.testing.expectEqual(1, previous.terms.len);
+    try std.testing.expectEqual(@as(hashing.Hash, @splat(0x11)), previous.terms[0].hash);
+    try std.testing.expectEqual(0, previous.locations.len);
+    try std.testing.expectError(error.MissingLocation, parsePlan(a, body, null, .v1));
+}
 
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    var json: std.json.Stringify = .{ .writer = &out.writer };
-    try json.beginObject();
-    try json.objectField("terms");
-    try json.write(terms);
-    try json.objectField("fetch_info");
-    try json.beginObject();
-    try json.objectField(other);
-    try json.write(locations);
-    try json.endObject();
-    try json.endObject();
-
-    try std.testing.expectError(error.MissingLocation, parsePlan(
-        allocator,
-        out.written(),
-        null,
-        1,
-    ));
+test "reuse requires valid terms even when skipping Xorb URLs" {
+    const prefix =
+        \\{"xorbs":{},"terms":[{"hash":"1111111111111111111111111111111111111111111111111111111111111111",
+        \\ "range":{"start":0,"end":1},"unpacked_length":
+    ;
+    inline for (.{ "\"3\"", "3.0", "-1", "4294967296" }) |bad| {
+        const body = prefix ++ bad ++ "}]}";
+        try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, body, null, .terms));
+        try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, body, null, .v2));
+    }
 }
 
 test "HTTP upload files can reuse a run and release the claim on invalid input" {
@@ -2615,45 +2581,18 @@ test "CAS endpoints preserve exactly one v1 for a versioned origin" {
 }
 
 test "parse a CAS recon plan strictly" {
-    const allocator = std.testing.allocator;
-    const hash = "cfc5d07f6f03c29bbf424132963fe08d19a37d5757aaf520bf08119f05cd56d6";
-    const terms = [_]struct {
-        hash: []const u8,
-        unpacked_length: u32,
-        range: recon.Range,
-    }{.{
-        .hash = hash,
-        .unpacked_length = 9,
-        .range = .{ .start = 1, .end = 3 },
-    }};
-    const locations = [_]struct {
-        range: recon.Range,
-        url: []const u8,
-        url_range: recon.ByteRange,
-    }{.{
-        .range = .{ .start = 0, .end = 3 },
-        .url = "https://example.invalid/object",
-        .url_range = .{ .start = 10, .end = 99 },
-    }};
-
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    var json: std.json.Stringify = .{ .writer = &out.writer };
-    try json.beginObject();
-    try json.objectField("offset_into_first_range");
-    try json.write(2);
-    try json.objectField("terms");
-    try json.write(terms);
-    try json.objectField("fetch_info");
-    try json.beginObject();
-    try json.objectField(hash);
-    try json.write(locations);
-    try json.endObject();
-    try json.endObject();
-
-    try std.testing.expectError(error.UnsupportedRange, parsePlan(allocator, out.written(), null, 1));
-    var plan = try parsePlan(allocator, out.written(), .{ .start = 2, .end = 6 }, 1);
-    defer plan.deinit(allocator);
+    const a = std.testing.allocator;
+    const body =
+        \\{"offset_into_first_range":2,
+        \\ "terms":[{"hash":"1111111111111111111111111111111111111111111111111111111111111111",
+        \\           "unpacked_length":9,"range":{"start":1,"end":3}}],
+        \\ "fetch_info":{"1111111111111111111111111111111111111111111111111111111111111111":[
+        \\   {"url":"https://example.invalid/object","range":{"start":0,"end":3},"url_range":{"start":10,"end":99}}]}}
+    ;
+    try std.testing.expectError(error.UnsupportedRange, parsePlan(a, body, null, .terms));
+    try std.testing.expectError(error.UnsupportedRange, parsePlan(a, body, null, .v1));
+    var plan = try parsePlan(a, body, .{ .start = 2, .end = 6 }, .v1);
+    defer plan.deinit(a);
     try std.testing.expectEqual(@as(u64, 2), plan.offset_into_first_range);
     try std.testing.expectEqual(@as(?u64, 5), plan.output_length);
     try std.testing.expectEqual(@as(u64, 99), plan.locations[0].byte_range.?.end);
@@ -2668,7 +2607,7 @@ test "recon ranges reject inclusive length overflow" {
         std.testing.allocator,
         empty_plan_json,
         .{ .start = 0, .end = std.math.maxInt(u64) },
-        1,
+        .v1,
     ));
 }
 
@@ -2817,21 +2756,12 @@ test "GlobalDedup caches remote misses but retries errors for the same hash" {
 }
 
 test "CAS recon plan rejects missing fields" {
-    try std.testing.expectError(error.InvalidResponse, parsePlan(
-        std.testing.allocator,
-        "{}",
-        null,
-        1,
-    ));
+    try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, "{}", null, .v1));
+    try std.testing.expectError(error.InvalidResponse, parsePlan(std.testing.allocator, "{}", null, .terms));
 }
 
 test "CAS recon plan rejects malformed JSON" {
-    try std.testing.expectError(error.SyntaxError, parsePlan(
-        std.testing.allocator,
-        "not json",
-        null,
-        1,
-    ));
+    try std.testing.expectError(error.SyntaxError, parsePlan(std.testing.allocator, "not json", null, .v1));
 }
 
 test "colliding shard hints use free slots and repeated saves refresh in place" {
@@ -3456,6 +3386,7 @@ test "rewrite probing replaces a skipped plan and streams only after both alignm
     for ([_]hashing.Hash{ hashing.data("skipped"), base }) |id| {
         try std.testing.expect(try session.tryRewrite(file, size - 1, id, &.{}) == null);
         try std.testing.expectEqual(id, session.pending_base.?.file_hash.?);
+        try std.testing.expectEqual(0, session.pending_base.?.locations.len);
         try std.testing.expect(session.core.state == .open and session.results_list.items.len == 0);
     }
     try file.setLength(io, size);
