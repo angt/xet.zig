@@ -194,14 +194,16 @@ pub const XorbMatches = struct {
         if (!whole(term) or n > gap.len) return null;
         var size: u64 = 0;
         var offset = m.used.pos;
+        var budget = m.budget;
+        defer m.budget = budget;
         for (gap, 1..) |node, i| {
-            if (m.budget == 0) break;
-            m.budget -= 1;
+            if (budget == 0) break;
+            budget -= 1;
             size += node.size;
             if (i < n) continue;
             const run = gap[i - n .. i];
-            if (size == term.unpacked_length and m.budget >= 4 * n) {
-                m.budget -= 4 * n;
+            if (size == term.unpacked_length and budget >= 4 * n) {
+                budget -= 4 * n;
                 if (hashing.eql(try hashing.xorb(a, run), term.hash)) {
                     const start = m.used.index + (i - n);
                     return .{ .term = term, .start = start, .end = start + n, .offset = offset };
@@ -217,11 +219,12 @@ pub const XorbMatches = struct {
     // in reverse order. A hit leaves only the gap before it to search.
     fn relocated(m: *XorbMatches, a: std.mem.Allocator, end: usize) !?Match {
         var gap = m.nodes[m.used.index..end];
-        var best: ?Match = null;
         for ([_]usize{ 6, std.math.maxInt(usize) }) |span| {
+            if (m.budget == 0) break;
+            var best: ?Match = null;
             var index = (m.hint + m.terms.len -| 2) % m.terms.len;
             for (0..@min(span, m.terms.len)) |_| {
-                if (m.budget == 0) return best;
+                if (m.budget == 0) break;
                 m.budget -= 1;
                 const term = m.terms[index];
                 index = if (index + 1 == m.terms.len) 0 else index + 1;
@@ -232,9 +235,17 @@ pub const XorbMatches = struct {
                 best = hit;
                 gap = gap[0 .. hit.start - m.used.index];
             }
-            if (best != null) break;
+            if (best) |hit| return hit;
         }
-        return best;
+
+        // With no budget left, only try the next term at this exact
+        // position. A miss ends the gap, so these checks are disjoint.
+        if (m.budget != 0 or m.hint == m.terms.len) return null;
+        const term = m.terms[m.hint];
+        if (!whole(term)) return null;
+        const hit = try m.used.find(a, m.nodes[0..end], m.used.pos, term, m.used.index) orelse return null;
+        m.hint += 1;
+        return hit;
     }
 
     pub fn next(m: *XorbMatches, a: std.mem.Allocator) !?Match {
@@ -3009,6 +3020,22 @@ test "cold reuse finds moved Xorbs in file order between aligned matches" {
         try std.testing.expectEqual(offset, hit.offset);
         try std.testing.expectEqual(hit.term.hash, try hashing.xorb(a, nodes[start..hit.end]));
     }
+    try std.testing.expect(try m.next(a) == null);
+}
+
+test "a moved run continues beyond the search budget up to the aligned suffix" {
+    const a = std.testing.allocator;
+    var nodes: [256]hashing.Node = undefined;
+    for (&nodes, 0..) |*node, i| node.* = .{ .hash = hashing.data(&.{@intCast(i)}), .size = 1 };
+    var terms: [129]Term = undefined;
+    for (terms[0..128], nodes[64..192]) |*term, node|
+        term.* = .{ .hash = node.hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+    terms[128] = .{ .hash = nodes[255].hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+
+    var m = try XorbMatches.init(&terms, &nodes);
+    for (64..192) |i| try std.testing.expectEqual(i, (try m.next(a)).?.offset);
+    try std.testing.expectEqual(0, m.budget);
+    try std.testing.expectEqual(255, (try m.next(a)).?.offset);
     try std.testing.expect(try m.next(a) == null);
 }
 
