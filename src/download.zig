@@ -9,6 +9,8 @@ const Download = @This();
 
 /// Plans verified local copies and remote fetches for one file.
 pub const File = @import("delta.zig").Cursor;
+/// Shares one file download with readers of its destination.
+pub const Fill = @import("fill.zig").Fill;
 /// Inclusive byte offsets. Both endpoints refer to bytes in the file.
 pub const ByteRange = @import("stream.zig").ByteRange;
 

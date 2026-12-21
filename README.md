@@ -436,6 +436,37 @@ Waiters retry if the producer is canceled. Other errors propagate. Once
 all readers finish, only the underlying source or a cache can serve a
 later hit.
 
+### Read a file while downloading it
+
+When a whole-file download is already planned, share its destination
+with range readers. Start one producer and route reads of that ID to the
+same `Fill`. The caller owns the temporary file, opened empty with
+`.read = true` and without append mode.
+
+```zig
+var fill: xet.Download.Fill = .{ .io = io, .file = file };
+var job = try io.concurrent(xet.Download.Fill.run, .{
+    &fill, &client, id, &buffer, .{},
+});
+defer _ = job.cancel(io) catch {};
+
+try fill.read(offset, dest);
+_ = try job.await(io);
+```
+
+The producer flushes the file. A read waits only for its bytes to reach
+the file, including out-of-order positional writes. Use `try
+fill.wait(offset, len)` to do your own positional I/O. There is no
+second CAS request or decoded cache requirement. A distant read can wait
+behind the write window. Use an independent range request when latency
+matters more than duplicate traffic.
+
+Early bytes are provisional. Check the producer result before trusting
+them or publishing the file. With `.base`, readers wait for verification
+because a failed reuse attempt can replace earlier writes. Keep the fill
+and file alive until all tasks finish. If readers are already waiting
+and the producer cannot start, call `fill.fail(err)`.
+
 ### Schedule requests yourself
 
 Pass a `Download.Source` to `Download.init` to supply a backend. The

@@ -233,11 +233,6 @@ pub const File = struct {
     pos: u64 = 0,
     whole: bool = false,
 
-    pub fn writeAll(self: *File, bytes: []const u8) !void {
-        try self.file.writePositionalAll(self.io, bytes, self.pos);
-        self.pos += bytes.len;
-    }
-
     pub fn read(src: File, bytes: []u8, offset: u64) !void {
         const n = src.file.readPositionalAll(src.io, bytes, src.pos + offset) catch |err| switch (err) {
             error.Canceled, error.SystemResources => return err,

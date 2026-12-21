@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const Compute = @import("compute.zig");
+const fill = @import("fill.zig");
 const metrics = @import("stats.zig");
 const budgets = @import("budget.zig");
 const constants = @import("constants.zig");
@@ -498,10 +499,10 @@ const frame_buffer_size = 2 * verify.frame_group * constants.max_chunk_size;
 // Reuse a smaller pair across a sequence of requests.
 const serial_buffer_size = frame_buffer_size / 2;
 
-const positional_workers = 8;
+pub const positional_workers = 8;
 
 pub fn fileWriter(w: *std.Io.Writer) ?*std.Io.File.Writer {
-    if (w.vtable.drain != std.Io.File.Writer.drain) return null;
+    if (w.vtable.drain != std.Io.File.Writer.drain and w.vtable.drain != fill.drain) return null;
     return @alignCast(@fieldParentPtr("interface", w));
 }
 
@@ -548,7 +549,7 @@ fn writeIndependent(
         .verifier = .{ .allocator = a, .chunks = opts.chunks },
     };
     defer file_hash.deinit();
-    var dest = file_hash.out;
+    var dest = Destination{ .out = out, .pos = out.pos };
     const width = @min(opts.window, positional_workers);
     // Use smaller buffers when many short local ranges share the window.
     const fragmented = opts.local != null and terms.len > width and length / terms.len < verify.parallel_threshold;
@@ -648,13 +649,25 @@ const Part = struct {
     ready: bool = false,
 };
 
+// Each worker has its own cursor. The coordinator advances the writer once.
+const Destination = struct {
+    out: *std.Io.File.Writer,
+    pos: u64,
+
+    fn writeAll(d: *Destination, bytes: []const u8) !void {
+        try d.out.file.writePositionalAll(d.out.io, bytes, d.pos);
+        fill.publish(d.out, d.pos, d.pos + bytes.len);
+        d.pos += bytes.len;
+    }
+};
+
 fn writeRange(
     a: std.mem.Allocator,
     compute: Compute,
     opener: stream.Opener,
     term: recon.Term,
     location: ?*const recon.Location,
-    dest: verify.File,
+    dest: Destination,
     slot: *Part,
     last: bool,
     bytes: usize,
@@ -715,6 +728,11 @@ pub fn streamFrames(
     if (!direct and capacity < constants.max_chunk_size) return error.BufferTooSmall;
     // Positional workers share the window. Keep their per-worker frame limit.
     const group: u32 = if (ordered) verify.frame_group else @intCast(capacity / constants.max_chunk_size);
+    // Let file readers see the header before decoding a full group.
+    var batch = if (@TypeOf(sink) == *Destination and sink.out.interface.vtable.drain == fill.drain)
+        @min(group, 3)
+    else
+        group;
     var ends: [2][verify.frame_group]u64 = undefined;
     var job: ?std.Io.Future(anyerror!void) = null;
     errdefer if (job) |*active| active.await(io) catch {};
@@ -723,7 +741,8 @@ pub fn streamFrames(
     var skip = term.range.start - loc.range.start;
     var total: u64 = 0;
     while (remaining != 0) {
-        const limit = @min(remaining, group);
+        const limit = @min(remaining, batch);
+        batch = group;
         const dest = if (direct)
             sink.buffer[sink.end..][0..@intCast(term.unpacked_length - total)]
         else

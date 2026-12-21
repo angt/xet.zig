@@ -1833,3 +1833,54 @@ test "HTTP send bounds a stalled connect unless timeouts are disabled" {
     t.timeout_ms = 0;
     try std.testing.expectError(error.ConnectionRefused, t.send(&http, .GET, uri, opts, null));
 }
+
+test "fill serves early and late readers from one HTTP download and propagates errors" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const data = "one transfer";
+    const hash = xet.hash.data(data);
+    const id = try xet.hash.file(a, &.{.{ .hash = hash, .size = data.len }});
+    var object = try xet.xorb.serialize(a, &.{.{ .data = data, .hash = hash }}, .none);
+    defer object.deinit(a);
+    var responses: [4]support.HttpResponse = @splat(.{});
+    var server = try support.Loopback.init(a, io, &responses);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const plan = try makeReconJson(a, url, &object, data.len, 0);
+    defer a.free(plan);
+    responses = .{ .{ .body = plan }, .{ .body = object.bytes }, .{ .body = plan }, .{ .body = object.bytes } };
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "tmp", .{ .read = true });
+    defer file.close(io);
+    var fill: xet.Download.Fill = .{ .io = io, .file = file };
+    var dest: [4]u8 = undefined;
+    var reader = try io.concurrent(xet.Download.Fill.read, .{ &fill, 1, &dest });
+    defer reader.cancel(io) catch {};
+    var buf: [32]u8 = undefined;
+    try t.expectEqual(data.len, try fill.run(&client, id, &buf, .{}));
+    try reader.await(io);
+    try t.expectEqualStrings(data[1..5], &dest);
+    try fill.read(8, &dest);
+    try t.expectEqualStrings(data[8..], &dest);
+    try t.expectError(error.InvalidRange, fill.read(9, &dest));
+    try t.expectError(error.InvalidRange, fill.read(std.math.maxInt(u64), &dest));
+
+    const bad = try tmp.dir.createFile(io, "bad", .{ .read = true });
+    defer bad.close(io);
+    var failed: xet.Download.Fill = .{ .io = io, .file = bad };
+    var waiting = try io.concurrent(xet.Download.Fill.wait, .{ &failed, 0, 100 });
+    defer waiting.cancel(io) catch {};
+    try t.expectError(error.HashMismatch, failed.run(&client, xet.hash.zero, &.{}, .{}));
+    try t.expectError(error.HashMismatch, waiting.await(io));
+    try t.expectError(error.HashMismatch, failed.read(0, &dest));
+    try server.finish();
+    try t.expectEqual(4, server.exchanges.items.len);
+}
