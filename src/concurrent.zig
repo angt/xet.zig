@@ -687,7 +687,7 @@ fn openRange(opener: stream.Opener, loc: recon.Location) !*std.Io.Reader {
     return opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
 }
 
-/// Decodes into the destination when it fits, otherwise alternates two group buffers.
+/// Decode directly when the term fits. Otherwise the caller supplies two frame groups.
 pub fn streamFrames(
     allocator: std.mem.Allocator,
     compute: Compute,
@@ -697,7 +697,7 @@ pub fn streamFrames(
     source: *std.Io.Reader,
     sink: anytype,
     target: anytype,
-    opts: struct { ends: ?[]u64 = null, buffer: ?[]u8 = null },
+    opts: struct { ends: ?[]u64 = null, buffer: []u8 = &.{} },
 ) !void {
     const io = compute.io;
     const range = loc.byte_range.?;
@@ -707,13 +707,12 @@ pub fn streamFrames(
         .limited64(try stream.rangeLength(range)),
         &buffer,
     );
-    const direct = @TypeOf(sink) == *std.Io.Writer and
-        sink.buffer.len - sink.end >= term.unpacked_length;
-    const data: []u8 = if (direct) &.{} else opts.buffer orelse try allocator.alloc(u8, frame_buffer_size);
-    defer if (opts.buffer == null) allocator.free(data);
-    const capacity = data.len / 2;
-    const group: u32 = if (direct) verify.frame_group else @intCast(capacity / constants.max_chunk_size);
-    std.debug.assert(group > 0 and group <= verify.frame_group);
+    const ordered = @TypeOf(sink) == *std.Io.Writer;
+    const direct = ordered and sink.unusedCapacityLen() >= term.unpacked_length;
+    const capacity = opts.buffer.len / 2;
+    if (!direct and capacity < constants.max_chunk_size) return error.BufferTooSmall;
+    // Positional workers share the window. Keep their per-worker frame limit.
+    const group: u32 = if (ordered) verify.frame_group else @intCast(capacity / constants.max_chunk_size);
     var ends: [2][verify.frame_group]u64 = undefined;
     var job: ?std.Io.Future(anyerror!void) = null;
     defer if (job) |*active| active.await(io) catch {};
@@ -722,25 +721,22 @@ pub fn streamFrames(
     var skip = term.range.start - loc.range.start;
     var total: u64 = 0;
     while (remaining != 0) {
-        const count = @min(remaining, group);
+        const limit = @min(remaining, group);
         const dest = if (direct)
             sink.buffer[sink.end..][0..@intCast(term.unpacked_length - total)]
         else
-            data[slot * capacity ..][0..capacity];
+            opts.buffer[slot * capacity ..][0..capacity];
         var out: std.Io.Writer = .fixed(dest);
-        total += xorb.decodeFrames(
-            allocator,
-            &limited.interface,
-            skip,
-            skip + count,
-            null,
-            &out,
-            ends[slot][0..count],
-        ) catch |err| switch (err) {
+        const decoded = xorb.decodeFrames(allocator, &limited.interface, skip, skip + limit, &out, .{
+            .ends = ends[slot][0..limit],
+            .bounded = ordered and !direct,
+        }) catch |err| switch (err) {
             error.ReadFailed => return opener.readError(source, err),
             error.WriteFailed => return error.SizeMismatch,
             else => return err,
         };
+        const count = decoded.count;
+        total += decoded.bytes;
         if (total > term.unpacked_length) return error.SizeMismatch;
         if (opts.ends) |offsets| {
             const start = offsets.len - remaining;
@@ -867,12 +863,14 @@ pub fn consumePrepared(
     const width = if (local != null) @min(opts.window, 4) else opts.window;
     var serial = local == null and (limit == 0 or width == 1 or (repeatable and plan.terms.len == 1));
     var largest: u32 = 0;
+    var large_local = false;
     var reuse: Reuse = .{};
     defer reuse.deinit(allocator);
     var run_head: ?*const recon.Term = null;
     for (terms, first..) |*term, i| {
         largest = @max(largest, term.unpacked_length);
         if (offsets != null and offsets.?[i] != null) {
+            if (term.unpacked_length > serial_buffer_size) large_local = true;
             run_head = null;
             continue;
         }
@@ -930,6 +928,8 @@ pub fn consumePrepared(
         .skip = skip,
     };
     const window = if (serial or limit == 0) 1 else @min(terms.len, width);
+    // Large local ranges alternate two full reads during verification.
+    const scratch: usize = if (limit >= frame_buffer_size and (window > 1 or large_local)) frame_buffer_size else serial_buffer_size;
     // Only grow a local read when it cannot compete with queued terms.
     const block = if (window == 1) @min(largest, serial_buffer_size, limit) else 0;
     const tasks = try allocator.alloc(TermTask, window);
@@ -984,7 +984,7 @@ pub fn consumePrepared(
                 0
             else if (!hash_terms)
                 @intCast(try stream.rangeLength(task.location.byte_range.?))
-            else if (streaming) @min(task.size, frame_buffer_size) else task.size;
+            else if (streaming) @min(task.size, scratch) else task.size;
             room = opts.reserve(io, &staged, bytes);
             if (!room and !at_head) {
                 next = start;
@@ -1033,21 +1033,21 @@ pub fn consumePrepared(
             const check = if (verifier) |*v| v else null;
             for (task.run) |part| try r.write(&context, &reuse, check, part);
         } else if (!task.prefetched) {
+            // A single slot can reuse the same storage across local and remote runs.
+            const direct = task.base == null and sink.unusedCapacityLen() >= task.size;
+            try task.resize(if (direct) 0 else @min(task.size, scratch));
             if (task.base) |src| {
-                try task.resize(@min(task.size, frame_buffer_size));
-                var ends: [64]u64 = undefined;
-                if (task.localFrames(&ends)) |frames| {
-                    try src.read(task.data, 0);
-                    try verify.feedFrames(ends.len, &verifier.?, cpu, task.data, frames);
-                    try sink.writeAll(task.data);
-                } else try src.scan(&verifier.?, task.size, task.data, verifier.?.output, .{ .compute = cpu });
+                var ends: [verify.local_frames]u64 = undefined;
+                try src.scan(&verifier.?, task.size, task.data, sink, .{
+                    .compute = cpu,
+                    .ends = task.localFrames(&ends),
+                });
             } else {
+                defer if (window > 1) task.releaseBuffer();
                 const loc = task.location.*;
                 const source = try openRange(opener, loc);
                 defer opener.close(source);
-                const buf: ?[]u8 = if (task.buffer.len >= frame_buffer_size) task.buffer[0..frame_buffer_size] else null;
-                if (buf == null and local != null and sink.unusedCapacityLen() < task.size) task.releaseBuffer();
-                try streamFrames(allocator, cpu, opener, term, loc, source, sink, &verifier.?, .{ .buffer = buf });
+                try streamFrames(allocator, cpu, opener, term, loc, source, sink, &verifier.?, .{ .buffer = task.data });
             }
             context.written += task.size;
         } else if (task.direct) {
@@ -2793,25 +2793,26 @@ test "one request shares frame buffers across terms and falls back before openin
     const file = try tmp.dir.createFile(io, "base", .{ .read = true });
     defer file.close(io);
     const size = terms[0].unpacked_length;
-    try file.writePositionalAll(io, input[0..size], 17);
+    try file.writePositionalAll(io, input, 17);
     const base: Local = .{ .file = file, .offsets = &.{ 17, null, null } };
-    const scratch = try a.alloc(u8, frame_buffer_size + (1 << 20));
+    const scratch = try a.alloc(u8, serial_buffer_size + (1 << 20));
     defer a.free(scratch);
     var budget: budgets.Budget = .{ .requests = 1, .staging_bytes = serial_buffer_size };
     var opts: ConsumeOptions = .{ .budget = &budget, .window = 1 };
-    const Mode = enum { enabled, disabled, busy, inline_cpu, small_allocator, local };
+    const Mode = enum { enabled, disabled, busy, inline_cpu, small_allocator, local, local_tail };
     for (std.enums.values(Mode)) |mode| {
         src.output.clearRetainingCapacity();
         src.opens.store(0, .monotonic);
-        const capacity = switch (mode) {
-            .small_allocator => 1 << 20,
-            .local => scratch.len,
-            else => serial_buffer_size + (1 << 20),
-        };
+        const capacity = if (mode == .small_allocator) 1 << 20 else scratch.len;
         var arena = std.heap.FixedBufferAllocator.init(scratch[0..capacity]);
         var progress: metrics.Progress = .{};
         opts.progress = &progress;
-        opts.local = if (mode == .local) base else null;
+        // Two large remote terms followed by a local tail must also fit in one slot.
+        opts.local = switch (mode) {
+            .local => base,
+            .local_tail => .{ .file = file, .offsets = &.{ null, null, 17 + input.len - 7 } },
+            else => null,
+        };
         var nodes: std.ArrayList(hashing.Node) = .empty;
         opts.chunks = &nodes;
         opts.prefetch_bytes = if (mode == .disabled) 0 else serial_buffer_size;
@@ -2820,9 +2821,10 @@ test "one request shares frame buffers across terms and falls back before openin
         budget.staged = before;
         try std.testing.expectEqual(input.len, try consumeFile(arena.threadSafeAllocator(), io, &plan, opener, &src.writer, opts));
         try std.testing.expectEqual(before, budget.staged);
-        try std.testing.expectEqual(mode == .enabled or mode == .local, arena.end_index >= serial_buffer_size);
-        try std.testing.expectEqual(if (mode == .local) size else 0, progress.reused);
-        try std.testing.expectEqual(terms.len - @intFromBool(mode == .local), src.opens.load(.monotonic));
+        try std.testing.expectEqual(mode == .enabled or opts.local != null, arena.end_index >= serial_buffer_size);
+        const reused: u64 = if (mode == .local) size else if (mode == .local_tail) 7 else 0;
+        try std.testing.expectEqual(reused, progress.reused);
+        try std.testing.expectEqual(terms.len - @intFromBool(opts.local != null), src.opens.load(.monotonic));
         try std.testing.expectEqualSlices(u8, input, src.output.items);
         try std.testing.expectEqual(canonical.len, nodes.items.len);
         for (canonical, nodes.items) |chunk, node| try std.testing.expectEqual(chunk.node(), node);

@@ -613,13 +613,13 @@ pub fn tryConsumeOpened(
     try e.allocate(c.allocator);
     const data = e.data();
     var out: Io.Writer = .fixed(data);
-    const n = @import("xorb.zig").decodeFrames(a, reader, term.range.start - base, term.range.end - base, null, &out, e.ends()) catch |err|
+    const decoded = @import("xorb.zig").decodeFrames(a, reader, term.range.start - base, term.range.end - base, &out, .{ .ends = e.ends() }) catch |err|
         return if (err == error.WriteFailed) error.SizeMismatch else err;
-    if (n != data.len or out.end != data.len) return error.SizeMismatch;
+    if (decoded.bytes != data.len or out.end != data.len) return error.SizeMismatch;
     var verifier: verify.Verifier = .{ .allocator = a, .chunks = chunks };
     defer verifier.deinit();
     try verifier.finishWith(data, id);
-    b.publish(&.{term}, id, n);
+    b.publish(&.{term}, id, decoded.bytes);
     try sink.writeAll(data);
     return true;
 }

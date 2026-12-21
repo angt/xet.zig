@@ -15,6 +15,9 @@ pub const parallel_threshold = 4 * 1024 * 1024;
 /// Number of decoded frames verified in one group
 pub const frame_group = 16;
 
+/// Maximum number of chunk boundaries to check in a coalesced local read.
+pub const local_frames = 64;
+
 /// A worker records complete chunks. Only the file verifier builds the tree.
 pub const Collector = struct {
     allocator: std.mem.Allocator,
@@ -250,7 +253,8 @@ pub const File = struct {
 
     // Only a whole-file scan ends the last chunk. A local range leaves it open.
     pub fn scan(src: File, dest: *Verifier, size: u64, buffer: []u8, writer: ?*Io.Writer, opts: struct {
-        compute: ?Compute = null,
+        compute: Compute,
+        ends: ?[]const u64 = null,
         chunks: ?*std.ArrayList(chunker.Chunk) = null,
         progress: ?*std.atomic.Value(u64) = null,
     }) !void {
@@ -262,9 +266,13 @@ pub const File = struct {
         while (part.len != 0) {
             offset += part.len;
             const next = spare[0..@min(size - offset, spare.len)];
-            var job = if (next.len != 0) src.io.async(advance, .{ src, offset, next, writer, part }) else null;
+            const overlap = next.len != 0 or (!src.whole and opts.compute.width(part.len) > 1);
+            var job = if (overlap) src.io.async(advance, .{ src, offset, next, writer, part }) else null;
             errdefer if (job) |*work| work.cancel(src.io) catch {};
-            try collect(dest, opts.compute, part, src.whole and offset == size, opts.chunks);
+            if (opts.ends) |ends| {
+                std.debug.assert(!src.whole and size == part.len);
+                try feedFrames(local_frames, dest, opts.compute, part, ends);
+            } else try collect(dest, opts.compute, part, src.whole and offset == size, opts.chunks);
             if (job) |*work| try work.await(src.io) else if (writer) |out| try out.writeAll(part);
             if (opts.progress) |p| metrics.add(p, part.len);
             spare = part;
@@ -298,7 +306,7 @@ fn collect(dest: anytype, compute: ?Compute, input: []const u8, final: bool, chu
     }
 }
 
-pub fn feedFrames(comptime capacity: usize, dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {
+fn feedFrames(comptime capacity: usize, dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {
     if (ends.len > capacity or dest.chunker.strategy != null or compute.width(input.len) == 1 or
         (dest.chunker.pending.items.len != 0 and !dest.chunker.returned_pending))
     {

@@ -723,15 +723,14 @@ pub fn decodeLocatedFrames(
     if (!covers(location, term)) return error.MissingLocation;
     if (!hasUsableRange(location)) return error.InvalidRange;
     const base = if (location.byte_range == null) 0 else location.range.start;
-    return xorb.decodeFrames(
+    return (try xorb.decodeFrames(
         allocator,
         source,
         term.range.start - base,
         term.range.end - base,
-        null,
         sink,
-        ends,
-    );
+        .{ .ends = ends },
+    )).bytes;
 }
 
 fn decodeTermAt(

@@ -498,23 +498,22 @@ pub fn decodeStreamSized(
     expected: ?[]const ExpectedChunk,
     sink: *std.Io.Writer,
 ) !u64 {
-    return decodeFrames(allocator, source, start, end, expected, sink, null);
+    return (try decodeFrames(allocator, source, start, end, sink, .{ .expected = expected })).bytes;
 }
 
-/// Decodes `[start, end)` and returns the decoded byte count. If supplied, `expected`
-/// checks frame sizes and `ends` receives the cumulative decoded end of each frame.
+/// Decode [start, end), recording cumulative byte offsets in ends. In bounded
+/// mode, leave the next frame unread once a maximum-size frame may no longer fit.
 pub fn decodeFrames(
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
     start: u32,
     end: u32,
-    expected: ?[]const ExpectedChunk,
     sink: *std.Io.Writer,
-    ends: ?[]u64,
-) !u64 {
+    opts: struct { expected: ?[]const ExpectedChunk = null, ends: ?[]u64 = null, bounded: bool = false },
+) !struct { bytes: u64, count: u32 } {
     if (start >= end) return error.InvalidRange;
-    if (ends) |offsets| if (offsets.len != end - start) return error.SizeMismatch;
-    if (expected) |chunks| {
+    if (opts.ends) |offsets| if (offsets.len != end - start) return error.SizeMismatch;
+    if (opts.expected) |chunks| {
         if (chunks.len != end - start) return error.SizeMismatch;
     }
     var compressed: std.ArrayList(u8) = .empty;
@@ -524,6 +523,7 @@ pub fn decodeFrames(
     var total: u64 = 0;
     var index: u32 = 0;
     while (index < end) : (index += 1) {
+        if (opts.bounded and index > start and sink.unusedCapacityLen() < constants.max_chunk_size) break;
         var header: [8]u8 = undefined;
         try readExact(source, &header);
         if (header[0] != 0) return error.UnsupportedVersion;
@@ -535,7 +535,7 @@ pub fn decodeFrames(
             try discardExact(source, compressed_size);
             continue;
         }
-        if (expected) |chunks| {
+        if (opts.expected) |chunks| {
             if (raw_size != chunks[index - start].size) return error.SizeMismatch;
         }
 
@@ -592,9 +592,9 @@ pub fn decodeFrames(
                 total += raw_size;
             },
         }
-        if (ends) |offsets| offsets[index - start] = total;
+        if (opts.ends) |offsets| offsets[index - start] = total;
     }
-    return total;
+    return .{ .bytes = total, .count = index - start };
 }
 
 /// Checks that `input` is a complete Xorb with hash `expected`
