@@ -717,7 +717,7 @@ pub fn streamFrames(
     const group: u32 = if (ordered) verify.frame_group else @intCast(capacity / constants.max_chunk_size);
     var ends: [2][verify.frame_group]u64 = undefined;
     var job: ?std.Io.Future(anyerror!void) = null;
-    defer if (job) |*active| active.await(io) catch {};
+    errdefer if (job) |*active| active.await(io) catch {};
     var slot: usize = 0;
     var remaining = term.range.end - term.range.start;
     var skip = term.range.start - loc.range.start;
@@ -747,11 +747,7 @@ pub fn streamFrames(
             const base = total - out.end;
             for (offsets[start..][0..count], ends[slot][0..count]) |*dst, end| dst.* = base + end;
         }
-        if (job) |*active| {
-            const result = active.await(io);
-            job = null;
-            try result;
-        }
+        if (job) |*active| try active.await(io);
         job = if (@TypeOf(target) == []hashing.Node)
             io.async(verify.Verifier.prepareFrames, .{
                 compute, out.buffered(), ends[slot][0..count], target[target.len - remaining ..][0..count],
@@ -771,11 +767,7 @@ pub fn streamFrames(
         error.ReadFailed,
     );
     if (limited.remaining != .nothing) return error.InvalidSize;
-    if (job) |*active| {
-        const result = active.await(io);
-        job = null;
-        try result;
-    }
+    if (job) |*active| try active.await(io);
 }
 
 // Keep one verifier across terms, including split chunks and a short tail.

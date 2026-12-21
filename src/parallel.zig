@@ -16,10 +16,15 @@ pub fn forEach(io: std.Io, lanes: usize, count: usize, comptime work: anytype, a
     };
     var next = std.atomic.Value(usize).init(0);
     var tasks: [Compute.max_lanes - 1]std.Io.Future(void) = undefined;
-    const jobs = tasks[0 .. lanes - 1];
-    for (jobs) |*job| job.* = io.async(Worker.run, .{ &next, count, args });
+    var active: usize = 0;
+    defer for (tasks[0..active]) |*task| task.await(io);
+    for (tasks[0 .. lanes - 1]) |*task| {
+        task.* = io.async(Worker.run, .{ &next, count, args });
+        active += 1;
+        // A busy runtime can run the worker inline and drain the queue.
+        if (next.load(.monotonic) >= count) return;
+    }
     Worker.run(&next, count, args);
-    for (jobs) |*job| job.await(io);
 }
 
 test "parallel and inline workers process each slot exactly once" {

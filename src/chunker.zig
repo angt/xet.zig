@@ -316,6 +316,11 @@ const Candidates = struct {
     offsets: [128]u32 = undefined,
     count: usize = 0,
 
+    fn scanLane(lanes: []Candidates, input: []const u8, i: usize) void {
+        const stride = input.len / lanes.len;
+        lanes[i].scan(input, i * stride, if (i + 1 == lanes.len) input.len else (i + 1) * stride);
+    }
+
     fn scan(self: *Candidates, input: []const u8, start: usize, end: usize) void {
         var hash = gearHash(input[start -| 64..start]);
         var i = start;
@@ -395,17 +400,9 @@ pub const Batch = struct {
             }
         }
 
-        const io = compute.io;
         const lanes = compute.width(input.len);
         var candidates: [Compute.max_lanes]Candidates = @splat(.{});
-        var tasks: [Compute.max_lanes - 1]std.Io.Future(void) = undefined;
-        const jobs = tasks[0 .. lanes - 1];
-        const stride = input.len / lanes;
-        for (jobs, 0..) |*job, i| {
-            job.* = io.async(Candidates.scan, .{ &candidates[i], input, i * stride, (i + 1) * stride });
-        }
-        candidates[jobs.len].scan(input, jobs.len * stride, input.len);
-        for (jobs) |*job| job.await(io);
+        parallel.forEach(compute.io, lanes, lanes, Candidates.scanLane, .{ candidates[0..lanes], input });
         var count = reused;
         var start: usize = 0;
         for (candidates[0..lanes]) |*lane| {
@@ -420,7 +417,7 @@ pub const Batch = struct {
         while (input.len - start >= constants.max_chunk_size)
             self.cut(input, &start, &count, start + constants.max_chunk_size);
         const chunks = self.chunks[0..count];
-        hashBatch(io, chunks[reused..], lanes);
+        hashBatch(compute.io, chunks[reused..], lanes);
         return chunks;
     }
 
