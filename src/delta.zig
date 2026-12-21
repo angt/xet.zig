@@ -154,6 +154,8 @@ pub const Cursor = struct {
     pub const ExpectedChunk = recon.ExpectedChunk;
     /// One range of chunks inside one Xorb
     pub const Term = recon.Term;
+    /// Maps target terms to candidate byte offsets in a previous file.
+    pub const reuseOffsets = recon.reuseOffsets;
     /// Where one Xorb range can be read from
     pub const Location = recon.Location;
     /// Opens readers for transport requests

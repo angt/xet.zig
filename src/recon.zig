@@ -266,48 +266,76 @@ pub const XorbMatches = struct {
     }
 };
 
+// Borrow the terms and reuse one index for both ends of a range.
+const Edge = enum {
+    start,
+    end,
+
+    fn chunk(edge: Edge, t: *const Term) u32 {
+        return if (edge == .start) t.range.start else t.range.end;
+    }
+
+    pub fn hash(edge: Edge, t: *const Term) u64 {
+        return std.hash.Wyhash.hash(edge.chunk(t), &t.hash);
+    }
+
+    pub fn eql(edge: Edge, a: *const Term, b: *const Term) bool {
+        return edge.chunk(a) == edge.chunk(b) and hashing.eql(a.hash, b.hash);
+    }
+};
+
 /// Finds whole terms, prefixes and suffixes backed by the same Xorb chunks.
-/// An interior slice needs frame lengths that a CAS plan does not provide.
+/// Offsets are relative to the first byte of `old`. Free the returned slice
+/// with `a`. A null entry needs a fetch. Returns null when nothing matches.
+/// These are unverified hints. Always verify the reconstructed file.
 pub fn reuseOffsets(a: std.mem.Allocator, old: []const Term, target: []const Term) !?[]?u64 {
-    const Edge = struct { hash: hashing.Hash, chunk: u32, end: bool };
-    const Span = struct { offset: u64, size: u32, count: u32 };
-    var edges: std.AutoHashMapUnmanaged(Edge, Span) = .empty;
-    defer edges.deinit(a);
-    var pos: u64 = 0;
-    for (old) |term| {
-        try validateTermRange(term);
-        const count = term.range.end - term.range.start;
-        for ([_]bool{ false, true }) |end| {
-            const entry = try edges.getOrPut(a, .{
-                .hash = term.hash,
-                .chunk = if (end) term.range.end else term.range.start,
-                .end = end,
-            });
-            if (!entry.found_existing or count > entry.value_ptr.count)
-                entry.value_ptr.* = .{ .offset = pos, .count = count, .size = term.unpacked_length };
+    // A base with the target ID can be read in order, even with repeated terms.
+    if (old.len != 0 and old.ptr == target.ptr and old.len == target.len) {
+        const offsets = try a.alloc(?u64, target.len);
+        errdefer a.free(offsets);
+        var pos: u64 = 0;
+        for (old, offsets) |term, *offset| {
+            try validateTermRange(term);
+            offset.* = pos;
+            pos = std.math.add(u64, pos, term.unpacked_length) catch return error.InvalidSize;
         }
-        pos = std.math.add(u64, pos, term.unpacked_length) catch return error.InvalidSize;
+        return offsets;
     }
     var offsets: ?[]?u64 = null;
     errdefer if (offsets) |items| a.free(items);
-    for (target, 0..) |term, i| {
-        try validateTermRange(term);
-        const count = term.range.end - term.range.start;
-        for ([_]bool{ false, true }) |end| {
-            const span = edges.get(.{
-                .hash = term.hash,
-                .chunk = if (end) term.range.end else term.range.start,
-                .end = end,
-            }) orelse continue;
-            if (count > span.count or term.unpacked_length > span.size) continue;
-            if ((count == span.count) != (term.unpacked_length == span.size)) continue;
+    var index: std.HashMapUnmanaged(*const Term, u64, Edge, std.hash_map.default_max_load_percentage) = .empty;
+    defer index.deinit(a);
+    var missing = target.len;
+    for ([_]Edge{ .start, .end }) |edge| {
+        index.clearRetainingCapacity();
+        var pos: u64 = 0;
+        for (old) |*term| {
+            const count = try termChunkCount(term.*);
+            const entry = try index.getOrPutContext(a, term, edge);
+            // Keep the longest span at this edge, preferring the first on ties.
+            const prev = entry.key_ptr.*;
+            if (!entry.found_existing or count > prev.range.end - prev.range.start) {
+                entry.key_ptr.* = term;
+                entry.value_ptr.* = pos;
+            }
+            pos = std.math.add(u64, pos, term.unpacked_length) catch return error.InvalidSize;
+        }
+        for (target, 0..) |*term, i| {
+            if (offsets != null and offsets.?[i] != null) continue;
+            const count = try termChunkCount(term.*);
+            const entry = index.getEntryContext(term, edge) orelse continue;
+            const span = entry.key_ptr.*;
+            const n = span.range.end - span.range.start;
+            if (count > n or term.unpacked_length > span.unpacked_length) continue;
+            if ((count == n) != (term.unpacked_length == span.unpacked_length)) continue;
             if (offsets == null) {
                 offsets = try a.alloc(?u64, target.len);
                 @memset(offsets.?, null);
             }
-            offsets.?[i] = span.offset + if (end) span.size - term.unpacked_length else 0;
-            break;
+            offsets.?[i] = entry.value_ptr.* + if (edge == .end) span.unpacked_length - term.unpacked_length else 0;
+            missing -= 1;
         }
+        if (missing == 0) break;
     }
     return offsets;
 }
@@ -3082,6 +3110,33 @@ test "reuse follows moved ranges and requires a shared edge" {
     defer a.free(items);
     try std.testing.expectEqualSlices(?u64, &.{ 29, null, 7, 0, 7, null }, items);
     try std.testing.expect(try reuseOffsets(a, &.{first}, &.{whole}) == null);
+}
+
+test "reusing the same plan reads repeated terms in order without an index" {
+    const term: Term = .{ .hash = hashing.zero, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 7 };
+    const terms = [_]Term{ term, term, term };
+    var storage: [terms.len]?u64 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(std.mem.asBytes(&storage));
+    const a = fixed.allocator();
+    const offsets = (try reuseOffsets(a, &terms, &terms)).?;
+    defer a.free(offsets);
+    try std.testing.expectEqualSlices(?u64, &.{ 0, 7, 14 }, offsets);
+}
+
+test "reuse selects the widest span and prefers a matching start" {
+    const a = std.testing.allocator;
+    const prefix: Term = .{ .hash = hashing.zero, .range = .{ .start = 1, .end = 2 }, .unpacked_length = 10 };
+    const whole: Term = .{ .hash = hashing.zero, .range = .{ .start = 1, .end = 5 }, .unpacked_length = 40 };
+    const suffix: Term = .{ .hash = hashing.zero, .range = .{ .start = 4, .end = 5 }, .unpacked_length = 10 };
+    const old = [_]Term{ prefix, suffix, whole, whole };
+    const target = [_]Term{
+        .{ .hash = hashing.zero, .range = .{ .start = 1, .end = 4 }, .unpacked_length = 30 },
+        .{ .hash = hashing.zero, .range = .{ .start = 2, .end = 5 }, .unpacked_length = 30 },
+        suffix,
+    };
+    const offsets = (try reuseOffsets(a, &old, &target)).?;
+    defer a.free(offsets);
+    try std.testing.expectEqualSlices(?u64, &.{ 20, 30, 10 }, offsets);
 }
 
 test "cold reuse verifies complete Xorbs at both ends of a resized file" {

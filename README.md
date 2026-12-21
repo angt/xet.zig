@@ -547,6 +547,14 @@ defer owned.deinit(client.allocator);
 const n = try owned.plan.write(allocator, client.opener(), sink);
 ```
 
+For a custom backend, `xet.Download.File.reuseOffsets(allocator, old,
+target)` matches two slices of `Download.File.Term` without fetching
+data. Each target term gets a byte offset from the start of `old` or
+`null` for a miss. Free the slice with the same allocator. The call
+returns `null` if nothing matches. A prefix or suffix can match a larger
+term. An interior slice would need individual chunk sizes. Verify the
+assembled file against its expected ID.
+
 ## Read an immutable pack
 
 Build a pack from one `xet.Pack.Entry` per distinct file ID. The client
