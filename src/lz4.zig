@@ -27,13 +27,10 @@ fn lenSize(n: usize) usize {
 }
 
 fn writeLen(dst: []u8, pos: *usize, n: usize) void {
-    var left = n;
-    while (left >= 255) : (left -= 255) {
-        dst[pos.*] = 255;
-        pos.* += 1;
-    }
-    dst[pos.*] = @intCast(left);
-    pos.* += 1;
+    const end = pos.* + n / 255;
+    @memset(dst[pos.*..end], 255);
+    dst[end] = @intCast(n % 255);
+    pos.* = end + 1;
 }
 
 fn writeSeq(
@@ -111,14 +108,11 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
 
         const limit = input.len - last_literals;
         var len: usize = 4;
-        while (pos + len + 8 <= limit) {
-            const diff = std.mem.readInt(u64, input[pos + len ..][0..8], .little) ^
-                std.mem.readInt(u64, input[prev + len ..][0..8], .little);
-            if (diff != 0) {
-                len += @ctz(diff) >> 3;
-                break;
-            }
-            len += 8;
+        const Block = @Vector(32, u8);
+        while (pos + len + 32 <= limit) : (len += 32) {
+            const a: Block = input[pos + len ..][0..32].*;
+            const b: Block = input[prev + len ..][0..32].*;
+            if (@reduce(.Or, a != b)) break;
         }
         while (pos + len < limit and input[prev + len] == input[pos + len]) : (len += 1) {}
         if (!writeSeq(dst, &out_pos, input[anchor..pos], .{
@@ -436,7 +430,7 @@ test "block decoder handles non-overlapping and repeating matches" {
     var prefix: [128]u8 = undefined;
     for (&prefix, 0..) |*byte, index| byte.* = @truncate(index *% 73 +% 11);
     for ([_]usize{ 1, 2, 3, 4, 7, 16, 64, 128 }) |offset| {
-        for ([_]usize{ 4, 5, 15, 16, 19, 20, 64, 255, 1024 }) |match_length| {
+        for ([_]usize{ 4, 5, 15, 16, 19, 20, 64, 255, 273, 274, 275, 529, 1024 }) |match_length| {
             var encoded_buf: [256]u8 = undefined;
             var encoded_len: usize = 0;
             try std.testing.expect(writeSeq(&encoded_buf, &encoded_len, prefix[0..offset], .{
