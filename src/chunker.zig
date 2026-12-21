@@ -2,6 +2,7 @@
 //! a complete in-memory file.
 
 const std = @import("std");
+const parallel = @import("parallel.zig");
 const Compute = @import("compute.zig");
 const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
@@ -435,31 +436,18 @@ pub const Batch = struct {
 /// Computes the hashes of chunks with known boundaries.
 pub fn hashBatch(io: std.Io, chunks: []Chunk, width: usize) void {
     const lanes = @min(width, Compute.max_lanes);
-    if (lanes <= 1 or chunks.len < lanes) return hashChunks(chunks);
-    // Chunk lengths vary by up to 16x. Let each lane take the next free chunk.
-    var index = std.atomic.Value(usize).init(0);
-    var tasks: [Compute.max_lanes - 1]std.Io.Future(void) = undefined;
-    const jobs = tasks[0 .. lanes - 1];
-    for (jobs) |*job| job.* = io.async(hashNext, .{ chunks, &index });
-    hashNext(chunks, &index);
-    for (jobs) |*job| job.await(io);
-}
-
-fn hashNext(chunks: []Chunk, index: *std.atomic.Value(usize)) void {
-    while (true) {
-        const n = index.fetchAdd(1, .monotonic);
-        if (n >= chunks.len) return;
-        chunks[n].hash = hashing.data(chunks[n].data);
-    }
-}
-
-fn hashChunks(chunks: []Chunk) void {
+    if (lanes > 1 and chunks.len >= lanes)
+        return parallel.forEach(io, lanes, chunks.len, hashChunk, .{chunks});
     for (chunks, 0..) |*chunk, i| {
         chunk.hash = if (i != 0 and equalBytes(chunks[i - 1].data, chunk.data))
             chunks[i - 1].hash
         else
             hashing.data(chunk.data);
     }
+}
+
+fn hashChunk(chunks: []Chunk, i: usize) void {
+    chunks[i].hash = hashing.data(chunks[i].data);
 }
 
 /// Iterates one input fragment with optional parallel hashing. Keep the iterator at a

@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const metrics = @import("stats.zig");
+const parallel = @import("parallel.zig");
 const Compute = @import("compute.zig");
 const hashing = @import("hash.zig");
 const chunker = @import("chunker.zig");
@@ -130,35 +131,25 @@ pub const Verifier = struct {
         }
     }
 
-    fn hashFrames(input: []const u8, ends: []const u64, start: usize, nodes: []hashing.Node) void {
-        var begin: usize = if (start == 0) 0 else @intCast(ends[start - 1]);
-        for (nodes, ends[start..][0..nodes.len]) |*node, end| {
-            const frame = input[begin..@intCast(end)];
-            node.* = if (chunker.isCompleteChunk(frame))
-                .{ .hash = hashing.data(frame), .size = frame.len }
-            else
-                .{ .hash = undefined, .size = 0 };
-            begin = @intCast(end);
-        }
+    fn hashFrame(input: []const u8, ends: []const u64, frames: []hashing.Node, i: usize) void {
+        const begin: usize = if (i == 0) 0 else @intCast(ends[i - 1]);
+        const frame = input[begin..@intCast(ends[i])];
+        frames[i] = if (chunker.isCompleteChunk(frame))
+            .{ .hash = hashing.data(frame), .size = frame.len }
+        else
+            .{ .hash = undefined, .size = 0 };
     }
 
     /// One slot per decoded frame. A zero size requires normal streaming verification.
     pub fn prepareFrames(compute: ?Compute, input: []const u8, ends: []const u64, frames: []hashing.Node) anyerror!void {
         if (frames.len != ends.len) return error.SizeMismatch;
         try validateFrames(input, ends);
-        const lanes = if (compute) |c| @min(4, c.width(input.len)) else 1;
-        if (lanes == 1 or frames.len < lanes) return hashFrames(input, ends, 0, frames);
-        const io = compute.?.io;
-        var tasks: [3]std.Io.Future(void) = undefined;
-        const jobs = tasks[0 .. lanes - 1];
-        var start: usize = 0;
-        for (jobs, 1..) |*job, i| {
-            const end = i * frames.len / lanes;
-            job.* = io.async(hashFrames, .{ input, ends, start, frames[start..end] });
-            start = end;
+        if (compute) |c| {
+            const lanes = @min(4, c.width(input.len));
+            if (lanes > 1 and frames.len >= lanes)
+                return parallel.forEach(c.io, lanes, frames.len, hashFrame, .{ input, ends, frames });
         }
-        hashFrames(input, ends, start, frames[start..]);
-        for (jobs) |*job| job.await(io);
+        for (0..frames.len) |i| hashFrame(input, ends, frames, i);
     }
 
     fn validateFrames(input: []const u8, ends: []const u64) !void {
