@@ -34,7 +34,7 @@ pub const Collector = struct {
     }
 
     pub fn updateFrames(self: *Collector, compute: Compute, input: []const u8, ends: []const u64) anyerror!void {
-        return feedFrames(self, compute, input, ends);
+        return feedFrames(frame_group, self, compute, input, ends);
     }
 
     pub fn finish(self: *Collector) !void {
@@ -172,7 +172,7 @@ pub const Verifier = struct {
 
     /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
     pub fn updateFrames(self: *Verifier, compute: Compute, input: []const u8, ends: []const u64) anyerror!void {
-        return feedFrames(self, compute, input, ends);
+        return feedFrames(frame_group, self, compute, input, ends);
     }
 
     fn write(self: *Verifier, input: []const u8) !void {
@@ -307,21 +307,30 @@ fn collect(dest: anytype, compute: ?Compute, input: []const u8, final: bool, chu
     }
 }
 
-fn feedFrames(dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {
-    if (ends.len > frame_group or dest.chunker.strategy != null or compute.width(input.len) == 1 or
+pub fn feedFrames(comptime capacity: usize, dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {
+    if (ends.len > capacity or dest.chunker.strategy != null or compute.width(input.len) == 1 or
         (dest.chunker.pending.items.len != 0 and !dest.chunker.returned_pending))
     {
         try Verifier.validateFrames(input, ends);
         return feedBatch(dest, compute, input);
     }
-    var nodes: [frame_group]hashing.Node = undefined;
+    var nodes: [capacity]hashing.Node = undefined;
     const frames = nodes[0..ends.len];
     try Verifier.prepareFrames(compute, input, ends, frames);
     var pos: usize = 0;
-    for (frames) |node| {
-        if (node.size == 0) break;
+    for (frames, ends) |node, end| {
+        if (node.size == 0) continue;
+        // Rechunk the gap. A prepared hash is usable only at a canonical cut.
+        const start: usize = @intCast(end - node.size);
+        while (pos < start) {
+            const result = try dest.chunker.next(dest.allocator, input[pos..], false);
+            const chunk = result.chunk orelse return;
+            try dest.addNode(chunk.node());
+            pos += result.consumed;
+        }
+        if (pos != start) continue;
         try dest.addNode(node);
-        pos += @intCast(node.size);
+        pos = @intCast(end);
     }
     if (pos < input.len) try feedBatch(dest, compute, input[pos..]);
 }

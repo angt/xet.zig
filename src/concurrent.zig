@@ -1035,7 +1035,12 @@ pub fn consumePrepared(
         } else if (!task.prefetched) {
             if (task.base) |src| {
                 try task.resize(@min(task.size, frame_buffer_size));
-                try src.scan(&verifier.?, task.size, task.data, verifier.?.output, .{ .compute = cpu });
+                var ends: [64]u64 = undefined;
+                if (task.localFrames(&ends)) |frames| {
+                    try src.read(task.data, 0);
+                    try verify.feedFrames(ends.len, &verifier.?, cpu, task.data, frames);
+                    try sink.writeAll(task.data);
+                } else try src.scan(&verifier.?, task.size, task.data, verifier.?.output, .{ .compute = cpu });
             } else {
                 const loc = task.location.*;
                 const source = try openRange(opener, loc);
@@ -1118,6 +1123,20 @@ const TermTask = struct {
             if (node.size != ends[i + 1] - ends[i]) return false;
         }
         return true;
+    }
+
+    // Keep repeated chunks on the batch scanner's reuse path.
+    fn localFrames(self: *const TermTask, ends: []u64) ?[]const u64 {
+        const run = self.run;
+        if (run.len < 2 or run.len > ends.len or self.context.compute.width(self.size) == 1 or
+            run[0].unpacked_length == run[1].unpacked_length) return null;
+        var end: u64 = 0;
+        for (run, 0..) |term, i| {
+            if (term.range.end - term.range.start != 1 or term.unpacked_length == 0) return null;
+            end += term.unpacked_length;
+            ends[i] = end;
+        }
+        return ends[0..run.len];
     }
 
     fn writeRun(self: *TermTask, verifier: *verify.Verifier) !void {
@@ -2819,6 +2838,32 @@ test "one request shares frame buffers across terms and falls back before openin
     try std.testing.expectEqual(input.len, try consumeFile(a, io, &plan, opener, &dest, .{ .window = 2, .local = base }));
     try std.testing.expectEqualSlices(u8, input, dest.buffered());
     try std.testing.expectEqual(terms.len - 1, src.opens.load(.monotonic));
+
+    // A full-size frame after a short one can straddle two canonical chunks.
+    const max = constants.max_chunk_size;
+    const sizes = [_]u32{ max - 1, max, 1, max, max };
+    var split: [sizes.len + terms.len]recon.Term = @splat(terms[0]);
+    @memcpy(split[sizes.len..], &terms);
+    var offsets: [split.len]?u64 = @splat(null);
+    var pos: u64 = 17;
+    for (sizes, 0..) |len, i| {
+        split[i].range = .{ .start = @intCast(i), .end = @intCast(i + 1) };
+        split[i].unpacked_length = len;
+        offsets[i] = pos;
+        pos += len;
+    }
+    split[sizes.len].range.start = 8;
+    split[sizes.len].unpacked_length -= 4 * max;
+    offsets[sizes.len] = pos;
+    var fragmented = plan;
+    fragmented.terms = &split;
+    src.output.clearRetainingCapacity();
+    try std.testing.expectEqual(input.len, try consumeFile(a, io, &fragmented, opener, &src.writer, .{
+        .window = 1,
+        .local = .{ .file = file, .offsets = &offsets },
+    }));
+    try std.testing.expectEqualSlices(u8, input, src.output.items);
+
     try file.setLength(io, size + 16);
     try std.testing.expectError(error.InvalidBase, consumeFile(a, io, &plan, opener, &src.writer, .{ .window = 1, .local = base }));
 
