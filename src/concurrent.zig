@@ -244,8 +244,21 @@ pub const Local = struct {
     file: std.Io.File,
     offsets: []const ?u64,
 
-    fn range(self: Local, io: std.Io, i: usize) ?verify.File {
-        return .{ .io = io, .file = self.file, .pos = self.offsets[i] orelse return null };
+    // Take one remote term or a bounded run of adjacent bytes in the base.
+    fn take(local: ?Local, io: std.Io, terms: []const recon.Term, next: *usize, limit: usize) struct { ?verify.File, u32 } {
+        const start = next.*;
+        next.* += 1;
+        var size = terms[start].unpacked_length;
+        const base = local orelse return .{ null, size };
+        const pos = base.offsets[start] orelse return .{ null, size };
+        while (next.* < terms.len) : (next.* += 1) {
+            const len = terms[next.*].unpacked_length;
+            if (len > limit -| size) break;
+            const end = std.math.add(u64, pos, size) catch break;
+            if (base.offsets[next.*] != end) break;
+            size += len;
+        }
+        return .{ .{ .io = io, .file = base.file, .pos = pos }, size };
     }
 };
 
@@ -549,7 +562,6 @@ fn writeIndependent(
     var jobs = std.Io.Select(Completion).init(io, &slots);
     defer jobs.cancelDiscard();
 
-    // A job covers one remote term or a bounded run of contiguous local bytes.
     var next: usize = 0;
     var submitted: usize = 0;
     var merged: usize = 0;
@@ -557,15 +569,9 @@ fn writeIndependent(
         var room = true;
         while (room and next < terms.len and submitted - merged < width) : (submitted += 1) {
             const term = terms[next];
-            var end = next + 1;
             const part = &parts[submitted % width];
-            part.base = if (opts.local) |src| src.range(io, next) else null;
-            part.size = term.unpacked_length;
-            if (part.base) |src| {
-                while (end < terms.len and part.size + terms[end].unpacked_length <= verify.parallel_threshold and
-                    opts.local.?.offsets[end] == src.pos + part.size) : (end += 1)
-                    part.size += terms[end].unpacked_length;
-            }
+            var end = next;
+            part.base, part.size = Local.take(opts.local, io, terms, &end, verify.parallel_threshold);
             const bytes = if (part.base != null) @min(part.size, block) else verify.frame_group * block;
             room = opts.reserve(io, &staged, bytes);
             if (!room and merged != submitted) break;
@@ -865,6 +871,7 @@ pub fn consumePrepared(
     defer reuse.deinit(allocator);
     var run_head: ?*const recon.Term = null;
     for (terms, first..) |*term, i| {
+        largest = @max(largest, term.unpacked_length);
         if (offsets != null and offsets.?[i] != null) {
             run_head = null;
             continue;
@@ -876,7 +883,6 @@ pub fn consumePrepared(
         if (size > opts.max_term_size)
             return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
         if (!hash_terms and size > limit) serial = true;
-        largest = @max(largest, term.unpacked_length);
         if (!repeatable or terms.len < 2) continue;
         if (hash_terms and !serial) {
             if (run_head) |head| {
@@ -924,6 +930,8 @@ pub fn consumePrepared(
         .skip = skip,
     };
     const window = if (serial or limit == 0) 1 else @min(terms.len, width);
+    // Only grow a local read when it cannot compete with queued terms.
+    const block = if (window == 1) @min(largest, serial_buffer_size, limit) else 0;
     const tasks = try allocator.alloc(TermTask, window);
     defer allocator.free(tasks);
     for (tasks) |*task| task.* = .{ .context = &context };
@@ -943,8 +951,8 @@ pub fn consumePrepared(
             const task = &tasks[submitted % window];
             task.nodes.clearRetainingCapacity();
             task.ends.clearRetainingCapacity();
-            task.base = if (local) |base| base.range(io, start) else null;
-            next += 1;
+            const capacity = if (term.unpacked_length <= dest.len) @min(dest.len, frame_buffer_size) else block;
+            task.base, task.size = Local.take(local, io, plan.terms[0..needed], &next, capacity);
             task.shared = null;
             if (task.base == null) task.location = try read.location(term);
             if (repeatable and task.base == null) {
@@ -967,8 +975,8 @@ pub fn consumePrepared(
                 }
             }
             task.run = plan.terms[start..next];
-            task.direct = task.shared == null and task.run.len == 1 and
-                term.unpacked_length != 0 and term.unpacked_length <= dest.len;
+            task.direct = task.shared == null and (task.base != null or task.run.len == 1) and
+                task.size != 0 and task.size <= dest.len;
             const at_head = submitted == consumed;
             const streaming = if (task.base != null) !task.direct else repeatable and hash_terms and
                 at_head and task.run.len == 1 and term.unpacked_length >= verify.parallel_threshold;
@@ -976,7 +984,7 @@ pub fn consumePrepared(
                 0
             else if (!hash_terms)
                 @intCast(try stream.rangeLength(task.location.byte_range.?))
-            else if (streaming) @min(term.unpacked_length, frame_buffer_size) else term.unpacked_length;
+            else if (streaming) @min(task.size, frame_buffer_size) else task.size;
             room = opts.reserve(io, &staged, bytes);
             if (!room and !at_head) {
                 next = start;
@@ -987,7 +995,7 @@ pub fn consumePrepared(
                 return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
             task.bytes = if (room) bytes else 0;
             if (task.direct) {
-                task.data = dest[0..term.unpacked_length];
+                task.data = dest[0..task.size];
                 dest = dest[task.data.len..];
             } else dest = &.{};
 
@@ -1016,10 +1024,7 @@ pub fn consumePrepared(
         }
         defer {
             // Keep a large outlier from growing every slot in the ring.
-            if (window > 1 and task.buffer.len > limit / window) {
-                allocator.free(task.buffer);
-                task.buffer = &.{};
-            }
+            if (window > 1 and task.buffer.len > limit / window) task.releaseBuffer();
             staged -= task.bytes;
             budgets.releaseBytes(opts.budget, io, task.bytes);
         }
@@ -1029,16 +1034,21 @@ pub fn consumePrepared(
             for (task.run) |part| try r.write(&context, &reuse, check, part);
         } else if (!task.prefetched) {
             if (task.base) |src| {
-                try task.resize(@min(term.unpacked_length, frame_buffer_size));
-                try src.scan(&verifier.?, term.unpacked_length, task.data, verifier.?.output, .{ .compute = cpu });
+                try task.resize(@min(task.size, frame_buffer_size));
+                try src.scan(&verifier.?, task.size, task.data, verifier.?.output, .{ .compute = cpu });
             } else {
                 const loc = task.location.*;
                 const source = try openRange(opener, loc);
                 defer opener.close(source);
                 const buf: ?[]u8 = if (task.buffer.len >= frame_buffer_size) task.buffer[0..frame_buffer_size] else null;
+                if (buf == null and local != null and sink.unusedCapacityLen() < task.size) task.releaseBuffer();
                 try streamFrames(allocator, cpu, opener, term, loc, source, sink, &verifier.?, .{ .buffer = buf });
             }
-            context.written += term.unpacked_length;
+            context.written += task.size;
+        } else if (task.direct) {
+            try verifier.?.updateTerm(task.data, task.nodes.items);
+            sink.advance(task.size);
+            context.written += task.size;
         } else if (hash_terms) {
             try task.writeRun(&verifier.?);
         } else for (task.run) |part| {
@@ -1046,7 +1056,7 @@ pub fn consumePrepared(
             if (n != part.unpacked_length) return error.SizeMismatch;
         }
         if (task.base != null) {
-            if (opts.progress) |p| p.reused += term.unpacked_length;
+            if (opts.progress) |p| p.reused += task.size;
         }
     }
     if (context.skip != 0 or context.written != wanted) return error.SizeMismatch;
@@ -1079,6 +1089,7 @@ const Context = struct {
 
 const TermTask = struct {
     shared: ?*Shared = null,
+    size: u32 = 0,
     base: ?verify.File = null,
     /// Shared state for this reconstruction pass.
     context: *Context,
@@ -1127,10 +1138,7 @@ const TermTask = struct {
                 nodes = if (self.aligned and first < nodes.len) nodes[first..@min(last, nodes.len)] else &.{};
             }
             if (bytes.len != term.unpacked_length) return error.SizeMismatch;
-            if (self.direct) {
-                try verifier.updateTerm(bytes, nodes);
-                verifier.output.?.advance(bytes.len);
-            } else try verifier.writeTerm(bytes, nodes, count);
+            try verifier.writeTerm(bytes, nodes, count);
             self.context.written += @as(u64, bytes.len) * count;
             run = run[count..];
         }
@@ -1142,17 +1150,21 @@ const TermTask = struct {
                 std.mem.alignForward(usize, size, constants.max_chunk_size)
             else
                 size;
-            const replacement = try self.context.allocator.alloc(u8, capacity);
-            self.context.allocator.free(self.buffer);
-            self.buffer = replacement;
+            self.releaseBuffer();
+            self.buffer = try self.context.allocator.alloc(u8, capacity);
         }
         self.data = self.buffer[0..size];
+    }
+
+    fn releaseBuffer(self: *TermTask) void {
+        self.context.allocator.free(self.buffer);
+        self.buffer = &.{};
     }
 
     fn deinit(self: *TermTask) void {
         self.ends.deinit(self.context.allocator);
         self.nodes.deinit(self.context.allocator);
-        self.context.allocator.free(self.buffer);
+        self.releaseBuffer();
     }
 };
 
@@ -3182,6 +3194,21 @@ test "positional downloads verify split chunks across windows and keep the prefi
     try std.testing.expectEqual(0, budget.staged);
     try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
     captured.shrinkRetainingCapacity(1);
+
+    // The ordered reader can place the whole local suffix in the writer.
+    var next: usize = 1;
+    const run = Local.take(base, io, &terms, &next, bytes.len);
+    try std.testing.expectEqual(terms.len, next);
+    try std.testing.expectEqual(bytes.len - size, run[1]);
+    var direct: std.Io.Writer = .fixed(result[6..]);
+    @memset(direct.buffer, 0);
+    var ordered = mixed;
+    ordered.window = 1;
+    try std.testing.expectEqual(bytes.len, try consumeFile(a, io, &plan, opener, &direct, ordered));
+    try std.testing.expectEqualSlices(u8, bytes, direct.buffered());
+    try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
+    captured.shrinkRetainingCapacity(1);
+
     if (@import("builtin").os.tag == .linux) {
         const linux = std.os.linux;
         var fds: [2]std.posix.fd_t = undefined;
