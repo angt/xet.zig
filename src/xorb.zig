@@ -389,47 +389,22 @@ pub fn decodeRange(
     errdefer lengths.deinit(allocator);
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(allocator);
-    var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(allocator);
-    var position: usize = 0;
+    var source = std.Io.Reader.fixed(input[0..body_length]);
+    var decoder: Decoder = .{ .allocator = allocator, .source = &source };
+    defer decoder.clearAndFree();
     var index: u32 = 0;
-    while (position < body_length and (footer == null or index < end)) : (index += 1) {
-        if (body_length - position < 8) return error.InvalidXorb;
-        const header = input[position..][0..8];
-        position += 8;
-        if (header[0] != 0) return error.UnsupportedVersion;
-        const compressed_size = getU24(header[1..4]);
-        const raw_size = getU24(header[5..8]);
-        if (compressed_size > body_length - position or
-            compressed_size > 2 * constants.max_chunk_size or
-            raw_size == 0 or raw_size > constants.max_chunk_size) return error.InvalidChunkSize;
-        const payload = input[position..][0..compressed_size];
-        position += compressed_size;
-        if (index < start or index >= end) continue;
-        const compression = std.enums.fromInt(Compression, header[4]) orelse
-            return error.UnsupportedCompression;
-        switch (compression) {
-            .none => {
-                if (payload.len != raw_size) return error.SizeMismatch;
-                try output.appendSlice(allocator, payload);
-            },
-            .lz4, .bg4_lz4 => {
-                const old_length = output.items.len;
-                try output.resize(allocator, old_length + raw_size);
-                const decoded = output.items[old_length..];
-                if (compression == .lz4) {
-                    lz4.decompressInto(payload, decoded) catch return error.InvalidXorb;
-                } else {
-                    try scratch.resize(allocator, raw_size);
-                    lz4.decompressInto(payload, scratch.items) catch return error.InvalidXorb;
-                    shuffle4(false, scratch.items, decoded);
-                }
-            },
+    while (source.bufferedLen() != 0 and (footer == null or index < end)) : (index += 1) {
+        const h = try decoder.header(true);
+        if (index < start or index >= end) {
+            source.toss(h.encoded);
+            continue;
         }
-        try lengths.append(allocator, @intCast(raw_size));
+        const dest = try output.addManyAsSlice(allocator, h.size);
+        _ = try decoder.read(h, dest);
+        try lengths.append(allocator, @intCast(h.size));
     }
     if (index < end) return error.InvalidRange;
-    if ((footer == null or end == footer.?.chunk_count) and position != body_length)
+    if ((footer == null or end == footer.?.chunk_count) and source.bufferedLen() != 0)
         return error.InvalidXorb;
     const bytes = try output.toOwnedSlice(allocator);
     errdefer allocator.free(bytes);
@@ -463,19 +438,106 @@ pub fn rawFrame(data: []const u8) ?[]const u8 {
     return data[8..];
 }
 
-fn readExact(source: *std.Io.Reader, output: []u8) !void {
-    source.readSliceAll(output) catch |err| switch (err) {
-        error.EndOfStream => return error.InvalidXorb,
-        error.ReadFailed => return error.ReadFailed,
+fn readError(err: std.Io.Reader.Error) error{ InvalidXorb, ReadFailed } {
+    return switch (err) {
+        error.EndOfStream => error.InvalidXorb,
+        error.ReadFailed => error.ReadFailed,
     };
 }
 
-fn discardExact(source: *std.Io.Reader, count: usize) !void {
-    source.discardAll(count) catch |err| switch (err) {
-        error.EndOfStream => return error.InvalidXorb,
-        error.ReadFailed => return error.ReadFailed,
-    };
-}
+/// A single range can be decoded in groups. Only the codec scratch survives a group.
+pub const Decoder = struct {
+    allocator: std.mem.Allocator,
+    source: *std.Io.Reader,
+    encoded: []u8 = &.{},
+    decoded: []u8 = &.{},
+
+    pub fn clearAndFree(d: *Decoder) void {
+        d.allocator.free(d.encoded);
+        d.allocator.free(d.decoded);
+        d.encoded = &.{};
+        d.decoded = &.{};
+    }
+
+    fn scratch(d: *Decoder, buffer: *[]u8, n: usize) ![]u8 {
+        if (n > buffer.len) {
+            // Grow like ArrayList, capped at one frame. Only encoded data can exceed the chunk limit.
+            const limit: usize = if (n <= constants.max_chunk_size) constants.max_chunk_size else 2 * constants.max_chunk_size;
+            d.allocator.free(buffer.*);
+            buffer.* = &.{};
+            buffer.* = try d.allocator.alloc(u8, @min(limit, std.ArrayList(u8).growCapacity(n)));
+        }
+        return buffer.*[0..n];
+    }
+
+    const Header = struct { encoded: usize, size: usize, codec: u8 };
+
+    fn header(d: *Decoder, comptime fixed: bool) !Header {
+        var bytes: [8]u8 = undefined;
+        d.source.readSliceAll(&bytes) catch |err| return readError(err);
+        if (bytes[0] != 0) return error.UnsupportedVersion;
+        const encoded = getU24(bytes[1..4]);
+        const size = getU24(bytes[5..8]);
+        if (encoded > 2 * constants.max_chunk_size or size == 0 or size > constants.max_chunk_size or
+            (fixed and encoded > d.source.bufferedLen())) return error.InvalidChunkSize;
+        return .{ .encoded = encoded, .size = size, .codec = bytes[4] };
+    }
+
+    fn payload(d: *Decoder, n: usize) ![]const u8 {
+        if (n <= d.source.buffer.len) return d.source.take(n) catch |err| return readError(err);
+        const bytes = try d.scratch(&d.encoded, n);
+        d.source.readSliceAll(bytes) catch |err| return readError(err);
+        return bytes;
+    }
+
+    // Fill dest when supplied. Otherwise borrow the reader or scratch until the next read.
+    fn read(d: *Decoder, h: Header, dest: ?[]u8) ![]const u8 {
+        const codec = std.enums.fromInt(Compression, h.codec) orelse return error.UnsupportedCompression;
+        if (codec == .none) {
+            if (h.encoded != h.size) return error.SizeMismatch;
+            const bytes = dest orelse return d.payload(h.size);
+            d.source.readSliceAll(bytes) catch |err| return readError(err);
+            return bytes;
+        }
+
+        const input = try d.payload(h.encoded);
+        const raw = if (codec == .lz4 and dest != null) dest.? else try d.scratch(&d.decoded, h.size);
+        lz4.decompressInto(input, raw) catch return error.InvalidXorb;
+        if (codec == .lz4) return raw;
+        // The compressed payload is dead. Its storage can hold the unshuffled bytes.
+        const bytes = dest orelse try d.scratch(&d.encoded, h.size);
+        shuffle4(false, raw, bytes);
+        return bytes;
+    }
+
+    pub const Options = struct { expected: ?[]const ExpectedChunk = null, ends: ?[]u64 = null, bounded: bool = false };
+    pub const Result = struct { bytes: u64, count: u32 };
+
+    /// In bounded mode, stop before a new header if a full frame might not fit.
+    pub fn decode(d: *Decoder, start: u32, end: u32, sink: *std.Io.Writer, opts: Options) !Result {
+        if (start >= end) return error.InvalidRange;
+        if (opts.ends) |offsets| if (offsets.len != end - start) return error.SizeMismatch;
+        if (opts.expected) |chunks| if (chunks.len != end - start) return error.SizeMismatch;
+        var total: u64 = 0;
+        var index: u32 = 0;
+        while (index < end) : (index += 1) {
+            if (opts.bounded and index > start and sink.unusedCapacityLen() < constants.max_chunk_size) break;
+            const h = try d.header(false);
+            if (index < start) {
+                d.source.discardAll(h.encoded) catch |err| return readError(err);
+                continue;
+            }
+            if (opts.expected) |chunks| if (chunks[index - start].size != h.size) return error.SizeMismatch;
+            if (sink.unusedCapacityLen() >= h.size) {
+                _ = try d.read(h, sink.unusedCapacitySlice()[0..h.size]);
+                sink.advance(h.size);
+            } else try sink.writeAll(try d.read(h, null));
+            total += h.size;
+            if (opts.ends) |offsets| offsets[index - start] = total;
+        }
+        return .{ .bytes = total, .count = index - start };
+    }
+};
 
 /// Decodes `[start, end)` one frame at a time and returns the decoded byte count.
 pub fn decodeStream(
@@ -501,100 +563,18 @@ pub fn decodeStreamSized(
     return (try decodeFrames(allocator, source, start, end, sink, .{ .expected = expected })).bytes;
 }
 
-/// Decode [start, end), recording cumulative byte offsets in ends. In bounded
-/// mode, leave the next frame unread once a maximum-size frame may no longer fit.
+/// Decode one range, optionally checking sizes and recording frame ends.
 pub fn decodeFrames(
     allocator: std.mem.Allocator,
     source: *std.Io.Reader,
     start: u32,
     end: u32,
     sink: *std.Io.Writer,
-    opts: struct { expected: ?[]const ExpectedChunk = null, ends: ?[]u64 = null, bounded: bool = false },
-) !struct { bytes: u64, count: u32 } {
-    if (start >= end) return error.InvalidRange;
-    if (opts.ends) |offsets| if (offsets.len != end - start) return error.SizeMismatch;
-    if (opts.expected) |chunks| {
-        if (chunks.len != end - start) return error.SizeMismatch;
-    }
-    var compressed: std.ArrayList(u8) = .empty;
-    defer compressed.deinit(allocator);
-    var decoded: std.ArrayList(u8) = .empty;
-    defer decoded.deinit(allocator);
-    var total: u64 = 0;
-    var index: u32 = 0;
-    while (index < end) : (index += 1) {
-        if (opts.bounded and index > start and sink.unusedCapacityLen() < constants.max_chunk_size) break;
-        var header: [8]u8 = undefined;
-        try readExact(source, &header);
-        if (header[0] != 0) return error.UnsupportedVersion;
-        const compressed_size = getU24(header[1..4]);
-        const raw_size = getU24(header[5..8]);
-        if (compressed_size > 2 * constants.max_chunk_size or
-            raw_size == 0 or raw_size > constants.max_chunk_size) return error.InvalidChunkSize;
-        if (index < start) {
-            try discardExact(source, compressed_size);
-            continue;
-        }
-        if (opts.expected) |chunks| {
-            if (raw_size != chunks[index - start].size) return error.SizeMismatch;
-        }
-
-        const compression = std.enums.fromInt(Compression, header[4]) orelse
-            return error.UnsupportedCompression;
-        switch (compression) {
-            .none => {
-                if (compressed_size != raw_size) return error.SizeMismatch;
-                if (source.bufferedLen() >= raw_size) {
-                    try sink.writeAll(source.buffered()[0..raw_size]);
-                    source.toss(raw_size);
-                } else if (sink.buffer.len - sink.end >= raw_size) {
-                    try readExact(source, sink.buffer[sink.end..][0..raw_size]);
-                    sink.end += raw_size;
-                } else {
-                    try decoded.resize(allocator, raw_size);
-                    try readExact(source, decoded.items);
-                    try sink.writeAll(decoded.items);
-                }
-                total += raw_size;
-            },
-            .lz4, .bg4_lz4 => {
-                const borrowed = source.bufferedLen() >= compressed_size;
-                const payload = if (borrowed)
-                    source.buffered()[0..compressed_size]
-                else payload: {
-                    try compressed.resize(allocator, compressed_size);
-                    try readExact(source, compressed.items);
-                    break :payload compressed.items;
-                };
-                if (compression == .lz4 and sink.buffer.len - sink.end >= raw_size) {
-                    lz4.decompressInto(
-                        payload,
-                        sink.buffer[sink.end..][0..raw_size],
-                    ) catch return error.InvalidXorb;
-                    sink.end += raw_size;
-                } else {
-                    try decoded.resize(allocator, raw_size);
-                    lz4.decompressInto(payload, decoded.items) catch return error.InvalidXorb;
-                    if (compression == .lz4) {
-                        try sink.writeAll(decoded.items);
-                    } else {
-                        if (sink.buffer.len - sink.end >= raw_size) {
-                            shuffle4(false, decoded.items, sink.buffer[sink.end..][0..raw_size]);
-                            sink.end += raw_size;
-                        } else {
-                            try compressed.resize(allocator, raw_size);
-                            shuffle4(false, decoded.items, compressed.items);
-                            try sink.writeAll(compressed.items);
-                        }
-                    }
-                }
-                if (borrowed) source.toss(compressed_size);
-                total += raw_size;
-            },
-        }
-        if (opts.ends) |offsets| offsets[index - start] = total;
-    }
-    return .{ .bytes = total, .count = index - start };
+    opts: Decoder.Options,
+) !Decoder.Result {
+    var decoder: Decoder = .{ .allocator = allocator, .source = source };
+    defer decoder.clearAndFree();
+    return decoder.decode(start, end, sink, opts);
 }
 
 /// Checks that `input` is a complete Xorb with hash `expected`
@@ -612,60 +592,21 @@ pub fn verify(allocator: std.mem.Allocator, input: []const u8) !void {
 fn verifyChunks(allocator: std.mem.Allocator, input: []const u8, footer: Frames) !void {
     const info = input[footer.body_length .. input.len - 4];
     const hashes = info[52..][0 .. 32 * footer.chunk_count];
-    const boundaries_start = 64 + 32 * footer.chunk_count;
-    const packed_boundaries = info[boundaries_start..][0 .. 4 * footer.chunk_count];
-    const unpacked_boundaries = info[boundaries_start + 4 * footer.chunk_count ..][0 .. 4 * footer.chunk_count];
-
+    const unpacked_boundaries = info[64 + 36 * footer.chunk_count ..][0 .. 4 * footer.chunk_count];
+    var source = std.Io.Reader.fixed(input[0..footer.body_length]);
+    var decoder: Decoder = .{ .allocator = allocator, .source = &source };
+    defer decoder.clearAndFree();
     var nodes: hashing.Aggregator = .{};
-    var decoded: std.ArrayList(u8) = .empty;
-    defer decoded.deinit(allocator);
-    var scratch: std.ArrayList(u8) = .empty;
-    defer scratch.deinit(allocator);
-    var position: usize = 0;
-    var unpacked: u64 = 0;
     for (0..footer.chunk_count) |index| {
-        if (position > footer.body_length or footer.body_length - position < 8) return error.InvalidXorb;
-        const header = input[position..][0..8];
-        position += 8;
-        if (header[0] != 0) return error.UnsupportedVersion;
-        const compressed_size = getU24(header[1..4]);
-        const raw_size = getU24(header[5..8]);
-        if (compressed_size > footer.body_length - position or
-            compressed_size > 2 * constants.max_chunk_size or
-            raw_size == 0 or raw_size > constants.max_chunk_size) return error.InvalidChunkSize;
-        const payload = input[position..][0..compressed_size];
-        const compression = std.enums.fromInt(Compression, header[4]) orelse
-            return error.UnsupportedCompression;
-        const chunk_bytes = switch (compression) {
-            .none => blk: {
-                if (payload.len != raw_size) return error.SizeMismatch;
-                break :blk payload;
-            },
-            .lz4, .bg4_lz4 => blk: {
-                try decoded.resize(allocator, raw_size);
-                if (compression == .lz4) {
-                    lz4.decompressInto(payload, decoded.items) catch return error.InvalidXorb;
-                } else {
-                    try scratch.resize(allocator, raw_size);
-                    lz4.decompressInto(payload, scratch.items) catch return error.InvalidXorb;
-                    shuffle4(false, scratch.items, decoded.items);
-                }
-                break :blk decoded.items;
-            },
-        };
-        const chunk_hash = hashing.data(chunk_bytes);
+        const h = try decoder.header(true);
+        const chunk_hash = hashing.data(try decoder.read(h, null));
         if (!hashing.eql(chunk_hash, hashes[index * 32 ..][0..32].*)) return error.HashMismatch;
-        try nodes.add(.{ .hash = chunk_hash, .size = raw_size });
-
-        position = std.math.add(usize, position, compressed_size) catch return error.InvalidXorb;
-        if (position > footer.body_length) return error.InvalidXorb;
-        const packed_end = std.mem.readInt(u32, packed_boundaries[index * 4 ..][0..4], .little);
-        if (packed_end != position) return error.InvalidXorb;
-        unpacked = std.math.add(u64, unpacked, raw_size) catch return error.InvalidChunkSize;
+        try nodes.add(.{ .hash = chunk_hash, .size = h.size });
+        if (source.seek != footer.endOffset(index)) return error.InvalidXorb;
         const unpacked_end = std.mem.readInt(u32, unpacked_boundaries[index * 4 ..][0..4], .little);
-        if (unpacked_end != unpacked) return error.InvalidXorb;
+        if (unpacked_end != nodes.size) return error.InvalidXorb;
     }
-    if (position != footer.body_length) return error.InvalidXorb;
+    if (source.bufferedLen() != 0) return error.InvalidXorb;
     const actual = try nodes.root();
     if (!hashing.eql(actual, footer.hash)) return error.HashMismatch;
 }
@@ -1011,6 +952,19 @@ test "BG4 streaming ungroups multiple actually compressed chunks" {
     try std.testing.expectEqualSlices(u8, &second, output.written()[first.len..][0..second.len]);
     try std.testing.expectEqualSlices(u8, &third, output.written()[first.len + second.len ..]);
     try std.testing.expectEqual(@as(usize, 3 * 64 * 1024), output.written().len);
+
+    // Splitting the range across calls should still need just one shuffle buffer.
+    source = .fixed(object.bytes[0..footer.body_length]);
+    var tracker = @import("test_support").TrackingAllocator{ .backing = allocator };
+    defer tracker.deinit();
+    var decoder: Decoder = .{ .allocator = tracker.allocator(), .source = &source };
+    defer decoder.clearAndFree();
+    for (inputs) |input| {
+        var sink = std.Io.Writer.fixed(output.written()[0..input.len]);
+        _ = try decoder.decode(0, 1, &sink, .{});
+        try std.testing.expectEqualSlices(u8, input, sink.buffered());
+    }
+    try std.testing.expectEqual(1, tracker.allocation_count);
 }
 
 test "incremental decoding composes with fixed standard readers and writers" {

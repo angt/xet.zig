@@ -707,6 +707,8 @@ pub fn streamFrames(
         .limited64(try stream.rangeLength(range)),
         &buffer,
     );
+    var decoder: xorb.Decoder = .{ .allocator = allocator, .source = &limited.interface };
+    defer decoder.clearAndFree();
     const ordered = @TypeOf(sink) == *std.Io.Writer;
     const direct = ordered and sink.unusedCapacityLen() >= term.unpacked_length;
     const capacity = opts.buffer.len / 2;
@@ -727,7 +729,7 @@ pub fn streamFrames(
         else
             opts.buffer[slot * capacity ..][0..capacity];
         var out: std.Io.Writer = .fixed(dest);
-        const decoded = xorb.decodeFrames(allocator, &limited.interface, skip, skip + limit, &out, .{
+        const decoded = decoder.decode(skip, skip + limit, &out, .{
             .ends = ends[slot][0..limit],
             .bounded = ordered and !direct,
         }) catch |err| switch (err) {
@@ -736,6 +738,8 @@ pub fn streamFrames(
             else => return err,
         };
         const count = decoded.count;
+        // Release codec scratch before the verifier buffers the final partial chunk.
+        if (count == remaining) decoder.clearAndFree();
         total += decoded.bytes;
         if (total > term.unpacked_length) return error.SizeMismatch;
         if (opts.ends) |offsets| {
