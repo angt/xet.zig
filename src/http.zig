@@ -289,10 +289,10 @@ pub const Client = struct {
         if (start) |t| {
             if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
         }
-        return self.restore(&read, sink, effective);
+        return self.restore(&read, sink, effective, if (spare) |b| b.flights else null);
     }
 
-    fn restore(self: *Client, read: *recon.Prepared, sink: *std.Io.Writer, opts: DownloadOptions) !u64 {
+    fn restore(self: *Client, read: *recon.Prepared, sink: *std.Io.Writer, opts: DownloadOptions, flights: ?*concurrent.Flights) !u64 {
         const plan = &read.plan;
         if (opts.base != null or (self.files != null and opts.range == null and opts.strategy == null and plan.terms.len > 1)) reuse: {
             const mark = try Checkpoint.save(sink, read.length) orelse break :reuse;
@@ -300,7 +300,7 @@ pub const Client = struct {
             defer self.allocator.free(local.offsets);
             defer self.allocator.free(local.files);
             const count = if (opts.chunks) |list| list.items.len else 0;
-            return self.downloadPlan(read, sink, opts, local) catch |err| switch (err) {
+            return self.downloadPlan(read, sink, opts, local, null) catch |err| switch (err) {
                 error.HashMismatch, error.InvalidBase => {
                     try mark.restore(sink);
                     if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
@@ -309,7 +309,7 @@ pub const Client = struct {
                 else => return err,
             };
         }
-        return self.downloadPlan(read, sink, opts, null);
+        return self.downloadPlan(read, sink, opts, null, flights);
     }
 
     fn baseOffsets(self: *Client, base: Download.Base, plan: *const recon.Plan) !?[]?u64 {
@@ -435,6 +435,8 @@ pub const Client = struct {
     /// One keeps output order and fetches one range at a time. Zero is invalid.
     /// With more than one, each window of up to 4096 outputs shares a verified stream
     /// per distinct canonical ID. Custom strategies are checked independently.
+    /// Concurrent positional writes can share matching Xorb ranges. Keep
+    /// output files open and exclusive until the call returns.
     /// Supply independent writers and chunk lists and a thread-safe allocator.
     /// Null uses the shared budget or eight requests without a budget.
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, limit: ?usize) !void {
@@ -528,6 +530,9 @@ pub const Client = struct {
         }
         var spare = DownloadBatch.Budget.init(max_requests, count);
         if (count == 1) return DownloadBatch.run(self, outputs, &spare);
+        var flights = concurrent.Flights{ .io = self.http_client.io, .allocator = self.allocator };
+        defer flights.deinit();
+        spare.flights = &flights;
         var next: DownloadBatch.Counter = .init(0);
         try concurrent.runWorkers(self.allocator, self.http_client.io, count, DownloadBatch.worker, .{
             self, outputs, &next, &spare,
@@ -540,6 +545,7 @@ pub const Client = struct {
         sink: *std.Io.Writer,
         opts: DownloadOptions,
         local: ?concurrent.Local,
+        flights: ?*concurrent.Flights,
     ) !u64 {
         if (self.cache) |cache| {
             if (local == null and opts.strategy == null) {
@@ -559,6 +565,7 @@ pub const Client = struct {
             .progress = if (self.stats != null) &progress else null,
             .compute = self.compute(),
             .local = local,
+            .flights = flights,
             .prefetch_bytes = self.prefetch_bytes,
             .budget = self.budget,
             .max_term_size = constants.max_xorb_size + 2 * constants.max_chunk_size,
@@ -968,6 +975,7 @@ pub const DownloadBatch = struct {
 
     const Budget = struct {
         ordered: bool = false,
+        flights: ?*concurrent.Flights = null,
         idle: Counter = .init(0),
         window: ?usize = null,
 
@@ -1037,10 +1045,10 @@ pub const DownloadBatch = struct {
         loc: ?*const recon.Location,
         length: u64,
 
-        fn download(f: *const File, client: *Client, sink: *std.Io.Writer, opts: Client.DownloadOptions) !u64 {
+        fn download(f: *const File, client: *Client, sink: *std.Io.Writer, opts: Client.DownloadOptions, flights: ?*concurrent.Flights) !u64 {
             var read = recon.Prepared{ .plan = f.plan, .locator = .init(client.allocator, f.plan.locations), .length = f.length };
             defer read.deinit();
-            return client.restore(&read, sink, opts);
+            return client.restore(&read, sink, opts, flights);
         }
 
         fn less(_: void, a: File, b: File) bool {
@@ -1250,7 +1258,7 @@ pub const DownloadBatch = struct {
                     continue;
                 }
             }
-            _ = try f.download(client, f.out.writer, opts);
+            _ = try f.download(client, f.out.writer, opts, spare.flights);
             i += 1;
         }
     }
@@ -1278,7 +1286,7 @@ pub const DownloadBatch = struct {
                 .chunks = capture,
             });
         } else {
-            _ = try first.download(client, &sink, .{ .chunks = capture, .window = window });
+            _ = try first.download(client, &sink, .{ .chunks = capture, .window = window }, null);
         }
         for (files, 0..) |f, i| {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);

@@ -301,6 +301,17 @@ IDs share one verified stream within each window of 4,096 outputs.
 `size` is an optional scheduling hint. The caller owns and flushes the
 writers.
 
+Concurrent positional downloads can also share an exact Xorb chunk range
+across different file IDs. Keep the output files open and exclusive
+until the call returns. Readers copy blocks from the first output as
+they land. Each file checks its own root and resolves its own split
+chunks. The batch tracks up to 64 ranges and 8,192 complete chunk
+hashes. It retains no decoded blocks for this purpose. When all slots
+are busy, a new range can still proceed independently.
+
+An attached decoded cache still handles plans it can admit. Ordered
+writers and local repairs that may rewind keep their existing paths.
+
 For a single download, `.window` limits concurrent terms and defaults to
 eight. A plan fetch under 16 ms caps the window at eight to limit
 contention. On slower connections, `.window = 16` allows 16 reads of 8
@@ -340,10 +351,11 @@ workers to write at separate offsets. This includes files built from
 ordinary 8 MiB Xorbs. Smaller terms can stay on the ordered path to keep
 wider prefetch or avoid reading back long runs of maximum-sized chunks.
 A slot is reused once its hashes have been merged in file order. Each
-remote worker uses 4 MiB of decode buffers. For split chunks, Xet reads
-back the affected bytes until chunk boundaries agree again. One 128 KiB
-scratch buffer is allocated on the first split. This works with or
-without `.chunks` and avoids fetching the file again.
+remote worker uses 4 MiB of decode buffers, or 2 MiB when a concurrent
+file has a single slot. For split chunks, Xet reads back the affected
+bytes until chunk boundaries agree again. One 128 KiB scratch buffer is
+allocated on the first split. This works with or without `.chunks` and
+avoids fetching the file again.
 
 Write-only files use the ordered path from the first request. Keep the
 output exclusive to the download. Flush after success and discard the
@@ -978,8 +990,8 @@ address until all operations finish.
   Duplicate whole-file destinations count separately. Overlapping range
   requests count the intervals passed to the client after merging.
 
-- `reused` counts downloads served from local bases, cached runs or
-  other outputs. `verified` counts bytes covered by a verified file ID,
+- `reused` counts bytes served from local bases, cached runs or other
+  outputs. `verified` counts bytes covered by a verified file ID,
   including cached slices. An ordinary range response does not establish
   a file ID.
 

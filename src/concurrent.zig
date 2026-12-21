@@ -271,6 +271,7 @@ pub const Local = struct {
 pub const ConsumeOptions = struct {
     progress: ?*metrics.Progress = null,
     local: ?Local = null,
+    flights: ?*Flights = null,
     /// Runtime for parallel verification. Fetches always use the transfer runtime.
     compute: ?Compute = null,
     /// Shared staging for speculative reads and parallel verification.
@@ -510,8 +511,8 @@ pub fn fileWriter(w: *std.Io.Writer) ?*std.Io.File.Writer {
     return @alignCast(@fieldParentPtr("interface", w));
 }
 
-fn preferPositional(terms: []const recon.Term, window: usize) bool {
-    if (window < 2 or terms.len < 2) return false;
+fn preferPositional(terms: []const recon.Term, window: usize, sharing: bool) bool {
+    if (window == 0 or (window == 1 and !sharing) or terms.len < 2) return false;
     const wide = @min(window, terms.len) > positional_workers;
     for (terms[0 .. terms.len - 1]) |term| {
         // Keep large plans off the ordered path to bound decoded memory.
@@ -553,13 +554,20 @@ fn writeIndependent(
         .verifier = .{ .allocator = a, .chunks = opts.chunks },
     };
     defer file_hash.deinit();
-    var dest = Destination{ .out = out, .pos = out.pos };
+    // Local repairs may rewind the output and retry after a stale base.
+    var dest = Destination{ .out = out, .pos = out.pos, .flights = if (opts.local == null) opts.flights else null };
     const width = @min(opts.window, positional_workers);
     // Use smaller buffers when many short local ranges share the window.
     const fragmented = opts.local != null and terms.len > width and length / terms.len < verify.parallel_threshold;
     const block: usize = if (fragmented) constants.max_chunk_size else 2 * constants.max_chunk_size;
     var staged: usize = 0;
     defer budgets.releaseBytes(opts.budget, io, staged);
+    // With one slot keep the serial reader's scratch across requests.
+    if (width == 1) {
+        if (!opts.reserve(io, &staged, serial_buffer_size)) return null;
+        dest.scratch = try a.alloc(u8, serial_buffer_size);
+    }
+    defer a.free(dest.scratch);
     var parts: [positional_workers]Part = @splat(.{});
     defer for (&parts) |*part| part.nodes.deinit(a);
     const Completion = union(enum) { done: anyerror!*Part };
@@ -571,6 +579,7 @@ fn writeIndependent(
     var submitted: usize = 0;
     var merged: usize = 0;
     while (next < terms.len or merged < submitted) {
+        var inline_done: ?*Part = null;
         var room = true;
         while (room and next < terms.len and submitted - merged < width) : (submitted += 1) {
             const term = terms[next];
@@ -578,17 +587,19 @@ fn writeIndependent(
             var end = next;
             part.base, part.size = Local.take(opts.local, io, terms, &end, verify.parallel_threshold);
             const bytes = if (part.base != null) @min(part.size, block) else verify.frame_group * block;
-            room = opts.reserve(io, &staged, bytes);
+            room = width == 1 or opts.reserve(io, &staged, bytes);
             if (!room and merged != submitted) break;
             if (!room and submitted == 0) return null;
-            part.bytes = if (room) bytes else 0;
+            part.bytes = if (room and width > 1) bytes else 0;
             next = end;
             const loc = if (part.base == null) try read.location(term) else null;
             const args = .{ a, opts.compute orelse Compute{ .io = io }, opener, term, loc, dest, part, next == terms.len, bytes };
-            jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
+            if (width == 1) {
+                inline_done = try @call(.auto, writeRange, args);
+            } else jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
             dest.pos += part.size;
         }
-        const done = try (try jobs.await()).done;
+        const done = inline_done orelse try (try jobs.await()).done;
         budgets.releaseBytes(opts.budget, io, done.bytes);
         staged -= done.bytes;
         done.ready = true;
@@ -645,6 +656,92 @@ const FileHash = struct {
     }
 };
 
+/// Use the batch's exclusive output files as backing storage. Each entry
+/// names one contiguous run. Only unpinned entries may be replaced.
+pub const Flights = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+    entries: [Grants.capacity]Entry = undefined,
+    // At most one Xorb's worth of complete chunk hashes across all slots.
+    remaining: usize = constants.max_xorb_chunks,
+    len: usize = 0,
+    next: usize = 0,
+
+    const Entry = struct {
+        term: recon.Term,
+        source: verify.File,
+        nodes: []const hashing.Node = &.{},
+        changed: std.Io.Condition = .init,
+        users: usize = 1,
+        written: u64 = 0,
+        result: ?anyerror!void = null,
+    };
+
+    pub fn deinit(f: *Flights) void {
+        for (f.entries[0..f.len]) |e| f.allocator.free(e.nodes);
+    }
+
+    // Claim from a running worker, before acquiring any request permit.
+    fn claim(f: *Flights, term: recon.Term, dest: Destination, base: *?verify.File) !?*Entry {
+        if (term.unpacked_length == 0) return null;
+        try f.mutex.lock(f.io);
+        defer f.mutex.unlock(f.io);
+        for (f.entries[0..f.len]) |*e| {
+            if (!std.meta.eql(e.term, term)) continue;
+            e.users += 1;
+            base.* = e.source;
+            return e;
+        }
+        const e = if (f.len < f.entries.len) blk: {
+            f.len += 1;
+            break :blk &f.entries[f.len - 1];
+        } else for (&f.entries) |_| {
+            const old = &f.entries[f.next];
+            f.next = (f.next + 1) % f.entries.len;
+            if (old.users != 0) continue;
+            f.remaining += old.nodes.len;
+            f.allocator.free(old.nodes);
+            break old;
+        } else return null;
+        e.* = .{
+            .term = term,
+            .source = .{ .io = dest.out.io, .file = dest.out.file, .pos = dest.pos },
+        };
+        return e;
+    }
+
+    fn release(f: *Flights, e: *Entry) void {
+        f.mutex.lockUncancelable(f.io);
+        defer f.mutex.unlock(f.io);
+        e.users -= 1;
+    }
+
+    fn publish(f: *Flights, e: *Entry, end: u64, result: ?anyerror!void, nodes: []const hashing.Node) void {
+        f.mutex.lockUncancelable(f.io);
+        defer f.mutex.unlock(f.io);
+        e.written = end - e.source.pos;
+        if (nodes.len != 0 and nodes.len <= f.remaining) {
+            e.nodes = f.allocator.dupe(hashing.Node, nodes) catch &.{};
+            f.remaining -= e.nodes.len;
+        }
+        e.result = result;
+        if (e.users > 1) e.changed.broadcast(f.io);
+    }
+
+    fn wait(f: *Flights, e: *Entry, end: u64) !void {
+        try f.mutex.lock(f.io);
+        defer f.mutex.unlock(f.io);
+        // The last block also waits for verification work and the end of
+        // the HTTP body. Only then is the list of complete chunks stable.
+        while (e.result == null) {
+            if (end <= e.written and end < e.term.unpacked_length) return;
+            try e.changed.wait(f.io, &f.mutex);
+        }
+        try e.result.?;
+    }
+};
+
 const Part = struct {
     base: ?verify.File = null,
     size: u32 = 0,
@@ -655,13 +752,21 @@ const Part = struct {
 
 // Each worker has its own cursor. The coordinator advances the writer once.
 const Destination = struct {
+    scratch: []u8 = &.{},
+    owner: ?*Flights.Entry = null,
+    flights: ?*Flights = null,
     out: *std.Io.File.Writer,
     pos: u64,
+
+    fn buffer(d: Destination, a: std.mem.Allocator, size: usize) ![]u8 {
+        return if (d.scratch.len != 0) d.scratch[0..@min(size, d.scratch.len)] else a.alloc(u8, size);
+    }
 
     fn writeAll(d: *Destination, bytes: []const u8) !void {
         try d.out.file.writePositionalAll(d.out.io, bytes, d.pos);
         fill.publish(d.out, d.pos, d.pos + bytes.len);
         d.pos += bytes.len;
+        if (d.owner) |e| d.flights.?.publish(e, d.pos, null, &.{});
     }
 };
 
@@ -680,24 +785,59 @@ fn writeRange(
     var collector: verify.Collector = .{ .allocator = a, .chunks = &slot.nodes };
     defer collector.deinit();
     var sink = dest;
-    const buf = try a.alloc(u8, bytes);
-    defer a.free(buf);
-    if (location) |loc| {
-        const source = try openRange(opener, loc.*);
-        defer opener.close(source);
-        try streamFrames(a, compute, opener, term, loc.*, source, &sink, &collector, .{ .buffer = buf });
-    } else {
+    const entry = if (dest.flights) |f| try f.claim(term, dest, &slot.base) else null;
+    defer if (entry) |e| dest.flights.?.release(e);
+    if (slot.base) |base| {
+        const size = @min(bytes, 2 * constants.max_chunk_size);
+        const buf = try dest.buffer(a, size);
+        defer if (dest.scratch.len == 0) a.free(buf);
         var offset: usize = 0;
         while (offset < slot.size) : (offset += buf.len) {
             const block = buf[0..@min(buf.len, slot.size - offset)];
-            try slot.base.?.read(block, offset);
-            try collector.update(null, block);
+            if (entry) |e| try dest.flights.?.wait(e, offset + block.len);
+            try base.read(block, offset);
+            if (entry == null) try collector.update(null, block);
             try sink.writeAll(block);
         }
+        if (entry) |e| {
+            if (e.nodes.len != 0) {
+                try slot.nodes.appendSlice(a, e.nodes);
+            } else {
+                // Metadata is optional. Recheck from disk when it did not fit.
+                offset = 0;
+                while (offset < slot.size) : (offset += buf.len) {
+                    const block = buf[0..@min(buf.len, slot.size - offset)];
+                    try base.read(block, offset);
+                    try collector.update(null, block);
+                }
+            }
+        }
+    } else {
+        sink.owner = entry;
+        const result = writeRemote(compute, opener, term, location.?.*, &sink, &collector, bytes);
+        if (entry) |e| dest.flights.?.publish(e, sink.pos, result, slot.nodes.items);
+        try result;
     }
     // Only EOF can turn a partial chunk into a complete node.
     if (last) try collector.finish();
     return slot;
+}
+
+fn writeRemote(
+    compute: Compute,
+    opener: stream.Opener,
+    term: recon.Term,
+    location: recon.Location,
+    sink: *Destination,
+    collector: *verify.Collector,
+    bytes: usize,
+) !void {
+    const a = collector.allocator;
+    const buf = try sink.buffer(a, bytes);
+    defer if (sink.scratch.len == 0) a.free(buf);
+    const source = try openRange(opener, location);
+    defer opener.close(source);
+    try streamFrames(a, compute, opener, term, location, source, sink, collector, .{ .buffer = buf });
 }
 
 fn openRange(opener: stream.Opener, loc: recon.Location) !*std.Io.Reader {
@@ -730,8 +870,9 @@ pub fn streamFrames(
     const direct = ordered and sink.unusedCapacityLen() >= term.unpacked_length;
     const capacity = opts.buffer.len / 2;
     if (!direct and capacity < constants.max_chunk_size) return error.BufferTooSmall;
-    // Positional workers share the window. Keep their per-worker frame limit.
-    const group: u32 = if (ordered) verify.frame_group else @intCast(capacity / constants.max_chunk_size);
+    // A serial reader can fit a full group of small frames in half the space.
+    const bounded = ordered or (@TypeOf(sink) == *Destination and sink.scratch.len != 0);
+    const group: u32 = if (bounded) verify.frame_group else @intCast(capacity / constants.max_chunk_size);
     // Let file readers see the header before decoding a full group.
     var batch = if (@TypeOf(sink) == *Destination and sink.out.interface.vtable.drain == fill.drain)
         @min(group, 3)
@@ -754,7 +895,7 @@ pub fn streamFrames(
         var out: std.Io.Writer = .fixed(dest);
         const decoded = decoder.decode(skip, skip + limit, &out, .{
             .ends = ends[slot][0..limit],
-            .bounded = ordered and !direct,
+            .bounded = bounded and !direct,
         }) catch |err| switch (err) {
             error.ReadFailed => return opener.readError(source, err),
             error.WriteFailed => return error.SizeMismatch,
@@ -853,10 +994,12 @@ pub fn consumePrepared(
     const allocator = read.locator.allocator;
     const wanted = read.length;
     const limit = if (opts.budget) |b| @min(opts.prefetch_bytes, b.staging_bytes) else opts.prefetch_bytes;
-    if (repeatable and limit != 0 and opts.window > 1 and opts.strategy == null and plan.terms.len > 1) positional: {
+    if (repeatable and limit != 0 and opts.strategy == null and plan.terms.len > 1) positional: {
+        if (opts.window < 2 and opts.flights == null) break :positional;
         const out = fileWriter(sink) orelse break :positional;
-        const slots = @min(opts.window, limit / frame_buffer_size);
-        if (opts.local == null and !preferPositional(plan.terms, slots)) break :positional;
+        const per_slot: usize = if (opts.window == 1) serial_buffer_size else frame_buffer_size;
+        const slots = @min(opts.window, limit / per_slot);
+        if (opts.local == null and !preferPositional(plan.terms, slots, opts.flights != null)) break :positional;
         if (try writeIndependent(read, io, opener, out, opts)) |n| return n;
     }
 
@@ -3128,17 +3271,18 @@ test "positional downloads cover ordinary Xorbs without narrowing wide prefetch"
     const size = constants.target_xorb_size;
     const term: recon.Term = .{ .hash = hashing.zero, .unpacked_length = size, .range = .{ .start = 0, .end = 128 } };
     var terms: [16]recon.Term = @splat(term);
-    try std.testing.expect(!preferPositional(&terms, 1));
-    try std.testing.expect(!preferPositional(terms[0..1], 8));
-    try std.testing.expect(preferPositional(terms[0..2], 8));
-    try std.testing.expect(preferPositional(&terms, 8));
-    try std.testing.expect(!preferPositional(&terms, 16));
+    try std.testing.expect(!preferPositional(&terms, 1, false));
+    try std.testing.expect(preferPositional(&terms, 1, true));
+    try std.testing.expect(!preferPositional(terms[0..1], 8, false));
+    try std.testing.expect(preferPositional(terms[0..2], 8, false));
+    try std.testing.expect(preferPositional(&terms, 8, false));
+    try std.testing.expect(!preferPositional(&terms, 16, false));
     terms[1].unpacked_length = 1;
-    try std.testing.expect(preferPositional(terms[0..2], 8));
-    try std.testing.expect(!preferPositional(&terms, 8));
+    try std.testing.expect(preferPositional(terms[0..2], 8, false));
+    try std.testing.expect(!preferPositional(&terms, 8, false));
     terms[0].range.end = size / constants.max_chunk_size;
     terms[0].unpacked_length -= 1;
-    try std.testing.expect(!preferPositional(terms[0..2], 8));
+    try std.testing.expect(!preferPositional(terms[0..2], 8, false));
 }
 
 test "positional downloads verify split chunks across windows and keep the prefix" {
@@ -3394,4 +3538,76 @@ test "positional verification rejects inconsistent worker lengths before reading
     try std.testing.expectError(error.SizeMismatch, c.merge(1, &.{.{ .hash = hashing.zero, .size = 2 }}));
     try std.testing.expectEqual(0, c.pos);
     try std.testing.expectEqual(0, c.buf.len);
+}
+
+test "shared positional reads publish prefixes, propagate failures and pin live ranges" {
+    const t = std.testing;
+    const io = t.io;
+    var file = std.Io.File.stdout().writer(io, &.{});
+    const dest = Destination{ .out = &file, .pos = 9 };
+    var f = Flights{ .io = io, .allocator = t.allocator };
+    defer f.deinit();
+    var base: ?verify.File = null;
+    var term = recon.Term{ .hash = hashing.zero, .range = .{ .start = 0, .end = 2 }, .unpacked_length = 12 };
+    var empty = term;
+    empty.unpacked_length = 0;
+    try t.expect(try f.claim(empty, dest, &base) == null);
+    const first = (try f.claim(term, dest, &base)).?;
+    try t.expect(base == null);
+    const second = (try f.claim(term, dest, &base)).?;
+    try t.expect(first == second);
+    try t.expectEqual(9, base.?.pos);
+    f.publish(first, 14, null, &.{});
+    try f.wait(second, 5);
+    f.publish(first, 21, error.InjectedFailure, &.{});
+    f.release(first);
+    try t.expectError(error.InjectedFailure, f.wait(second, 12));
+
+    base = null;
+    for (1..f.entries.len) |i| {
+        term.range.start = @intCast(i);
+        term.range.end = term.range.start + 2;
+        _ = (try f.claim(term, dest, &base)).?;
+        try t.expect(base == null);
+    }
+    term.unpacked_length += 1;
+    try t.expect(try f.claim(term, dest, &base) == null);
+    f.release(second);
+    try t.expect((try f.claim(term, dest, &base)).? == first);
+    try t.expect(first.result == null and first.written == 0);
+}
+
+test "late positional readers copy only the matching run with or without saved nodes" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "run", .{ .read = true });
+    defer file.close(io);
+    var out = file.writer(io, &.{});
+    const bytes = &@as([constants.max_chunk_size]u8, @splat(1));
+    const node = hashing.Node{ .hash = hashing.data(bytes), .size = bytes.len };
+    const term = recon.Term{ .hash = hashing.zero, .range = .{ .start = 2, .end = 3 }, .unpacked_length = bytes.len };
+    try file.writePositionalAll(io, bytes, 7);
+    var remote = TestFetch{ .bytes = &.{}, .failure = .fetch };
+    const opener = stream.Opener{ .context = &remote, .open_fn = TestFetch.open, .close_fn = TestFetch.close };
+    for (0..2) |limit| {
+        var f = Flights{ .io = io, .allocator = t.allocator, .remaining = limit };
+        defer f.deinit();
+        var slot = Part{ .size = bytes.len };
+        defer slot.nodes.deinit(t.allocator);
+        const first = (try f.claim(term, .{ .out = &out, .pos = 7 }, &slot.base)).?;
+        f.publish(first, 7 + bytes.len, {}, &.{node});
+        f.release(first);
+        try t.expectEqual(limit, first.nodes.len);
+        const dest = Destination{ .out = &out, .pos = 7 + (limit + 1) * bytes.len, .flights = &f };
+        _ = try writeRange(t.allocator, .{ .io = io }, opener, term, null, dest, &slot, false, 8192);
+        try t.expectEqualSlices(hashing.Node, &.{node}, slot.nodes.items);
+        var copied: [8192]u8 = undefined;
+        for (0..bytes.len / copied.len) |i| {
+            try t.expectEqual(copied.len, try file.readPositionalAll(io, &copied, dest.pos + i * copied.len));
+            try t.expectEqualSlices(u8, bytes[0..copied.len], &copied);
+        }
+    }
+    try t.expectEqual(0, remote.opened.load(.monotonic));
 }
