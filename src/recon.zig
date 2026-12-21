@@ -28,6 +28,10 @@ pub const Term = struct {
     unpacked_length: u32,
     /// Chunks this term selects
     range: Range,
+
+    pub fn fits(term: Term, limit: usize) bool {
+        return term.unpacked_length <= limit and term.range.end - term.range.start <= constants.max_xorb_chunks;
+    }
 };
 
 /// Yields verified runs in local file order. Prefer matches at the old
@@ -445,6 +449,43 @@ pub const Prepared = struct {
         p.locator.deinit();
     }
 
+    pub inline fn location(p: *Prepared, term: Term) !*const Location {
+        return try p.locator.select(term) orelse error.MissingLocation;
+    }
+
+    // A remote Xorb shared by two terms belongs to the ordered reader. The
+    // locator already assigns each hash a stable index, even with multiple URLs.
+    pub fn independent(p: *Prepared, offsets: ?[]const ?u64) !bool {
+        const a = p.locator.allocator;
+        var seen: std.DynamicBitSetUnmanaged = .{};
+        defer seen.deinit(a);
+        // Keep sparse repairs on the stack, regardless of the location count.
+        var few: [16]usize = undefined;
+        var n: usize = 0;
+        for (p.plan.terms, 0..) |*term, i| {
+            if (!term.fits(constants.max_xorb_size)) return false;
+            if (offsets) |base| if (base[i] != null) continue;
+            const loc = try p.location(term.*);
+            const range = loc.byte_range orelse return false;
+            if (try stream.rangeLength(range) > constants.max_xorb_size + 2 * constants.max_chunk_size) return false;
+
+            const index = p.locator.firstIndex(term.hash);
+            if (n < few.len) {
+                if (std.mem.findScalar(usize, few[0..n], index) != null) return false;
+                few[n] = index;
+                n += 1;
+                continue;
+            }
+            if (seen.capacity() == 0) {
+                seen = try .initEmpty(a, p.plan.locations.len);
+                for (few) |j| seen.set(j);
+            }
+            if (seen.isSet(index)) return false;
+            seen.set(index);
+        }
+        return true;
+    }
+
     pub const Bounds = struct { first: usize, end: usize, skip: u64 };
 
     /// Keep a skipped prefix when the source has to be read in order.
@@ -541,19 +582,13 @@ pub fn consumeRecording(
     chunks: ?*std.ArrayList(hashing.Node),
     progress: ?*metrics.Progress,
 ) !u64 {
-    const locator = &read.locator;
-    const wanted = read.length;
-    var plan = read.plan;
-    if (bounds) |b| {
-        plan.terms = plan.terms[b.first..b.end];
-        plan.offset_into_first_range = b.skip;
-    }
-    const expected = plan.file_hash orelse return consumeUnverified(locator, wanted, &plan, opener, sink, null, progress);
-    var verifier = verify.Verifier.initWith(locator.allocator, sink, strategy);
+    const plan = &read.plan;
+    const expected = plan.file_hash orelse return consumeUnverified(read, bounds, opener, sink, null, progress);
+    var verifier = verify.Verifier.initWith(read.locator.allocator, sink, strategy);
     verifier.chunks = chunks;
     defer verifier.deinit();
     const out = if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else &verifier.interface;
-    const written = consumeUnverified(locator, wanted, &plan, opener.verified(), out, null, progress) catch |err|
+    const written = consumeUnverified(read, bounds, opener.verified(), out, null, progress) catch |err|
         return verifier.failure(err);
     try verifier.finish(expected);
     return written;
@@ -702,14 +737,15 @@ fn takeTermChunks(
 }
 
 fn consumeUnverified(
-    locator: *Locator,
-    wanted: u64,
-    plan: *const Plan,
+    read: *Prepared,
+    bounds: ?Prepared.Bounds,
     opener: Opener,
     sink: *std.Io.Writer,
     chunks: ?[]const ExpectedChunk,
     progress: ?*metrics.Progress,
 ) !u64 {
+    const plan = &read.plan;
+    const wanted = read.length;
     if (chunks) |expected| {
         try validatePlanChunks(plan, expected);
         if (plan.file_hash) |root| {
@@ -717,12 +753,21 @@ fn consumeUnverified(
         }
     }
     if (wanted == 0) return 0;
-    var skip = plan.offset_into_first_range;
+    const terms = if (bounds) |b| plan.terms[b.first..b.end] else plan.terms;
+    var skip = if (bounds) |b| b.skip else plan.offset_into_first_range;
     var written: u64 = 0;
     var next_chunk: usize = 0;
-    for (plan.terms) |term| {
-        if (written == wanted) break;
-        const location = try locator.find(term) orelse return error.MissingLocation;
+    var context = RangeWriter{
+        .output = sink,
+        .skip = &skip,
+        .wanted = wanted,
+        .written = &written,
+    };
+    context.borrow();
+    defer context.commit();
+    for (terms) |*term| {
+        if (context.position() == wanted) break;
+        const location = try read.location(term.*);
         const source = try opener.open(.{
             .hash = location.hash,
             .url = location.url,
@@ -730,20 +775,12 @@ fn consumeUnverified(
         });
         defer opener.close(source);
 
-        var context = RangeWriter{
-            .output = sink,
-            .skip = &skip,
-            .wanted = wanted,
-            .written = &written,
-        };
-        context.borrow();
-        defer if (progress) |p| p.update(written);
-        defer context.commit();
+        defer if (progress) |p| p.update(context.position());
         const term_chunks = takeTermChunks(chunks, &next_chunk, term.range.end - term.range.start);
         const decoded = decodeTermAt(
-            locator.allocator,
-            term,
-            location,
+            read.locator.allocator,
+            term.*,
+            location.*,
             source,
             &context.writer,
             term_chunks,
@@ -753,8 +790,8 @@ fn consumeUnverified(
         };
         if (decoded != term.unpacked_length) return error.SizeMismatch;
     }
-    if (skip != 0 or written != wanted) return error.SizeMismatch;
-    return written;
+    if (skip != 0 or context.position() != wanted) return error.SizeMismatch;
+    return wanted;
 }
 
 /// Writer that skips a prefix and stops after a fixed length
@@ -777,6 +814,10 @@ pub const RangeWriter = struct {
         if (self.skip.* != 0) return;
         const free = self.output.buffer[self.output.end..];
         self.writer.buffer = free[0..@intCast(@min(free.len, self.wanted - self.written.*))];
+    }
+
+    fn position(self: *const RangeWriter) u64 {
+        return self.written.* + self.writer.end;
     }
 
     pub fn commit(self: *RangeWriter) void {
@@ -1000,7 +1041,7 @@ pub fn consumeVerified(
     defer verifier.pending.deinit(allocator);
     var read = try Prepared.init(allocator, plan);
     defer read.deinit();
-    const count = consumeUnverified(&read.locator, read.length, plan, opener.verified(), &verifier.writer, expected, null) catch |err|
+    const count = consumeUnverified(&read, null, opener.verified(), &verifier.writer, expected, null) catch |err|
         return verifier.error_value orelse err;
     if (verifier.index != expected.len or verifier.pending.items.len != 0) return error.SizeMismatch;
     return count;
@@ -1234,6 +1275,13 @@ pub const Locator = struct {
         return (try self.select(term) orelse return null).*;
     }
 
+    // Before the index exists, only the first uncached selection needs a scan.
+    fn firstIndex(self: *const Locator, hash: hashing.Hash) usize {
+        if (self.links.len != 0) return self.match(self.bucket(hash).head, hash).?;
+        for (self.locations, 0..) |*loc, i| if (hashing.eql(loc.hash, hash)) return i;
+        unreachable;
+    }
+
     pub fn select(self: *Locator, term: Term) !?*const Location {
         const all = self.locations;
         if (all.len <= 1 or all.len > std.math.maxInt(u32)) return bestLocation(all, term);
@@ -1260,6 +1308,33 @@ pub const Locator = struct {
         return entry.value_ptr.*;
     }
 };
+
+test "positional reads distinguish collisions but share grants for one Xorb" {
+    const a = std.testing.allocator;
+    const locs = try a.alloc(Location, 1025);
+    defer a.free(locs);
+    for (locs, 0..) |*loc, i| {
+        loc.* = .{ .hash = hashing.zero, .url = "a", .range = .{ .start = 0, .end = 1 }, .byte_range = .{ .start = 0, .end = 7 } };
+        std.mem.writeInt(u32, loc.hash[28..], @intCast(i), .little);
+    }
+    locs[0].hash = locs[1007].hash;
+    locs[0].range = .{ .start = 1, .end = 2 };
+    locs[0].url = "b";
+    var terms: [19]Term = undefined;
+    for (&terms, 0..) |*term, i| {
+        const loc = locs[if (i == terms.len - 1) 0 else 1007 + i];
+        term.* = .{ .hash = loc.hash, .range = loc.range, .unpacked_length = 1 };
+    }
+    var read = try Prepared.init(a, &.{ .terms = &terms, .locations = locs });
+    defer read.deinit();
+    try std.testing.expect(!try read.independent(null));
+    var offsets: [terms.len]?u64 = @splat(null);
+    offsets[18] = 0;
+    try std.testing.expect(try read.independent(&offsets));
+    var local = try Prepared.init(std.testing.failing_allocator, &.{ .terms = terms[0..3], .locations = locs });
+    defer local.deinit();
+    try std.testing.expect(try local.independent(&.{ 0, 1, 2 }));
+}
 
 test "plans reject output ranges beyond their declared contents before I/O" {
     const hash = hashing.data("object");

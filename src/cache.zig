@@ -485,7 +485,7 @@ const Batch = struct {
                 });
                 c.counters.entries += 1;
                 c.counters.bytes += size;
-                part.* = .{ .entry = e, .location = part.location, .producer = b };
+                part.* = .{ .entry = e, .producer = b };
             }
             b.count += 1;
             offset += term.unpacked_length;
@@ -625,8 +625,7 @@ pub fn tryConsumeOpened(
 }
 
 fn fits(c: *Cache, term: recon.Term) bool {
-    return term.unpacked_length != 0 and term.unpacked_length <= constants.max_xorb_size and
-        term.range.end - term.range.start <= constants.max_xorb_chunks and charge(term) <= c.options.max_bytes;
+    return term.unpacked_length != 0 and term.fits(constants.max_xorb_size) and charge(term) <= c.options.max_bytes;
 }
 
 /// Options for `borrowPlan` and `tryConsume` with a `Download.File.Plan` and
@@ -704,12 +703,15 @@ pub fn borrowPrepared(c: *Cache, read: *recon.Prepared, opener: stream.Opener, o
         .parts = parts,
         .compute = if (plan.file_hash != null and opts.window > 1) compute else null,
     };
-    for (parts, terms) |*part, term| part.location = try read.locator.select(term) orelse return error.MissingLocation;
     var outcome: Batch.Outcome = .release;
     defer batch.release(outcome);
     if (!try batch.reserve(terms, plan.file_hash, length)) return null;
     var misses: usize = 0;
-    for (parts) |part| misses += @intFromBool(part.location != null);
+    for (parts, terms) |*part, term| {
+        if (part.producer == null) continue;
+        part.location = try read.location(term);
+        misses += 1;
+    }
     var check: ?verify.Verifier = if (plan.file_hash != null) .{ .allocator = a, .chunks = opts.chunks } else null;
     defer if (check) |*v| v.deinit();
     const start = if (opts.chunks) |list| list.items.len else 0;

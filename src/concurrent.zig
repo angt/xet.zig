@@ -508,33 +508,19 @@ fn preferPositional(terms: []const recon.Term, window: usize) bool {
 }
 
 fn writeIndependent(
-    locator: *recon.Locator,
-    length: u64,
+    read: *recon.Prepared,
     io: std.Io,
-    plan: *const recon.Plan,
     opener: stream.Opener,
     out: *std.Io.File.Writer,
     opts: ConsumeOptions,
 ) !?u64 {
-    const id = plan.file_hash orelse return null;
+    const id = read.plan.file_hash orelse return null;
     if (out.mode != .positional or out.interface.end != 0 or !try canOverwrite(out)) return null;
-    const terms = plan.terms;
-    const a = locator.allocator;
+    const terms = read.plan.terms;
+    const a = read.locator.allocator;
+    const length = read.length;
     if (length > std.math.maxInt(u64) - out.pos) return error.InvalidSize;
-
-    // Leave shared ranges to the ordered reader. Check the entire plan before
-    // issuing requests so an ineligible term never forces a second download.
-    var seen: hashing.Map(void) = .empty;
-    defer seen.deinit(a);
-    for (terms, 0..) |term, i| {
-        if (term.unpacked_length > constants.max_xorb_size or
-            term.range.end - term.range.start > constants.max_xorb_chunks) return null;
-        if (opts.local) |base| if (base.offsets[i] != null) continue;
-        if ((try seen.getOrPut(a, term.hash)).found_existing) return null;
-        const loc = try locator.select(term) orelse return error.MissingLocation;
-        const range = loc.byte_range orelse return null;
-        if (try stream.rangeLength(range) > constants.max_xorb_size + 2 * constants.max_chunk_size) return null;
-    }
+    if (!try read.independent(if (opts.local) |base| base.offsets else null)) return null;
 
     // A split may need readback. Fall back before fetching any terms.
     var byte: [1]u8 = undefined;
@@ -586,7 +572,7 @@ fn writeIndependent(
             if (!room and submitted == 0) return null;
             part.bytes = if (room) bytes else 0;
             next = end;
-            const loc = if (part.base == null) try locator.select(term) else null;
+            const loc = if (part.base == null) try read.location(term) else null;
             const args = .{ a, opts.compute orelse Compute{ .io = io }, opener, term, loc, dest, part, next == terms.len, bytes };
             jobs.concurrent(.done, writeRange, args) catch jobs.async(.done, writeRange, args);
             dest.pos += part.size;
@@ -788,20 +774,20 @@ pub fn streamFrames(
 
 // Keep one verifier across terms, including split chunks and a short tail.
 fn streamFile(
-    a: std.mem.Allocator,
-    plan: *const recon.Plan,
-    locator: *recon.Locator,
+    read: *recon.Prepared,
     cpu: Compute,
     buffer: []u8,
     opener: stream.Opener,
     sink: *std.Io.Writer,
     opts: ConsumeOptions,
 ) !u64 {
+    const plan = &read.plan;
+    const a = read.locator.allocator;
     var check: verify.Verifier = .{ .allocator = a, .output = sink, .chunks = opts.chunks };
     defer check.deinit();
     var written: u64 = 0;
     for (plan.terms) |term| {
-        const loc = try locator.find(term) orelse return error.MissingLocation;
+        const loc = (try read.location(term)).*;
         const reader = try openRange(opener, loc);
         defer opener.close(reader);
         if (term.unpacked_length >= verify.parallel_threshold) {
@@ -843,15 +829,14 @@ pub fn consumePrepared(
     repeatable: bool,
 ) !u64 {
     const plan = &read.plan;
-    const locator = &read.locator;
-    const allocator = locator.allocator;
+    const allocator = read.locator.allocator;
     const wanted = read.length;
     const limit = if (opts.budget) |b| @min(opts.prefetch_bytes, b.staging_bytes) else opts.prefetch_bytes;
     if (repeatable and limit != 0 and opts.window > 1 and opts.strategy == null and plan.terms.len > 1) positional: {
         const out = fileWriter(sink) orelse break :positional;
         const slots = @min(opts.window, limit / frame_buffer_size);
         if (opts.local == null and !preferPositional(plan.terms, slots)) break :positional;
-        if (try writeIndependent(locator, wanted, io, plan, opener, out, opts)) |n| return n;
+        if (try writeIndependent(read, io, opener, out, opts)) |n| return n;
     }
 
     if (wanted == 0 or (repeatable and opts.local == null and plan.terms.len == 1 and
@@ -861,38 +846,43 @@ pub fn consumePrepared(
     const first = bounds.first;
     const needed = bounds.end;
     const skip = bounds.skip;
-    const width = if (opts.local != null) @min(opts.window, 4) else opts.window;
-    var serial = opts.local == null and (limit == 0 or width == 1 or (repeatable and plan.terms.len == 1));
+    const terms = plan.terms[first..needed];
     const cpu = opts.compute orelse Compute{ .io = io };
-    var largest: u32 = 0;
     var hash_terms = plan.file_hash != null and opts.strategy == null and
         (opts.local != null or wanted >= verify.parallel_threshold);
+    if (hash_terms) for (terms) |term| {
+        if (!term.fits(opts.max_term_size)) {
+            hash_terms = false;
+            break;
+        }
+    };
+    const local = if (hash_terms) opts.local else null;
+    const offsets = if (local) |base| base.offsets else null;
+    const width = if (local != null) @min(opts.window, 4) else opts.window;
+    var serial = local == null and (limit == 0 or width == 1 or (repeatable and plan.terms.len == 1));
+    var largest: u32 = 0;
     var reuse: Reuse = .{};
     defer reuse.deinit(allocator);
-    const offsets = if (opts.local) |local| local.offsets else null;
     var run_head: ?*const recon.Term = null;
-    for (plan.terms[first..needed], first..) |term, i| {
-        const location = try locator.select(term) orelse return error.MissingLocation;
-        const byte_range = location.byte_range orelse
-            return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
-        if (term.unpacked_length > opts.max_term_size or
-            term.range.end - term.range.start > constants.max_xorb_chunks) hash_terms = false;
-        const size = try stream.rangeLength(byte_range);
-        if (size > opts.max_term_size)
-            return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
-        // Encoded ranges need a full buffer unless we stream them in order.
-        if (!hash_terms and size > limit) serial = true;
-        largest = @max(largest, term.unpacked_length);
-        if (!repeatable or needed - first < 2) continue;
+    for (terms, first..) |*term, i| {
         if (offsets != null and offsets.?[i] != null) {
             run_head = null;
             continue;
         }
+        const location = try read.location(term.*);
+        const byte_range = location.byte_range orelse
+            return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
+        const size = try stream.rangeLength(byte_range);
+        if (size > opts.max_term_size)
+            return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
+        if (!hash_terms and size > limit) serial = true;
+        largest = @max(largest, term.unpacked_length);
+        if (!repeatable or terms.len < 2) continue;
         if (hash_terms and !serial) {
             if (run_head) |head| {
-                if (recon.RangeSet(recon.Term).contains(head, &term)) continue;
+                if (recon.RangeSet(recon.Term).contains(head, term)) continue;
             }
-            run_head = &plan.terms[i];
+            run_head = term;
         }
         reuse.note(location);
     }
@@ -911,7 +901,7 @@ pub fn consumePrepared(
             const scratch = allocator.alloc(u8, bytes) catch null;
             if (scratch) |buffer| {
                 defer allocator.free(buffer);
-                return streamFile(allocator, plan, locator, cpu, buffer, opener.verified(), sink, opts);
+                return streamFile(read, cpu, buffer, opener.verified(), sink, opts);
             }
         }
         return recon.consumeRecording(read, bounds, opener, sink, opts.strategy, opts.chunks, opts.progress);
@@ -933,8 +923,7 @@ pub fn consumePrepared(
         .compute = cpu,
         .skip = skip,
     };
-    const local = if (hash_terms) opts.local else null;
-    const window = if (serial or limit == 0) 1 else @min(needed - first, width);
+    const window = if (serial or limit == 0) 1 else @min(terms.len, width);
     const tasks = try allocator.alloc(TermTask, window);
     defer allocator.free(tasks);
     for (tasks) |*task| task.* = .{ .context = &context };
@@ -951,20 +940,21 @@ pub fn consumePrepared(
         while (room and submitted - consumed < window and next < needed) {
             const start = next;
             const term = plan.terms[start];
-            const location = try locator.select(term) orelse return error.MissingLocation;
             const task = &tasks[submitted % window];
             task.nodes.clearRetainingCapacity();
             task.ends.clearRetainingCapacity();
             task.base = if (local) |base| base.range(io, start) else null;
             next += 1;
-            task.shared = if (task.base == null) reuse.find(location) else null;
+            task.shared = null;
+            if (task.base == null) task.location = try read.location(term);
             if (repeatable and task.base == null) {
+                task.shared = reuse.find(task.location);
                 var subsets = false;
                 while (next < needed) : (next += 1) {
                     if (offsets != null and offsets.?[next] != null) break;
                     const other = plan.terms[next];
                     if (task.shared) |r| {
-                        const loc = try locator.select(other) orelse return error.MissingLocation;
+                        const loc = try read.location(other);
                         if (!Grants.contains(r.location, loc)) break;
                     } else if (!std.meta.eql(term, other)) {
                         if (!hash_terms or !recon.RangeSet(recon.Term).contains(&term, &other)) break;
@@ -985,7 +975,7 @@ pub fn consumePrepared(
             const bytes: usize = if (task.direct or task.shared != null)
                 0
             else if (!hash_terms)
-                @intCast(try stream.rangeLength(location.byte_range.?))
+                @intCast(try stream.rangeLength(task.location.byte_range.?))
             else if (streaming) @min(term.unpacked_length, frame_buffer_size) else term.unpacked_length;
             room = opts.reserve(io, &staged, bytes);
             if (!room and !at_head) {
@@ -993,7 +983,7 @@ pub fn consumePrepared(
                 break;
             }
             // We can still switch to the serial decoder before the first request.
-            if (!room and submitted == 0 and opts.local == null and reuse.ranges.len == 0)
+            if (!room and submitted == 0 and local == null and reuse.ranges.len == 0)
                 return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
             task.bytes = if (room) bytes else 0;
             if (task.direct) {
@@ -1002,7 +992,6 @@ pub fn consumePrepared(
             } else dest = &.{};
 
             submitted += 1;
-            task.location = location;
             task.prefetched = false;
             if (task.shared) |r| {
                 if (r.scheduled) continue;
@@ -2808,11 +2797,16 @@ test "one request shares frame buffers across terms and falls back before openin
         for (canonical, nodes.items) |chunk, node| try std.testing.expectEqual(chunk.node(), node);
     }
 
+    // A local run needs no range request, even if its remote location
+    // only offers the whole object.
+    locations[0].byte_range = null;
+    src.opens.store(0, .monotonic);
     // Direct workers may fill disjoint parts of the caller's buffer.
     var dest = std.Io.Writer.fixed(src.output.items);
     @memset(dest.buffer, 0);
     try std.testing.expectEqual(input.len, try consumeFile(a, io, &plan, opener, &dest, .{ .window = 2, .local = base }));
     try std.testing.expectEqualSlices(u8, input, dest.buffered());
+    try std.testing.expectEqual(terms.len - 1, src.opens.load(.monotonic));
     try file.setLength(io, size + 16);
     try std.testing.expectError(error.InvalidBase, consumeFile(a, io, &plan, opener, &src.writer, .{ .window = 1, .local = base }));
 
@@ -3151,10 +3145,9 @@ test "positional downloads verify split chunks across windows and keep the prefi
     defer captured.deinit(a);
     try captured.append(a, nodes[2]);
     var budget: budgets.Budget = .{ .staging_bytes = 2 * frame_buffer_size };
-    var locator = recon.Locator.init(a, &locs);
-    defer locator.deinit();
-    const length = try plan.indexedLength(&locator);
-    const written = try writeIndependent(&locator, length, io, &plan, opener, &out, .{ .window = 2, .chunks = &captured, .budget = &budget });
+    var read = try recon.Prepared.init(a, &plan);
+    defer read.deinit();
+    const written = try writeIndependent(&read, io, opener, &out, .{ .window = 2, .chunks = &captured, .budget = &budget });
     try std.testing.expectEqual(bytes.len, written.?);
     try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
     captured.shrinkRetainingCapacity(1);
@@ -3169,7 +3162,7 @@ test "positional downloads verify split chunks across windows and keep the prefi
     try out.seekTo(6);
     src.third.reset();
     src.fail = true;
-    try std.testing.expectError(error.InjectedFailure, writeIndependent(&locator, length, io, &plan, opener, &out, .{ .window = 2, .chunks = &captured, .budget = &budget }));
+    try std.testing.expectError(error.InjectedFailure, writeIndependent(&read, io, opener, &out, .{ .window = 2, .chunks = &captured, .budget = &budget }));
     try std.testing.expectEqual(0, budget.staged);
     try std.testing.expectEqual(6, out.pos);
     try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
@@ -3207,27 +3200,27 @@ test "positional downloads verify split chunks across windows and keep the prefi
     try std.testing.expectEqual(6, out.pos);
 
     locs[1].url = "1";
-    plan.file_hash = hashing.zero;
+    read.plan.file_hash = hashing.zero;
     try std.testing.expectError(
         error.HashMismatch,
-        writeIndependent(&locator, length, io, &plan, opener, &out, .{ .window = 2, .chunks = &captured }),
+        writeIndependent(&read, io, opener, &out, .{ .window = 2, .chunks = &captured }),
     );
     try std.testing.expectEqual(6, out.pos);
     try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
     // Moving the short run of twos before the full run preserves the
     // file but splits a canonical chunk across two worker windows.
     std.mem.swap(recon.Term, &terms[1], &terms[2]);
-    try std.testing.expectError(error.HashMismatch, writeIndependent(&locator, length, io, &plan, opener, &out, .{ .window = 1 }));
-    try std.testing.expectError(error.HashMismatch, writeIndependent(&locator, length, io, &plan, opener, &out, .{ .window = 1, .chunks = &captured }));
+    try std.testing.expectError(error.HashMismatch, writeIndependent(&read, io, opener, &out, .{ .window = 1 }));
+    try std.testing.expectError(error.HashMismatch, writeIndependent(&read, io, opener, &out, .{ .window = 1, .chunks = &captured }));
     try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
     try std.testing.expectEqual(6, out.pos);
-    plan.file_hash = try hashing.file(a, &nodes);
+    read.plan.file_hash = try hashing.file(a, &nodes);
     src.opens.store(0, .monotonic);
-    try std.testing.expectEqual(bytes.len, (try writeIndependent(&locator, length, io, &plan, opener, &out, .{ .window = 1 })).?);
+    try std.testing.expectEqual(bytes.len, (try writeIndependent(&read, io, opener, &out, .{ .window = 1 })).?);
     try std.testing.expectEqual(terms.len, src.opens.load(.monotonic));
     try std.testing.expectEqual(6 + bytes.len, out.pos);
     try out.seekTo(6);
-    try std.testing.expectEqual(bytes.len, (try writeIndependent(&locator, length, io, &plan, opener, &out, .{ .window = 1, .chunks = &captured })).?);
+    try std.testing.expectEqual(bytes.len, (try writeIndependent(&read, io, opener, &out, .{ .window = 1, .chunks = &captured })).?);
     try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);
     try std.testing.expectEqual(6 + bytes.len, out.pos);
     try std.testing.expectEqual(result.len, try file.readPositionalAll(io, result, 0));
@@ -3237,8 +3230,8 @@ test "positional downloads verify split chunks across windows and keep the prefi
     defer wo.close(io);
     var write_only = wo.writer(io, &.{});
     src.opens.store(0, .monotonic);
-    try std.testing.expectEqual(null, try writeIndependent(&locator, length, io, &plan, opener, &write_only, .{ .window = 1 }));
-    try std.testing.expectEqual(null, try writeIndependent(&locator, length, io, &plan, opener, &write_only, .{ .window = 1, .chunks = &captured }));
+    try std.testing.expectEqual(null, try writeIndependent(&read, io, opener, &write_only, .{ .window = 1 }));
+    try std.testing.expectEqual(null, try writeIndependent(&read, io, opener, &write_only, .{ .window = 1, .chunks = &captured }));
     try std.testing.expectEqual(0, src.opens.load(.monotonic));
     try std.testing.expectEqual(0, (try wo.stat(io)).size);
     try std.testing.expectEqualSlices(hashing.Node, &nodes, captured.items[1..]);

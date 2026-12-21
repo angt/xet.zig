@@ -382,6 +382,12 @@ test "Xorb cache borrows a clipped vector, pins every run and releases after wri
     };
     {
         defer sub.release();
+        // A hit on both ranges needs no transfer allocation for selecting URLs.
+        var request = plan;
+        request.file_hash = null;
+        var hit = (try c.borrowPlan(std.testing.failing_allocator, &request, s.opener(), .{})).?;
+        defer hit.release();
+        try std.testing.expectEqual(9, hit.reused);
         const other_data = try s.piece(0, 3, "other");
         const other = other_data.view();
         try std.testing.expect(try c.borrowPlan(a, &other, s.opener(), .{}) == null);
