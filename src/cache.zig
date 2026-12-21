@@ -381,6 +381,25 @@ fn runBucket(c: *Cache, term: recon.Term) *Bucket {
     return c.bucketAt(term.hash, if (term.range.end - term.range.start == 1) term.range.start else 0);
 }
 
+fn findRun(c: *Cache, term: recon.Term) ?*Entry {
+    const home = c.bucketAt(term.hash, 0);
+    const bucket = c.runBucket(term);
+    return home.find(term) orelse if (bucket != home) bucket.find(term) else null;
+}
+
+// At the first eviction, put upcoming hits behind unrelated idle runs.
+// Visit the nearest last so it survives even when only one run can stay.
+fn prefer(c: *Cache, terms: []const recon.Term) void {
+    var i = terms.len;
+    while (i != 0) {
+        i -= 1;
+        const e = c.findRun(terms[i]) orelse continue;
+        if (e.refs != 0 or c.idle.last == &e.node) continue;
+        c.idle.remove(&e.node);
+        c.idle.append(&e.node);
+    }
+}
+
 fn pin(c: *Cache, e: *Entry) void {
     if (e.refs == 0) c.idle.remove(&e.node);
     if (e.pending != null) c.counters.joins += 1;
@@ -447,11 +466,9 @@ const Batch = struct {
         try c.mutex.lock(c.io);
         defer c.mutex.unlock(c.io);
         var offset: u64 = 0;
+        var pressured = false;
         for (terms, b.parts) |term, *part| {
-            const home = c.bucketAt(term.hash, 0);
-            const bucket = c.runBucket(term);
-            const match = home.find(term) orelse if (bucket != home) bucket.find(term) else null;
-            if (match) |e| {
+            if (c.findRun(term)) |e| {
                 c.pin(e);
                 c.counters.xorb_hits += 1;
                 if (e.pending != null and e.pending.?.producer == b) {
@@ -463,11 +480,16 @@ const Batch = struct {
             } else {
                 const size = charge(term);
                 while (c.counters.entries == c.options.max_entries or size > c.options.max_bytes - c.counters.bytes) {
+                    if (!pressured) {
+                        c.prefer(terms[b.count + 1 ..]);
+                        pressured = true;
+                    }
                     if (!c.evict()) {
                         c.counters.bypasses += 1;
                         return false;
                     }
                 }
+                const bucket = c.runBucket(term);
                 const e = try c.allocator.create(Entry);
                 e.* = .{
                     .term = term,

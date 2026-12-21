@@ -385,6 +385,19 @@ When the writer has room for a whole term, Xet reads directly into it.
 Positional workers group adjacent local ranges into jobs of up to 4 MiB
 and stream larger terms alone. Each uses at most 256 KiB of read scratch.
 
+If you already scanned the base with `xet.Scan`, pass its canonical
+`.nodes` alongside `.file`. This can recover whole Xorbs even when the
+previous plan is missing. Omit `.id` to keep the base local. Keep the
+nodes alive until the call returns.
+
+For other local files, set `client.files` to a `Download.Files` lookup
+before sharing the client. The callback receives a candidate Xet file ID
+and byte length for a complete Xorb in the requested plan. Return a
+readable file or null. The client never queries the store for those
+candidate IDs. Lookups from different downloads can overlap. Keep the
+borrowed handles stable until the downloads finish. The client checks
+the reconstructed file and can retry without local sources.
+
 Keep the base open and stable until the call returns. Use `.base` only
 for complete files with canonical chunk boundaries. Batch outputs accept
 the same field. For file writers, reuse requires a regular file opened
@@ -462,10 +475,10 @@ behind the write window. Use an independent range request when latency
 matters more than duplicate traffic.
 
 Early bytes are provisional. Check the producer result before trusting
-them or publishing the file. With `.base`, readers wait for verification
-because a failed reuse attempt can replace earlier writes. Keep the fill
-and file alive until all tasks finish. If readers are already waiting
-and the producer cannot start, call `fill.fail(err)`.
+them or publishing the file. With `.base` or `client.files`, readers
+wait for verification because a failed reuse attempt can replace earlier
+writes. Keep the fill and file alive until all tasks finish. If readers
+are already waiting and the producer cannot start, call `fill.fail(err)`.
 
 ### Schedule requests yourself
 

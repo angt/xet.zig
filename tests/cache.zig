@@ -648,3 +648,28 @@ test "interleaved terms charge each decoded range once and publish verified alia
     try std.testing.expectError(error.Bypass, read(&small, &s, &plan, &buf));
     try std.testing.expectEqual(2, s.opens.load(.monotonic));
 }
+
+test "a miss does not evict an idle run needed later in the plan" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    const left = try s.piece(0, 1, "left");
+    const middle = try s.piece(1, 2, "middle");
+    const tail = try s.piece(2, 3, "tail");
+    const plan = xet.recon.Plan{
+        .terms = &.{ tail.terms[0], left.terms[0] },
+        .locations = &.{ tail.locations[0], left.locations[0] },
+        .file_hash = try fileId("ccaaa"),
+    };
+    for ([_]Cache.Options{ .{ .max_entries = 2 }, .{ .max_bytes = 23 } }) |opts| {
+        var c = try Cache.init(a, io, opts);
+        defer c.deinit();
+        var buf: [5]u8 = undefined;
+        try read(&c, &s, &left.view(), buf[0..3]);
+        try read(&c, &s, &middle.view(), buf[0..4]);
+        const before = s.opens.load(.monotonic);
+        try read(&c, &s, &plan, &buf);
+        try std.testing.expectEqualStrings("ccaaa", &buf);
+        try std.testing.expectEqual(1, s.opens.load(.monotonic) - before);
+        try std.testing.expectEqual(1, c.stats().evictions);
+    }
+}

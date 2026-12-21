@@ -112,6 +112,8 @@ pub const Client = struct {
     shard_cache: ?std.Io.Dir = null,
     /// Borrowed decoded data for one authorization scope. Cache hits may bypass HTTP.
     cache: ?*Cache = null,
+    /// Optional local files for verified, rewindable whole-file downloads.
+    files: ?Download.Files = null,
     /// Optional shared limits. Set before the first request and keep alive through deinit.
     budget: ?*budgets.Budget = null,
     /// Optional caller-owned counters. Configure before sharing the client.
@@ -284,13 +286,21 @@ pub const Client = struct {
         var effective = opts;
         const extra = if (spare) |b| b.borrow(plan.terms.len, &effective) else 0;
         defer if (spare) |b| b.release(extra);
-        if (opts.base) |base| reuse: {
+        if (start) |t| {
+            if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
+        }
+        return self.restore(&read, sink, effective);
+    }
+
+    fn restore(self: *Client, read: *recon.Prepared, sink: *std.Io.Writer, opts: DownloadOptions) !u64 {
+        const plan = &read.plan;
+        if (opts.base != null or (self.files != null and opts.range == null and opts.strategy == null and plan.terms.len > 1)) reuse: {
             const mark = try Checkpoint.save(sink, read.length) orelse break :reuse;
-            const offsets = try self.reusable(base.id, plan) orelse break :reuse;
-            defer self.allocator.free(offsets);
+            const local = try self.reusable(opts.base, plan) orelse break :reuse;
+            defer self.allocator.free(local.offsets);
+            defer self.allocator.free(local.files);
             const count = if (opts.chunks) |list| list.items.len else 0;
-            const local: concurrent.Local = .{ .file = base.file, .offsets = offsets };
-            return self.downloadPlan(&read, sink, effective, local) catch |err| switch (err) {
+            return self.downloadPlan(read, sink, opts, local) catch |err| switch (err) {
                 error.HashMismatch, error.InvalidBase => {
                     try mark.restore(sink);
                     if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
@@ -299,22 +309,52 @@ pub const Client = struct {
                 else => return err,
             };
         }
-        if (start) |t| {
-            if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
-        }
-        return self.downloadPlan(&read, sink, effective, null);
+        return self.downloadPlan(read, sink, opts, null);
     }
 
-    fn reusable(self: *Client, id: hashing.Hash, plan: *const recon.Plan) !?[]?u64 {
-        if (hashing.eql(id, plan.file_hash.?)) return recon.reuseOffsets(self.allocator, plan.terms, plan.terms);
-        var old = try self.previousPlan(id) orelse return null;
-        defer old.deinit(self.allocator);
-        return recon.reuseOffsets(self.allocator, old.plan.terms, plan.terms);
+    fn baseOffsets(self: *Client, base: Download.Base, plan: *const recon.Plan) !?[]?u64 {
+        const a = self.allocator;
+        const terms = plan.terms;
+        var offsets: ?[]?u64 = null;
+        errdefer if (offsets) |items| a.free(items);
+        if (base.id) |id| {
+            if (hashing.eql(id, plan.file_hash.?)) return recon.reuseOffsets(a, terms, terms);
+            if (try self.previousPlan(id)) |owned| {
+                var old = owned;
+                defer old.deinit(a);
+                offsets = try recon.reuseOffsets(a, old.plan.terms, terms);
+            }
+        }
+        if (base.nodes.len != 0)
+            try recon.reuseScanned(a, self.http_client.io, base.file, base.nodes, terms, &offsets);
+        return offsets;
+    }
+
+    fn reusable(self: *Client, base: ?Download.Base, plan: *const recon.Plan) !?concurrent.Local {
+        const a = self.allocator;
+        const terms = plan.terms;
+        var offsets = if (base) |b| try self.baseOffsets(b, plan) else null;
+        errdefer if (offsets) |items| a.free(items);
+        var files: []?std.Io.File = &.{};
+        errdefer a.free(files);
+        if (self.files) |local| for (terms, 0..) |term, i| {
+            if (term.range.start != 0 or (offsets != null and offsets.?[i] != null)) continue;
+            // A whole Xorb and the file containing those chunks have the same Merkle root.
+            const id = hashing.keyed(hashing.zero, &term.hash);
+            const file = try local.find_fn(local.context, id, term.unpacked_length) orelse continue;
+            if (files.len == 0) {
+                files = try a.alloc(?std.Io.File, terms.len);
+                @memset(files, null);
+            }
+            files[i] = file;
+            try recon.setOffset(a, &offsets, terms.len, i, 0);
+        };
+        return .{ .file = if (base) |b| b.file else null, .offsets = offsets orelse return null, .files = files };
     }
 
     /// Borrows decoded data, fetching missing runs as needed. Release the result after
     /// the last consumer finishes. Null indicates that the caller should stream via
-    /// `download`, including a cache miss with `base`. Check `Read.verified` before
+    /// `download`, including whole-file misses with local sources. Check `Read.verified` before
     /// relying on whole-file verification.
     pub fn borrow(self: *Client, id: hashing.Hash, opts: DownloadOptions) !?Cache.Read {
         try opts.validate(self);
@@ -326,7 +366,7 @@ pub const Client = struct {
                 return hit;
             }
         }
-        if (opts.base != null) return null;
+        if (opts.base != null or (self.files != null and opts.range == null)) return null;
         var read: recon.Prepared = undefined;
         var owned = try self.fetchPlan(id, opts.range, .download, &read);
         defer owned.deinit(self.allocator);
@@ -1000,7 +1040,7 @@ pub const DownloadBatch = struct {
         fn download(f: *const File, client: *Client, sink: *std.Io.Writer, opts: Client.DownloadOptions) !u64 {
             var read = recon.Prepared{ .plan = f.plan, .locator = .init(client.allocator, f.plan.locations), .length = f.length };
             defer read.deinit();
-            return client.downloadPlan(&read, sink, opts, null);
+            return client.restore(&read, sink, opts);
         }
 
         fn less(_: void, a: File, b: File) bool {

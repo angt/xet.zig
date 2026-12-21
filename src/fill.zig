@@ -32,7 +32,7 @@ pub const Fill = struct {
         if (opts.range != null) return error.InvalidOptions;
         var out: Output = .{ .fill = f, .writer = f.file.writer(f.io, buffer) };
         // Reuse may rewind the writer and replace bytes. Wait for verification.
-        if (opts.base == null) out.writer.interface.vtable = &.{ .drain = drain };
+        if (opts.base == null and client.files == null) out.writer.interface.vtable = &.{ .drain = drain };
         const saved = if (opts.chunks) |list| list.items.len else 0;
         errdefer if (opts.chunks) |list| list.shrinkRetainingCapacity(saved);
         const n = client.download(id, &out.writer, opts) catch |err| return out.writer.err orelse err;

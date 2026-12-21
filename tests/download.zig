@@ -1884,3 +1884,75 @@ test "fill serves early and late readers from one HTTP download and propagates e
     try server.finish();
     try t.expectEqual(4, server.exchanges.items.len);
 }
+
+test "local files and an unpublished base share a plan and roll back stale reads" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const left = try tmp.dir.createFile(io, "left", .{ .read = true });
+    defer left.close(io);
+    const right = try tmp.dir.createFile(io, "right", .{ .read = true });
+    defer right.close(io);
+    try left.writePositionalAll(io, "abc", 0);
+    try right.writePositionalAll(io, "def", 0);
+    const first = xet.hash.Node{ .hash = xet.hash.data("abc"), .size = 3 };
+    const second = xet.hash.Node{ .hash = xet.hash.data("def"), .size = 3 };
+    const id = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("abcdef"), .size = 6 }});
+    const Files = struct {
+        id: xet.Hash,
+        file: std.Io.File,
+        calls: usize = 0,
+
+        fn find(raw: *anyopaque, wanted: xet.Hash, size: u64) !?std.Io.File {
+            const files: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(files.id, wanted);
+            try std.testing.expectEqual(3, size);
+            files.calls += 1;
+            return files.file;
+        }
+    };
+    var files = Files{ .id = try xet.hash.file(a, &.{second}), .file = right };
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    const body = try std.fmt.allocPrint(a,
+        \\{{"terms":[{{"hash":"{[0]s}","range":{{"start":0,"end":1}},"unpacked_length":3}},
+        \\{{"hash":"{[1]s}","range":{{"start":0,"end":1}},"unpacked_length":3}}],
+        \\"fetch_info":{{"{[0]s}":[{{"url":"{[2]s}/a","range":{{"start":0,"end":1}},"url_range":{{"start":0,"end":10}}}}],
+        \\"{[1]s}":[{{"url":"{[2]s}/b","range":{{"start":0,"end":1}},"url_range":{{"start":0,"end":10}}}}]}}}}
+    , .{ xet.hash.toHex(first.hash), xet.hash.toHex(second.hash), server.origin });
+    defer a.free(body);
+    server.responses = &.{
+        .{ .body = body },
+        .{ .body = body },
+        .{ .body = "\x00\x03\x00\x00\x00\x03\x00\x00abc" },
+        .{ .body = "\x00\x03\x00\x00\x00\x03\x00\x00def" },
+    };
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    client.files = .{ .context = &files, .find_fn = Files.find };
+    var stats: xet.Stats = .{};
+    client.stats = &stats;
+    for (0..2) |i| {
+        if (i == 1) try right.writePositionalAll(io, "xxx", 0);
+        var buf: [7]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buf);
+        try out.writeByte('!');
+        var chunks: std.ArrayList(xet.hash.Node) = .empty;
+        defer chunks.deinit(a);
+        try t.expectEqual(6, try client.download(id, &out, .{
+            .base = .{ .file = left, .nodes = &.{first} },
+            .window = 1,
+            .chunks = &chunks,
+        }));
+        try t.expectEqualStrings("!abcdef", out.buffered());
+        try t.expectEqual(1, chunks.items.len);
+        try t.expectEqual(6, stats.snapshot().reused);
+    }
+    try server.finish();
+    try t.expectEqual(2, files.calls);
+    try t.expectEqual(4, server.exchanges.items.len);
+}

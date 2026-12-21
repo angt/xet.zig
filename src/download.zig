@@ -17,11 +17,22 @@ pub const ByteRange = @import("stream.zig").ByteRange;
 /// Maximum number of independent whole files in one reconstruction request.
 pub const batch_limit = 48;
 
+/// Look up a possible local file by Xet file ID and exact byte length.
+/// Return null for a miss. Keep borrowed handles readable and stable until
+/// the download returns. Different downloads may call find_fn concurrently.
+pub const Files = struct {
+    context: *anyopaque,
+    find_fn: *const fn (*anyopaque, hashing.Hash, u64) anyerror!?Io.File,
+};
+
 /// A prior version of a file in the same store. Keep the handle open and its
 /// bytes stable through the call. Reads are positional and the result is verified.
 pub const Base = struct {
-    id: hashing.Hash,
+    /// Omit for a local-only file. Its ID is never sent to the store.
+    id: ?hashing.Hash = null,
     file: Io.File,
+    /// Optional canonical nodes from Scan. Also works for an unpublished base.
+    nodes: []const hashing.Node = &.{},
 };
 
 /// Destination for one whole file. The caller owns and flushes the writer.

@@ -242,8 +242,9 @@ const UploadTask = struct {
 };
 
 pub const Local = struct {
-    file: std.Io.File,
+    file: ?std.Io.File,
     offsets: []const ?u64,
+    files: []const ?std.Io.File = &.{},
 
     // Take one remote term or a bounded run of adjacent bytes in the base.
     fn take(local: ?Local, io: std.Io, terms: []const recon.Term, next: *usize, limit: usize) struct { ?verify.File, u32 } {
@@ -252,6 +253,9 @@ pub const Local = struct {
         var size = terms[start].unpacked_length;
         const base = local orelse return .{ null, size };
         const pos = base.offsets[start] orelse return .{ null, size };
+        if (base.files.len != 0) {
+            if (base.files[start]) |file| return .{ .{ .io = io, .file = file }, size };
+        }
         while (next.* < terms.len) : (next.* += 1) {
             const len = terms[next.*].unpacked_length;
             if (len > limit -| size) break;
@@ -259,7 +263,7 @@ pub const Local = struct {
             if (base.offsets[next.*] != end) break;
             size += len;
         }
-        return .{ .{ .io = io, .file = base.file, .pos = pos }, size };
+        return .{ .{ .io = io, .file = base.file.?, .pos = pos }, size };
     }
 };
 

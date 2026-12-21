@@ -172,6 +172,16 @@ pub const XorbMatches = struct {
         return .{ .term = rest, .start = start.index, .end = end.index, .offset = start.pos };
     }
 
+    // A changed neighbor can move the first canonical cut into an
+    // otherwise intact Xorb. afterPrepend verifies the entire root, so a
+    // download can copy the original bytes from the proposed start.
+    fn recover(m: *XorbMatches, a: std.mem.Allocator, term: Term, pos: u64) !bool {
+        if (!whole(term)) return false;
+        m.back.seek(m.nodes, pos);
+        if (m.back.pos <= pos) return false;
+        return try m.afterPrepend(a, term, pos) != null;
+    }
+
     fn aligned(m: *XorbMatches, a: std.mem.Allocator) !?Match {
         while (m.old.index < m.terms.len) {
             const term = m.terms[m.old.index];
@@ -266,6 +276,53 @@ pub const XorbMatches = struct {
     }
 };
 
+pub fn setOffset(a: std.mem.Allocator, offsets: *?[]?u64, len: usize, i: usize, pos: u64) !void {
+    if (offsets.* == null) {
+        offsets.* = try a.alloc(?u64, len);
+        @memset(offsets.*.?, null);
+    }
+    offsets.*.?[i] = pos;
+}
+
+// Supplement an old plan (if any) with complete Xorbs identified by a local scan.
+// The matcher visits each occurrence in source order. One hit can serve many terms.
+pub fn reuseScanned(
+    a: std.mem.Allocator,
+    io: std.Io,
+    file: std.Io.File,
+    nodes: []const hashing.Node,
+    terms: []const Term,
+    offsets: *?[]?u64,
+) !void {
+    var m = try XorbMatches.init(terms, nodes);
+    var hits: hashing.Map(u64) = .empty;
+    defer hits.deinit(a);
+    var first: ?u64 = null;
+    while (try m.next(a)) |hit| {
+        if (first == null) first = hit.offset;
+        try hits.put(a, hit.term.hash, hit.offset);
+    }
+    m.source = .{ .io = io, .file = file };
+    m.back = .{};
+    var pos: u64 = 0;
+    for (terms, 0..) |term, i| {
+        defer pos += term.unpacked_length;
+        if (term.range.start != 0 or (offsets.* != null and offsets.*.?[i] != null)) continue;
+        const start = hits.get(term.hash) orelse blk: {
+            // A prepended header can shift the first run right up to the
+            // first known match, even if later runs are missing.
+            if (i == 0) {
+                const shift = if (first) |end| end -| term.unpacked_length else std.math.cast(u64, m.delta) orelse 0;
+                defer m.back = .{};
+                if (shift != 0 and try m.recover(a, term, shift)) break :blk shift;
+            }
+            if (!try m.recover(a, term, pos)) continue;
+            break :blk pos;
+        };
+        try setOffset(a, offsets, terms.len, i, start);
+    }
+}
+
 // Borrow the terms and reuse one index for both ends of a range.
 const Edge = enum {
     start,
@@ -328,11 +385,8 @@ pub fn reuseOffsets(a: std.mem.Allocator, old: []const Term, target: []const Ter
             const n = span.range.end - span.range.start;
             if (count > n or term.unpacked_length > span.unpacked_length) continue;
             if ((count == n) != (term.unpacked_length == span.unpacked_length)) continue;
-            if (offsets == null) {
-                offsets = try a.alloc(?u64, target.len);
-                @memset(offsets.?, null);
-            }
-            offsets.?[i] = entry.value_ptr.* + if (edge == .end) span.unpacked_length - term.unpacked_length else 0;
+            const delta = if (edge == .end) span.unpacked_length - term.unpacked_length else 0;
+            try setOffset(a, &offsets, target.len, i, entry.value_ptr.* + delta);
             missing -= 1;
         }
         if (missing == 0) break;
@@ -3256,6 +3310,8 @@ test "cold reuse verifies a prepended Xorb across shifted chunk boundaries" {
     var m = try XorbMatches.init(&.{term}, nodes);
     m.source = .{ .io = io, .file = file };
     const initial = m;
+    try std.testing.expect(try m.recover(a, term, prefix));
+    m = initial;
     const hit = (try m.next(a)).?;
     try std.testing.expectEqual(2, hit.term.range.start);
     try std.testing.expectEqual(3, hit.start);
