@@ -101,7 +101,7 @@ const Entry = struct {
     ready: Io.Condition = .init,
     failed: bool = false,
     refs: usize = 1,
-    single_end: [1]u64 = undefined,
+    inline_ends: [2]u64 = undefined,
     storage: []align(@alignOf(u64)) u8 = &.{},
     next_xorb: ?*Entry,
     node: std.DoublyLinkedList.Node = .{},
@@ -124,14 +124,15 @@ const Entry = struct {
     }
 
     fn allocate(e: *Entry, a: Allocator) !void {
-        // Keep a single frame end inline so page-sized payloads stay page-sized.
-        const size = if (e.term.range.end - e.term.range.start == 1) e.term.unpacked_length else charge(e.term);
+        // Keep short runs inline so page-sized payloads stay page-sized.
+        const size = if (e.term.range.end - e.term.range.start <= e.inline_ends.len) e.term.unpacked_length else charge(e.term);
         e.storage = try a.alignedAlloc(u8, .of(u64), size);
     }
 
     fn ends(e: *Entry) []u64 {
         const n = e.storage.len - e.term.unpacked_length;
-        return if (n == 0) &e.single_end else std.mem.bytesAsSlice(u64, e.storage[0..n]);
+        if (n == 0) return e.inline_ends[0 .. e.term.range.end - e.term.range.start];
+        return std.mem.bytesAsSlice(u64, e.storage[0..n]);
     }
 
     fn data(e: *const Entry) []u8 {
@@ -283,6 +284,20 @@ pub const Read = struct {
             try r.many.append(a, segment);
         }
         r.len += bytes.len;
+    }
+
+    /// Pass a null slot for ranges. For whole files an empty slot can take
+    /// ownership of a single verified run. Consumes the read on all paths.
+    pub fn writeOrLend(r: *Read, sink: *Io.Writer, view: ?*?View) !u64 {
+        if (view) |slot| {
+            if (r.verified and r.many.len == 0) {
+                std.debug.assert(slot.* == null);
+                slot.* = .{ .bytes = r.first.bytes, .entry = r.first.entry, .file_size = r.len, .cache = r.cache };
+                defer r.* = undefined;
+                return r.len;
+            }
+        }
+        return r.write(sink);
     }
 
     /// Writes all buffers and releases this read, including on failure.
@@ -794,18 +809,22 @@ pub fn borrowPrepared(c: *Cache, read: *recon.Prepared, opener: stream.Opener, o
     return result;
 }
 
-test "one frame keeps the payload allocation exact and the offset in the budget" {
+test "inline frame offsets keep the payload allocation exact and count against the budget" {
     const a = std.testing.allocator;
     var e = Entry{
         .term = .{ .hash = hashing.zero, .unpacked_length = 4096, .range = .{ .start = 7, .end = 8 } },
         .pending = null,
         .next_xorb = null,
     };
-    try e.allocate(a);
-    defer a.free(e.storage);
-    try std.testing.expectEqual(4096, e.storage.len);
-    try std.testing.expectEqual(4096 + @sizeOf(u64), charge(e.term));
-    e.ends()[0] = 4096;
-    @memset(e.data(), 0);
-    try std.testing.expectEqual(4096, e.slice(e.term).len);
+    for (1..4) |n| {
+        e.term.range.end = 7 + @as(u32, @intCast(n));
+        try e.allocate(a);
+        defer a.free(e.storage);
+        try std.testing.expectEqual(4096 + n * @sizeOf(u64), charge(e.term));
+        try std.testing.expectEqual(if (n <= 2) 4096 else charge(e.term), e.storage.len);
+        try std.testing.expectEqual(n, e.ends().len);
+        for (e.ends(), 1..) |*end, i| end.* = 4096 * i / n;
+        @memset(e.data(), 0);
+        try std.testing.expectEqual(4096, e.slice(e.term).len);
+    }
 }

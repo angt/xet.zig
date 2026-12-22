@@ -259,29 +259,25 @@ pub const Client = struct {
             *std.Io.File.Writer => &out.interface,
             else => @compileError("expected *std.Io.Writer or *std.Io.File.Writer"),
         };
-        return self.downloadInto(id, sink, opts, null);
+        return self.downloadInto(&.{ .id = id, .writer = sink }, opts, null);
     }
 
     fn downloadInto(
         self: *Client,
-        id: hashing.Hash,
-        sink: *std.Io.Writer,
+        out: *const Output,
         opts: DownloadOptions,
         spare: ?*DownloadBatch.Budget,
     ) !u64 {
         try opts.validate(self);
         if (self.cache) |cache| {
             if (opts.strategy == null and opts.chunks == null) {
-                if (try cache.write(id, opts.range, sink)) |n| {
-                    metrics.download(self.stats, n, n, true);
-                    return n;
-                }
+                if (try cache.borrow(out.id, opts.range)) |hit| return self.deliver(out, hit);
             }
         }
         const io = self.http_client.io;
         const start = if (opts.window > 8 and opts.range == null) std.Io.Timestamp.now(io, .awake) else null;
         var read: recon.Prepared = undefined;
-        var owned = try self.fetchPlan(id, opts.range, .download, &read);
+        var owned = try self.fetchPlan(out.id, opts.range, .download, &read);
         defer owned.deinit(self.allocator);
         defer read.deinit();
         const plan = &owned.plan;
@@ -291,10 +287,11 @@ pub const Client = struct {
         if (start) |t| {
             if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
         }
-        return self.restore(&read, sink, effective, if (spare) |b| b.flights else null);
+        return self.restore(&read, out, effective, if (spare) |b| b.flights else null);
     }
 
-    fn restore(self: *Client, read: *recon.Prepared, sink: *std.Io.Writer, opts: DownloadOptions, flights: ?*concurrent.Flights) !u64 {
+    fn restore(self: *Client, read: *recon.Prepared, out: *const Output, opts: DownloadOptions, flights: ?*concurrent.Flights) !u64 {
+        const sink = out.writer;
         const plan = &read.plan;
         if (opts.base != null or (self.files != null and opts.range == null and opts.strategy == null and plan.terms.len > 1)) reuse: {
             const mark = try Checkpoint.save(sink, read.length);
@@ -304,14 +301,14 @@ pub const Client = struct {
             defer self.allocator.free(local.files);
             const count = if (opts.chunks) |list| list.items.len else 0;
             const scratch: []u8 = if (mark == null) opts.reuse_buffer else &.{};
-            return self.downloadPlan(read, sink, opts, local, null, scratch) catch |err| {
+            return self.downloadPlan(read, out, opts, local, null, scratch) catch |err| {
                 if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
                 if (err != error.HashMismatch and err != error.InvalidBase) return err;
                 if (mark) |saved| try saved.restore(sink);
                 break :reuse;
             };
         }
-        return self.downloadPlan(read, sink, opts, null, flights, &.{});
+        return self.downloadPlan(read, out, opts, null, flights, &.{});
     }
 
     fn baseOffsets(self: *Client, base: Download.Base, plan: *const recon.Plan) !?[]?u64 {
@@ -445,10 +442,9 @@ pub const Client = struct {
         const max_requests = if (self.budget) |b| @min(limit orelse b.requests, b.requests) else limit orelse 8;
         if (max_requests == 0) return error.InvalidConcurrency;
         if (outputs.len == 1) {
-            const out = outputs[0];
-            var opts = fileOptions(out);
+            var opts = fileOptions(outputs[0]);
             opts.window = max_requests;
-            _ = try self.download(out.id, out.writer, opts);
+            _ = try self.downloadInto(&outputs[0], opts, null);
             return;
         }
         if (max_requests == 1) {
@@ -550,23 +546,27 @@ pub const Client = struct {
         });
     }
 
+    fn deliver(self: *Client, out: *const Output, result: Cache.Read) !u64 {
+        var hit = result;
+        const n = try hit.writeOrLend(out.writer, out.view);
+        metrics.download(self.stats, n, result.reused, result.verified);
+        return n;
+    }
+
     fn downloadPlan(
         self: *Client,
         read: *recon.Prepared,
-        sink: *std.Io.Writer,
+        out: *const Output,
         opts: DownloadOptions,
         local: ?concurrent.Local,
         flights: ?*concurrent.Flights,
         scratch: []u8,
     ) !u64 {
+        const sink = out.writer;
         if (self.cache) |cache| {
             if (local == null and opts.strategy == null) {
-                if (try cache.borrowPrepared(read, self.opener(), opts.cacheOptions(self))) |result| {
-                    var hit = result;
-                    const n = try hit.write(sink);
-                    metrics.download(self.stats, n, result.reused, result.verified);
-                    return n;
-                }
+                if (try cache.borrowPrepared(read, self.opener(), opts.cacheOptions(self))) |hit|
+                    return self.deliver(out, hit);
             }
         }
         var progress: metrics.Progress = .{ .stats = self.stats };
@@ -1023,7 +1023,7 @@ pub const DownloadBatch = struct {
     };
 
     fn downloadOne(client: *Client, out: Client.Output, spare: *Budget) !void {
-        _ = try client.downloadInto(out.id, out.writer, Client.fileOptions(out), spare);
+        _ = try client.downloadInto(&out, Client.fileOptions(out), spare);
     }
 
     fn worker(client: *Client, outputs: []const Client.Output, next: *Counter, spare: *Budget, width: usize) !void {
@@ -1065,10 +1065,10 @@ pub const DownloadBatch = struct {
         loc: ?*const recon.Location,
         length: u64,
 
-        fn download(f: *const File, client: *Client, sink: *std.Io.Writer, opts: Client.DownloadOptions, flights: ?*concurrent.Flights) !u64 {
+        fn download(f: *const File, client: *Client, out: *const Client.Output, opts: Client.DownloadOptions, flights: ?*concurrent.Flights) !u64 {
             var read = recon.Prepared{ .plan = f.plan, .locator = .init(client.allocator, f.plan.locations), .length = f.length };
             defer read.deinit();
-            return client.restore(&read, sink, opts, flights);
+            return client.restore(&read, out, opts, flights);
         }
 
         fn less(_: void, a: File, b: File) bool {
@@ -1139,10 +1139,17 @@ pub const DownloadBatch = struct {
         }
         var buf: [limit]Cache.View = undefined;
         const views = try cache.getPrefix(ids[0..n], &buf);
-        defer Cache.View.releaseAll(views);
+        var pending = views;
+        defer Cache.View.releaseAll(pending);
         for (views, 0..) |view, i| {
             const out = outputs[if (reverse) outputs.len - 1 - i else i];
-            try out.writer.writeAll(view.bytes);
+            if (out.view) |slot| {
+                std.debug.assert(slot.* == null);
+                slot.* = view;
+                // Keep all untransferred pins together, including on write failure.
+                views[i] = pending[0];
+                pending = pending[1..];
+            } else try out.writer.writeAll(view.bytes);
             metrics.download(client.stats, view.bytes.len, view.bytes.len, true);
         }
         return views.len;
@@ -1282,7 +1289,7 @@ pub const DownloadBatch = struct {
                     continue;
                 }
             }
-            _ = try f.download(client, f.out.writer, opts, spare.flights);
+            _ = try f.download(client, f.out, opts, spare.flights);
             i += 1;
         }
     }
@@ -1310,7 +1317,7 @@ pub const DownloadBatch = struct {
                 .chunks = capture,
             });
         } else {
-            _ = try first.download(client, &sink, .{ .chunks = capture, .window = window }, null);
+            _ = try first.download(client, &.{ .id = first.out.id, .writer = &sink }, .{ .chunks = capture, .window = window }, null);
         }
         for (files, 0..) |f, i| {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);

@@ -375,6 +375,13 @@ test "Xorb cache borrows a clipped vector, pins every run and releases after wri
         try std.testing.expectEqual(9, full.len);
         try std.testing.expectEqual(0, full.reused);
         try std.testing.expectEqual(2, full.buffers().len);
+        var copy = (try c.borrow(id, null)).?;
+        var slot: ?Cache.View = null;
+        var storage: [9]u8 = undefined;
+        var writer: Io.Writer = .fixed(&storage);
+        try std.testing.expectEqual(9, try copy.writeOrLend(&writer, &slot));
+        try std.testing.expect(slot == null);
+        try std.testing.expectEqualStrings("aaaBBBBcc", writer.buffered());
         var view = (try c.borrow(id, .{ .start = 2, .end = 7 })).?;
         try std.testing.expectEqual(full.buffers()[0].ptr + 2, view.buffers()[0].ptr);
         try std.testing.expectEqual(full.buffers()[1].ptr, view.buffers()[1].ptr);

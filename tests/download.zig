@@ -1529,6 +1529,52 @@ test "client borrows a cold HTTP file and serves a verified subrange without a s
     try std.testing.expectEqual(object.bytes.len, totals.received);
 }
 
+test "independent fills and hits lend verified bytes and release unclaimed pins on failure" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var object = try xet.xorb.serialize(a, &.{.{ .data = "abc", .hash = xet.hash.data("abc") }}, .none);
+    defer object.deinit(a);
+    const id = try xet.hash.file(a, object.nodes);
+    var replies = [_]support.HttpResponse{ .{}, .{ .body = object.bytes } };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    const url = try server.objectUrl(a);
+    defer a.free(url);
+    const plan = try makeReconJson(a, url, &object, 3, 0);
+    defer a.free(plan);
+    replies[0].body = plan;
+    try server.start();
+    var cache = try xet.Cache.init(a, io, .{ .retain = false });
+    defer cache.deinit();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.cache = &cache;
+    client.recon_version.store(1, .monotonic);
+
+    var empty = std.Io.Writer.fixed(&.{});
+    var buf: [3]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var slots: [4]?xet.Cache.View = @splat(null);
+    {
+        defer for (&slots) |*slot| if (slot.*) |*v| v.release();
+        for (slots[0..2]) |*slot| {
+            try client.downloadManyConcurrent(&.{.{ .id = id, .writer = &empty, .view = slot }}, 2);
+            try std.testing.expectEqualStrings("abc", slot.*.?.bytes);
+        }
+        try std.testing.expectError(error.WriteFailed, client.downloadMany(&.{
+            .{ .id = id, .writer = &writer },
+            .{ .id = id, .writer = &empty, .view = &slots[2] },
+            .{ .id = id, .writer = &empty },
+            .{ .id = id, .writer = &empty, .view = &slots[3] },
+        }));
+        try std.testing.expectEqualStrings("abc", writer.buffered());
+        try std.testing.expectEqualStrings("abc", slots[2].?.bytes);
+        try std.testing.expect(slots[3] == null);
+    }
+    try std.testing.expectEqual(0, cache.stats().entries);
+    try server.finish();
+}
+
 test "mixed batches send only the missing middle file and preserve ordered writes" {
     const a = std.testing.allocator;
     const io = std.testing.io;
