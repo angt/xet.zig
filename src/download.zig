@@ -51,6 +51,9 @@ pub const Output = struct {
     size: ?u64 = null,
     /// Optional local source for a whole-file update.
     base: ?Base = null,
+    /// Optional whole-file scratch for local reuse with a streaming writer.
+    /// Keep disjoint from the destination and other active outputs.
+    reuse_buffer: []u8 = &.{},
     /// Custom verification boundaries. Use a separate detector per active file.
     /// Incompatible with base. Custom outputs are verified independently.
     strategy: ?@import("chunker.zig").Strategy = null,

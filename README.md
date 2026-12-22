@@ -418,12 +418,17 @@ the reconstructed file and can retry without local sources.
 
 Keep the base open and stable until the call returns. Use `.base` only
 for complete files with canonical chunk boundaries. Batch outputs accept
-the same field. For file writers, reuse requires a regular file opened
-for positional writes. Pipes, streaming writers and Linux append mode
-skip reuse. Other writers need room for the entire result in their
-buffer. A shared download skips reuse if any destination cannot rewind.
-Discard partial output on error. Rewinding does not undo writes already
-made to a temporary file.
+the same field. Xet can retry in place on a regular positional file or
+when the entire result fits in the writer’s unused buffer.
+
+For a pipe, append-only file or other streaming destination, optionally
+set `.reuse_buffer` on the download or batch output. Keep this scratch
+exclusive and separate from the destination until the call returns. Xet
+uses it only for a local match when the writer cannot rewind and the
+whole result fits. Only verified local reconstructions reach the writer.
+When outputs share one stream, the largest offered slice can serve the
+group. Without enough scratch, non-rewindable outputs skip local reuse.
+Discard partial output on error, including after a remote retry.
 
 For an in-memory destination, pass a `std.Io.Writer.fixed` over the
 buffer. Workers can decode directly into disjoint slices. Keep the

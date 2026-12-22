@@ -60,6 +60,7 @@ pub const Verifier = struct {
     /// Optional writer that receives every forwarded byte
     output: ?*std.Io.Writer = null,
     interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+    remaining: ?usize = null,
     /// First error raised inside the writer interface
     error_value: ?anyerror = null,
 
@@ -88,8 +89,12 @@ pub const Verifier = struct {
     /// For one complete file, let the decoder fill the output before hashing it.
     pub fn wholeWriter(self: *Verifier, size: usize) *std.Io.Writer {
         const out = self.output.?;
-        if (self.chunker.strategy == null and size != 0 and size <= out.unusedCapacityLen())
-            self.interface = .fixed(out.unusedCapacitySlice()[0..size]);
+        if (self.chunker.strategy == null and size != 0) {
+            if (size <= out.unusedCapacityLen())
+                self.interface = .fixed(out.unusedCapacitySlice()[0..size])
+            else
+                self.remaining = size;
+        }
         return &self.interface;
     }
 
@@ -170,7 +175,12 @@ pub const Verifier = struct {
     }
 
     fn write(self: *Verifier, input: []const u8) !void {
-        try self.update(input);
+        // The last frame can be hashed directly, including its short final chunk.
+        if (self.remaining) |*left| {
+            if (input.len > left.*) return error.SizeMismatch;
+            left.* -= input.len;
+        }
+        try feed(self, input, self.remaining == 0);
         if (self.output) |output| try output.writeAll(input);
     }
 
@@ -451,4 +461,26 @@ test "a custom strategy ignores canonical term hashes" {
     try v.updateTerm(input, &.{.{ .hash = hashing.data(input), .size = input.len }});
     const half = hashing.Node{ .hash = hashing.data(input[0 .. input.len / 2]), .size = input.len / 2 };
     try v.finish(try hashing.file(a, &.{ half, half }));
+}
+
+test "a streamed final frame needs no pending storage" {
+    const t = std.testing;
+    const id = try hashing.file(t.allocator, &.{.{ .hash = hashing.data("abcdef"), .size = 6 }});
+    var out: Io.Writer.Discarding = .init(&.{});
+    var v = Verifier.initWith(t.failing_allocator, &out.writer, null);
+    defer v.deinit();
+    const writer = v.wholeWriter(6);
+    try writer.writeAll("abcdef");
+    try v.finish(id);
+    try t.expectEqual(6, out.count);
+    try t.expectError(error.WriteFailed, writer.writeByte('!'));
+    try t.expectEqual(error.SizeMismatch, v.failure(error.WriteFailed));
+
+    var split = Verifier.initWith(t.allocator, &out.writer, null);
+    defer split.deinit();
+    const parts = split.wholeWriter(6);
+    try parts.writeAll("ab");
+    try parts.writeAll("cdef");
+    try split.finish(id);
+    try t.expectEqual(12, out.count);
 }

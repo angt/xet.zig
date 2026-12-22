@@ -76,8 +76,10 @@ pub const Client = struct {
         /// Bytes to read, including both endpoints. Null requests the complete file.
         range: ?stream.ByteRange = null,
         /// Reuse matching ranges for a complete file with canonical boundaries.
-        /// Requires a rewindable file or a buffer large enough for the result.
         base: ?Download.Base = null,
+        /// Optional exclusive scratch for local reuse with a non-rewindable
+        /// writer. Used only on a match and only if the whole result fits.
+        reuse_buffer: []u8 = &.{},
         /// Must match the upload boundaries. A custom strategy bypasses the decoded
         /// cache.
         strategy: ?chunker.Strategy = null,
@@ -112,7 +114,7 @@ pub const Client = struct {
     shard_cache: ?std.Io.Dir = null,
     /// Borrowed decoded data for one authorization scope. Cache hits may bypass HTTP.
     cache: ?*Cache = null,
-    /// Optional local files for verified, rewindable whole-file downloads.
+    /// Optional local files for verified whole-file downloads.
     files: ?Download.Files = null,
     /// Optional shared limits. Set before the first request and keep alive through deinit.
     budget: ?*budgets.Budget = null,
@@ -295,21 +297,21 @@ pub const Client = struct {
     fn restore(self: *Client, read: *recon.Prepared, sink: *std.Io.Writer, opts: DownloadOptions, flights: ?*concurrent.Flights) !u64 {
         const plan = &read.plan;
         if (opts.base != null or (self.files != null and opts.range == null and opts.strategy == null and plan.terms.len > 1)) reuse: {
-            const mark = try Checkpoint.save(sink, read.length) orelse break :reuse;
+            const mark = try Checkpoint.save(sink, read.length);
+            if (mark == null and read.length > opts.reuse_buffer.len) break :reuse;
             const local = try self.reusable(opts.base, plan) orelse break :reuse;
             defer self.allocator.free(local.offsets);
             defer self.allocator.free(local.files);
             const count = if (opts.chunks) |list| list.items.len else 0;
-            return self.downloadPlan(read, sink, opts, local, null) catch |err| switch (err) {
-                error.HashMismatch, error.InvalidBase => {
-                    try mark.restore(sink);
-                    if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
-                    break :reuse;
-                },
-                else => return err,
+            const scratch: []u8 = if (mark == null) opts.reuse_buffer else &.{};
+            return self.downloadPlan(read, sink, opts, local, null, scratch) catch |err| {
+                if (opts.chunks) |list| list.shrinkRetainingCapacity(count);
+                if (err != error.HashMismatch and err != error.InvalidBase) return err;
+                if (mark) |saved| try saved.restore(sink);
+                break :reuse;
             };
         }
-        return self.downloadPlan(read, sink, opts, null, flights);
+        return self.downloadPlan(read, sink, opts, null, flights, &.{});
     }
 
     fn baseOffsets(self: *Client, base: Download.Base, plan: *const recon.Plan) !?[]?u64 {
@@ -413,7 +415,7 @@ pub const Client = struct {
     pub const Output = Download.Output;
 
     fn fileOptions(out: Output) DownloadOptions {
-        return .{ .base = out.base, .strategy = out.strategy, .chunks = out.chunks };
+        return .{ .base = out.base, .reuse_buffer = out.reuse_buffer, .strategy = out.strategy, .chunks = out.chunks };
     }
 
     /// Downloads distinct file IDs into a temporary pack and verifies them before
@@ -507,6 +509,7 @@ pub const Client = struct {
             g.head = i;
             if (outputs[i].base) |base| g.base = base;
             if (outputs[i].chunks) |list| g.manifest = list;
+            if (outputs[i].reuse_buffer.len > g.reuse_buffer.len) g.reuse_buffer = outputs[i].reuse_buffer;
         }
         for (groups, unique[0..groups.len]) |*g, *out| {
             out.* = outputs[g.head];
@@ -514,6 +517,7 @@ pub const Client = struct {
             out.view = null;
             out.writer = &g.writer;
             out.base = g.base;
+            out.reuse_buffer = g.reuse_buffer;
             out.chunks = g.manifest;
             if (g.manifest) |list| g.start = list.items.len;
         }
@@ -553,6 +557,7 @@ pub const Client = struct {
         opts: DownloadOptions,
         local: ?concurrent.Local,
         flights: ?*concurrent.Flights,
+        scratch: []u8,
     ) !u64 {
         if (self.cache) |cache| {
             if (local == null and opts.strategy == null) {
@@ -567,7 +572,9 @@ pub const Client = struct {
         var progress: metrics.Progress = .{ .stats = self.stats };
         errdefer progress.rollback();
         const opener_ = if (read.plan.file_hash != null) self.opener().verified() else self.opener();
-        const n = try concurrent.consumePrepared(read, self.http_client.io, opener_, sink, .{
+        var staged: std.Io.Writer = .fixed(scratch);
+        const dest = if (scratch.len == 0) sink else &staged;
+        const n = try concurrent.consumePrepared(read, self.http_client.io, opener_, dest, .{
             .window = self.requestLimit(opts.window),
             .progress = if (self.stats != null) &progress else null,
             .compute = self.compute(),
@@ -579,6 +586,7 @@ pub const Client = struct {
             .strategy = opts.strategy,
             .chunks = opts.chunks,
         }, true);
+        if (scratch.len != 0) try sink.writeAll(staged.buffered());
         progress.finish(n, read.plan.file_hash != null);
         return n;
     }
@@ -923,6 +931,7 @@ const Fan = struct {
     size: u64 = 0,
     base: ?Download.Base = null,
     manifest: ?*std.ArrayList(hashing.Node) = null,
+    reuse_buffer: []u8 = &.{},
     start: usize = 0,
     writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
@@ -1261,7 +1270,7 @@ pub const DownloadBatch = struct {
             }
             const f = files[i];
             const plan = &f.plan;
-            var opts: Client.DownloadOptions = .{ .chunks = f.out.chunks };
+            var opts = Client.fileOptions(f.out.*);
             const extra = spare.borrow(plan.terms.len, &opts);
             defer spare.release(extra);
             var end = i + 1;
@@ -1282,7 +1291,7 @@ pub const DownloadBatch = struct {
         client: *Client,
         files: []const File,
         size: usize,
-        source: ?struct { reader: *std.Io.Reader, response: *std.Io.Reader },
+        source: ?struct { decoder: *xorb.Decoder, response: *std.Io.Reader },
         window: usize,
     ) !void {
         const first = files[0];
@@ -1295,7 +1304,7 @@ pub const DownloadBatch = struct {
             if (f.out.chunks != null) break &chunks;
         } else null;
         if (source) |src| {
-            try readFileTerm(client, src.reader, src.response, first.plan.terms[0], first.loc.?.range.start, .{
+            try readFileTerm(client, src.decoder, src.response, first.plan.terms[0], first.loc.?.range.start, .{
                 .writer = &sink,
                 .id = first.out.id,
                 .chunks = capture,
@@ -1366,24 +1375,26 @@ pub const DownloadBatch = struct {
             .byte_range = loc.byte_range,
         }, true);
         defer ResponseStream.close(reader);
+        var decoder: xorb.Decoder = .{ .allocator = client.allocator, .source = reader };
+        defer decoder.clearAndFree();
         var cursor = loc.range.start;
         for (files) |f| {
             const term = f.plan.terms[0];
-            try readFileTerm(client, reader, reader, term, cursor, f.out.*);
+            try readFileTerm(client, &decoder, reader, term, cursor, f.out.*);
             cursor = term.range.end;
         }
     }
 
     fn readFileTerm(
         client: *Client,
-        reader: *std.Io.Reader,
+        decoder: *xorb.Decoder,
         response: *std.Io.Reader,
         term: recon.Term,
         base: u32,
         output: Client.Output,
     ) !void {
         if (client.cache) |cache| {
-            var borrowed = cache.borrowOpened(client.allocator, output.id, term, base, reader, output.chunks) catch |err|
+            var borrowed = cache.borrowOpened(output.id, term, base, decoder, output.chunks) catch |err|
                 return if (err == error.ReadFailed) ResponseStream.readError(response) orelse err else err;
             if (borrowed) |*view| {
                 if (output.view) |slot| {
@@ -1400,20 +1411,14 @@ pub const DownloadBatch = struct {
         var verifier = verify.Verifier.initWith(client.allocator, output.writer, null);
         verifier.chunks = output.chunks;
         defer verifier.deinit();
-        const n = xorb.decodeStreamSized(
-            client.allocator,
-            reader,
-            term.range.start - base,
-            term.range.end - base,
-            null,
-            verifier.wholeWriter(term.unpacked_length),
-        ) catch |err| switch (err) {
+        const sink = verifier.wholeWriter(term.unpacked_length);
+        const result = decoder.decode(term.range.start - base, term.range.end - base, sink, .{}) catch |err| switch (err) {
             error.ReadFailed => return ResponseStream.readError(response) orelse err,
             else => return verifier.failure(err),
         };
-        if (n != term.unpacked_length) return error.SizeMismatch;
+        if (result.bytes != term.unpacked_length) return error.SizeMismatch;
         try verifier.finish(output.id);
-        metrics.download(client.stats, n, 0, true);
+        metrics.download(client.stats, result.bytes, 0, true);
     }
 
     fn readJoined(
@@ -1431,6 +1436,10 @@ pub const DownloadBatch = struct {
             else => return err,
         };
         defer ResponseStream.close(reader);
+        var buffer: [4096]u8 = undefined;
+        var limited: std.Io.Reader.Limited = undefined;
+        var decoder: xorb.Decoder = .{ .allocator = client.allocator, .source = &limited.interface };
+        defer decoder.clearAndFree();
         var i: usize = 0;
         while (i < files.len) {
             const f = files[i];
@@ -1438,17 +1447,16 @@ pub const DownloadBatch = struct {
             const loc = f.loc.?;
             var end = i + 1;
             while (end < files.len and hashing.eql(f.out.id, files[end].out.id)) end += 1;
-            var buffer: [4096]u8 = undefined;
-            var limited = std.Io.Reader.Limited.init(
+            limited = .init(
                 reader,
                 .limited64(try rangeLength(loc.byte_range.?)),
                 &buffer,
             );
             if (end == i + 1) {
-                try readFileTerm(client, &limited.interface, reader, term, loc.range.start, f.out.*);
+                try readFileTerm(client, &decoder, reader, term, loc.range.start, f.out.*);
             } else {
                 try writeCopies(client, files[i..end], term.unpacked_length, .{
-                    .reader = &limited.interface,
+                    .decoder = &decoder,
                     .response = reader,
                 }, 1);
             }
@@ -3029,8 +3037,10 @@ test "shared downloads lend verified bytes and fall back when the cache is pinne
     var writer = std.Io.Writer.fixed(&buf);
     var slot: ?Cache.View = null;
     const out: Client.Output = .{ .id = id, .writer = &writer, .view = &slot };
+    var decoder: xorb.Decoder = .{ .allocator = a, .source = &src };
+    defer decoder.clearAndFree();
     {
-        try DownloadBatch.readFileTerm(&client, &src, &src, term, 0, out);
+        try DownloadBatch.readFileTerm(&client, &decoder, &src, term, 0, out);
         defer slot.?.release();
         try std.testing.expectEqualStrings("abc", slot.?.bytes);
         try std.testing.expectEqual(0, writer.end);
@@ -3039,14 +3049,14 @@ test "shared downloads lend verified bytes and fall back when the cache is pinne
         term.hash = hashing.data("other");
         src = .fixed(raw);
         var fallback: ?Cache.View = null;
-        try DownloadBatch.readFileTerm(&client, &src, &src, term, 0, .{ .id = id, .writer = &writer, .view = &fallback });
+        try DownloadBatch.readFileTerm(&client, &decoder, &src, term, 0, .{ .id = id, .writer = &writer, .view = &fallback });
         try std.testing.expect(fallback == null);
         try std.testing.expectEqualStrings("abc", writer.buffered());
     }
     try std.testing.expectEqual(0, cache.stats().entries);
     slot = null;
     src = .fixed(raw);
-    try std.testing.expectError(error.HashMismatch, DownloadBatch.readFileTerm(&client, &src, &src, term, 0, .{
+    try std.testing.expectError(error.HashMismatch, DownloadBatch.readFileTerm(&client, &decoder, &src, term, 0, .{
         .id = hashing.zero,
         .writer = &writer,
         .view = &slot,
@@ -3092,7 +3102,9 @@ test "independent reads borrow a worker released after the first group" {
         term.* = .{ .hash = hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
         loc.* = .{ .hash = hash, .range = term.range, .url = "local", .byte_range = null };
         var reader = std.Io.Reader.fixed(&.{ 0, 1, 0, 0, 0, 1, 0, 0, byte });
-        var view = (try cache.borrowOpened(a, id, term.*, 0, &reader, null)).?;
+        var decoder: xorb.Decoder = .{ .allocator = a, .source = &reader };
+        defer decoder.clearAndFree();
+        var view = (try cache.borrowOpened(id, term.*, 0, &decoder, null)).?;
         view.release();
         out.* = .{ .id = id, .writer = writer };
         file.* = .{

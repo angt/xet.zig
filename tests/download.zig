@@ -1558,14 +1558,16 @@ test "mixed batches send only the missing middle file and preserve ordered write
 
         var ids: [2]xet.Hash = undefined;
         var reader = std.Io.Reader.fixed(raw_records);
+        var decoder: xet.xorb.Decoder = .{ .allocator = a, .source = &reader };
+        defer decoder.clearAndFree();
         for (&ids, [_][]const u8{ "AAA", "BBB" }, 0..) |*id, bytes, i| {
             const start: u32 = @intCast(i);
             id.* = try xet.hash.file(a, &.{.{ .hash = xet.hash.data(bytes), .size = 3 }});
-            var view = (try cache.borrowOpened(a, id.*, .{
+            var view = (try cache.borrowOpened(id.*, .{
                 .hash = xet.hash.data(raw_records),
                 .range = .{ .start = start, .end = start + 1 },
                 .unpacked_length = 3,
-            }, start, &reader, null)).?;
+            }, start, &decoder, null)).?;
             view.release();
         }
         var buf: [9]u8 = undefined;
@@ -1931,12 +1933,12 @@ test "local files and an unpublished base share a plan and roll back stale reads
     const id = try xet.hash.file(a, &.{.{ .hash = xet.hash.data("abcdef"), .size = 6 }});
     const Files = struct {
         id: xet.Hash,
-        file: std.Io.File,
+        file: ?std.Io.File,
         calls: usize = 0,
 
         fn find(raw: *anyopaque, wanted: xet.Hash, size: u64) !?std.Io.File {
             const files: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expectEqual(files.id, wanted);
+            if (files.file != null) try std.testing.expectEqual(files.id, wanted);
             try std.testing.expectEqual(3, size);
             files.calls += 1;
             return files.file;
@@ -1952,12 +1954,14 @@ test "local files and an unpublished base share a plan and roll back stale reads
         \\"{[1]s}":[{{"url":"{[2]s}/b","range":{{"start":0,"end":1}},"url_range":{{"start":0,"end":10}}}}]}}}}
     , .{ xet.hash.toHex(first.hash), xet.hash.toHex(second.hash), server.origin });
     defer a.free(body);
-    server.responses = &.{
-        .{ .body = body },
+    const remote = [_]support.HttpResponse{
         .{ .body = body },
         .{ .body = "\x00\x03\x00\x00\x00\x03\x00\x00abc" },
         .{ .body = "\x00\x03\x00\x00\x00\x03\x00\x00def" },
     };
+    const plan = remote[0..1].*;
+    // Rewindable and streaming destinations each get a valid and stale attempt.
+    server.responses = &(plan ++ remote ++ plan ++ remote ++ plan ++ plan ++ remote ++ remote);
     try server.start();
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
@@ -1965,23 +1969,72 @@ test "local files and an unpublished base share a plan and roll back stale reads
     client.files = .{ .context = &files, .find_fn = Files.find };
     var stats: xet.Stats = .{};
     client.stats = &stats;
-    for (0..2) |i| {
-        if (i == 1) try right.writePositionalAll(io, "xxx", 0);
-        var buf: [7]u8 = undefined;
-        var out: std.Io.Writer = .fixed(&buf);
-        try out.writeByte('!');
-        var chunks: std.ArrayList(xet.hash.Node) = .empty;
-        defer chunks.deinit(a);
-        try t.expectEqual(6, try client.download(id, &out, .{
-            .base = .{ .file = left, .nodes = &.{first} },
-            .window = 1,
-            .chunks = &chunks,
-        }));
-        try t.expectEqualStrings("!abcdef", out.buffered());
-        try t.expectEqual(1, chunks.items.len);
-        try t.expectEqual(6, stats.snapshot().reused);
+    const base = xet.Download.Base{ .file = left, .nodes = &.{first} };
+    var scratch: [6]u8 = undefined;
+    for ([_]bool{ false, true }) |stream| {
+        for (0..2) |i| {
+            try right.writePositionalAll(io, if (i == 0) "def" else "xxx", 0);
+            @memset(&scratch, 0);
+            var buf: [7]u8 = undefined;
+            var fixed: std.Io.Writer = .fixed(&buf);
+            try fixed.writeByte('!');
+            var pipe: std.Io.Writer.Allocating = .init(a);
+            defer pipe.deinit();
+            var chunks: std.ArrayList(xet.hash.Node) = .empty;
+            defer chunks.deinit(a);
+            const before = stats.snapshot().reused;
+            try t.expectEqual(6, try client.download(id, if (stream) &pipe.writer else &fixed, .{
+                .base = base,
+                .reuse_buffer = &scratch,
+                .window = 1,
+                .chunks = &chunks,
+            }));
+            try t.expectEqualStrings(if (stream) "abcdef" else "!abcdef", if (stream) pipe.written() else fixed.buffered());
+            try t.expectEqual(1, chunks.items.len);
+            try t.expectEqual(before + @as(u64, if (i == 0) 6 else 0), stats.snapshot().reused);
+            if (!stream) try t.expectEqual(@as([6]u8, @splat(0)), scratch);
+        }
+    }
+
+    // Only one output supplies scratch, the other supplies the local base.
+    try right.writePositionalAll(io, "def", 0);
+    var first_out: std.Io.Writer.Allocating = .init(a);
+    defer first_out.deinit();
+    var other: std.Io.Writer.Allocating = .init(a);
+    defer other.deinit();
+    try client.downloadManyConcurrent(&.{
+        .{ .id = id, .writer = &first_out.writer, .reuse_buffer = &scratch },
+        .{ .id = id, .writer = &other.writer, .base = base },
+    }, 2);
+    try t.expectEqualStrings("abcdef", first_out.written());
+    try t.expectEqualStrings("abcdef", other.written());
+
+    var failed: std.Io.Writer = .fixed(&.{});
+    var list: std.ArrayList(xet.hash.Node) = .empty;
+    defer list.deinit(a);
+    try list.append(a, first);
+    const before = stats.snapshot().reused;
+    try t.expectError(error.WriteFailed, client.download(id, &failed, .{
+        .base = base,
+        .reuse_buffer = &scratch,
+        .chunks = &list,
+        .window = 1,
+    }));
+    try t.expectEqualSlices(xet.hash.Node, &.{first}, list.items);
+    try t.expectEqual(before, stats.snapshot().reused);
+
+    // Insufficient space skips lookup. A miss leaves all scratch untouched.
+    try t.expectEqual(6, files.calls);
+    for (5..7) |size| {
+        if (size == 6) files.file = null;
+        @memset(&scratch, 0);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
+        try t.expectEqual(6, try client.download(id, &out.writer, .{ .window = 1, .reuse_buffer = scratch[0..size] }));
+        try t.expectEqualStrings("abcdef", out.written());
+        try t.expectEqual(@as([6]u8, @splat(0)), scratch);
+        try t.expectEqual(@as(usize, if (size == 5) 6 else 8), files.calls);
     }
     try server.finish();
-    try t.expectEqual(2, files.calls);
-    try t.expectEqual(4, server.exchanges.items.len);
+    try t.expectEqual(16, server.exchanges.items.len);
 }

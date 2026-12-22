@@ -621,11 +621,10 @@ const Batch = struct {
 /// Custom backends should use `borrowPlan` or `tryConsume`.
 pub fn borrowOpened(
     c: *Cache,
-    a: Allocator,
     id: Hash,
     term: recon.Term,
     base: u32,
-    reader: *Io.Reader,
+    decoder: *@import("xorb.zig").Decoder,
     chunks: ?*std.ArrayList(hashing.Node),
 ) !?View {
     if (base > term.range.start or term.range.start >= term.range.end) return error.InvalidRange;
@@ -639,10 +638,10 @@ pub fn borrowOpened(
     try e.allocate(c.allocator);
     const data = e.data();
     var out: Io.Writer = .fixed(data);
-    const decoded = @import("xorb.zig").decodeFrames(a, reader, term.range.start - base, term.range.end - base, &out, .{ .ends = e.ends() }) catch |err|
+    const decoded = decoder.decode(term.range.start - base, term.range.end - base, &out, .{ .ends = e.ends() }) catch |err|
         return if (err == error.WriteFailed) error.SizeMismatch else err;
     if (decoded.bytes != data.len or out.end != data.len) return error.SizeMismatch;
-    var verifier: verify.Verifier = .{ .allocator = a, .chunks = chunks };
+    var verifier: verify.Verifier = .{ .allocator = decoder.allocator, .chunks = chunks };
     defer verifier.deinit();
     try verifier.finishWith(data, id);
     b.publish(&.{term}, id, decoded.bytes);
