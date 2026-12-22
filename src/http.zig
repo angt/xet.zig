@@ -481,7 +481,10 @@ pub const Client = struct {
             const slot = try ids.getOrPut(self.allocator, out.id);
             if (!slot.found_existing) slot.value_ptr.* = ids.count() - 1;
         }
-        if (ids.count() + custom == outputs.len) return self.downloadUnique(outputs, max_requests);
+        if (ids.count() + custom == outputs.len) {
+            ids.clearAndFree(self.allocator);
+            return self.downloadUnique(outputs, max_requests);
+        }
 
         const groups = try self.allocator.alloc(Fan, ids.count());
         defer self.allocator.free(groups);
@@ -513,6 +516,7 @@ pub const Client = struct {
             out.chunks = g.manifest;
             if (g.manifest) |list| g.start = list.items.len;
         }
+        ids.clearAndFree(self.allocator);
         try self.downloadUnique(unique, max_requests);
         for (groups) |*g| try g.finish(self);
     }
@@ -525,8 +529,10 @@ pub const Client = struct {
         const workers = for (outputs) |out| {
             if ((out.size orelse 0) > constants.target_xorb_size) break max_requests;
         } else @max(2, @divCeil(max_requests, 2));
+        // Combine neighboring files only when each worker still gets a batch.
+        const width = std.math.clamp(@divCeil(outputs.len, workers), Download.batch_limit, DownloadBatch.limit);
         while (remaining.len != 0 and count < workers) : (count += 1) {
-            remaining = remaining[DownloadBatch.nextBatchSize(remaining, true)..];
+            remaining = remaining[DownloadBatch.nextBatchSize(remaining, width)..];
         }
         var spare = DownloadBatch.Budget.init(max_requests, count);
         if (count == 1) return DownloadBatch.run(self, outputs, &spare);
@@ -535,7 +541,7 @@ pub const Client = struct {
         spare.flights = &flights;
         var next: DownloadBatch.Counter = .init(0);
         try concurrent.runWorkers(self.allocator, self.http_client.io, count, DownloadBatch.worker, .{
-            self, outputs, &next, &spare,
+            self, outputs, &next, &spare, width,
         });
     }
 
@@ -950,7 +956,7 @@ const Fan = struct {
 /// Requests at most `limit` file IDs at a time. Files covered by one grant can share
 /// an object request. Each file is checked against its own ID.
 pub const DownloadBatch = struct {
-    pub const limit = Download.batch_limit;
+    pub const limit = 2 * Download.batch_limit;
     const max_bytes = 8 * 1024 * 1024;
 
     client: *Client,
@@ -965,7 +971,7 @@ pub const DownloadBatch = struct {
     fn runBatches(client: *Client, outputs: []const Client.Output, spare: *Budget) !void {
         var remaining = outputs;
         while (remaining.len != 0) {
-            const count = nextBatchSize(remaining, false);
+            const count = nextBatchSize(remaining, null);
             try run(client, remaining[0..count], spare);
             remaining = remaining[count..];
         }
@@ -1010,11 +1016,11 @@ pub const DownloadBatch = struct {
         _ = try client.downloadInto(out.id, out.writer, Client.fileOptions(out), spare);
     }
 
-    fn worker(client: *Client, outputs: []const Client.Output, next: *Counter, spare: *Budget) !void {
+    fn worker(client: *Client, outputs: []const Client.Output, next: *Counter, spare: *Budget, width: usize) !void {
         defer spare.release(1);
         var i = next.load(.monotonic);
         while (i < outputs.len) {
-            const end = i + nextBatchSize(outputs[i..], true);
+            const end = i + nextBatchSize(outputs[i..], width);
             if (next.cmpxchgStrong(i, end, .monotonic, .monotonic)) |other| {
                 i = other;
                 continue;
@@ -1024,11 +1030,15 @@ pub const DownloadBatch = struct {
         }
     }
 
-    fn nextBatchSize(outputs: []const Client.Output, concurrent_files: bool) usize {
-        const batch = outputs[0..@min(outputs.len, limit)];
+    fn nextBatchSize(outputs: []const Client.Output, width: ?usize) usize {
+        const batch = outputs[0..@min(outputs.len, width orelse limit)];
+        // Keep small neighbors together without serializing large transfers.
+        var bytes: u64 = 0;
         for (batch, 0..) |output, i| {
+            bytes +|= output.size orelse max_bytes + 1;
+            if (i >= Download.batch_limit and bytes > max_bytes) return i;
             if (output.base != null or output.strategy != null) return @max(i, 1);
-            if (concurrent_files and (output.size orelse 0) >= verify.parallel_threshold) {
+            if (width != null and (output.size orelse 0) >= verify.parallel_threshold) {
                 if (i != 0) return i;
                 var n: usize = 1;
                 while (n < batch.len and batch[n].base == null and batch[n].strategy == null and
@@ -1040,7 +1050,7 @@ pub const DownloadBatch = struct {
     }
 
     const File = struct {
-        out: Client.Output,
+        out: *const Client.Output,
         plan: recon.Plan,
         loc: ?*const recon.Location,
         length: u64,
@@ -1156,9 +1166,11 @@ pub const DownloadBatch = struct {
         }
         const post = client.batch_post.load(.monotonic);
         var retry: Client.Transport.Retry = .{};
-        var reply = try query(allocator, client, ids[0..n], post, &retry);
-        var split = reply == .too_large;
-        if (reply != .ok) {
+        // Only POST can combine two batches. Keep GET URLs within the usual limit.
+        const wide = n > Download.batch_limit;
+        var reply = if (wide and !post) Reply.too_large else try query(allocator, client, ids[0..n], post, &retry);
+        var split = wide or reply == .too_large;
+        if (!wide and reply != .ok) {
             reply = try query(allocator, client, ids[0..n], !post, &retry);
             if (reply == .ok) client.batch_post.store(!post, .monotonic);
             split = split or reply == .too_large;
@@ -1173,6 +1185,8 @@ pub const DownloadBatch = struct {
             return;
         };
         defer client.allocator.free(body);
+        // The response owns its bytes. Reuse the request buffers for the plan.
+        _ = arena.reset(.retain_capacity);
         const response = try parseReconstruction(struct {
             files: std.json.ArrayHashMap([]const WireTerm),
             fetch_info: FetchInfo,
@@ -1182,7 +1196,7 @@ pub const DownloadBatch = struct {
         defer locator.deinit();
         var buf: [limit]File = undefined;
         const files = buf[0..outputs.len];
-        for (outputs, files) |out, *f| {
+        for (outputs, files) |*out, *f| {
             const hex = hashing.toHex(out.id);
             const values = response.files.map.get(&hex) orelse return error.NotFound;
             const terms = try parseTerms(allocator, values);
@@ -1354,7 +1368,7 @@ pub const DownloadBatch = struct {
         var cursor = loc.range.start;
         for (files) |f| {
             const term = f.plan.terms[0];
-            try readFileTerm(client, reader, reader, term, cursor, f.out);
+            try readFileTerm(client, reader, reader, term, cursor, f.out.*);
             cursor = term.range.end;
         }
     }
@@ -1423,7 +1437,7 @@ pub const DownloadBatch = struct {
                 &buffer,
             );
             if (end == i + 1) {
-                try readFileTerm(client, &limited.interface, reader, term, loc.range.start, f.out);
+                try readFileTerm(client, &limited.interface, reader, term, loc.range.start, f.out.*);
             } else {
                 try writeCopies(client, files[i..end], term.unpacked_length, .{
                     .reader = &limited.interface,
@@ -2919,16 +2933,24 @@ test "size hints keep small outputs batched and duplicate large files together" 
     const small: Client.Output = .{ .id = hashing.data("small"), .writer = undefined };
     const a: Client.Output = .{ .id = hashing.data("a"), .writer = undefined, .size = verify.parallel_threshold };
     const b: Client.Output = .{ .id = hashing.data("b"), .writer = undefined, .size = verify.parallel_threshold };
-    try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ small, small, a }, true));
-    try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ a, a, b }, true));
-    try std.testing.expectEqual(@as(usize, 1), DownloadBatch.nextBatchSize(&.{ a, b }, true));
+    try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ small, small, a }, DownloadBatch.limit));
+    try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ a, a, b }, DownloadBatch.limit));
+    try std.testing.expectEqual(@as(usize, 1), DownloadBatch.nextBatchSize(&.{ a, b }, DownloadBatch.limit));
     var local = a;
     local.base = .{ .id = b.id, .file = undefined };
-    try std.testing.expectEqual(1, DownloadBatch.nextBatchSize(&.{ a, local }, true));
-    try std.testing.expectEqual(1, DownloadBatch.nextBatchSize(&.{ local, a }, true));
-    try std.testing.expectEqual(2, DownloadBatch.nextBatchSize(&.{ a, b, local }, false));
-    const many: [DownloadBatch.limit + 1]Client.Output = @splat(small);
-    try std.testing.expectEqual(DownloadBatch.limit, DownloadBatch.nextBatchSize(&many, true));
+    try std.testing.expectEqual(1, DownloadBatch.nextBatchSize(&.{ a, local }, DownloadBatch.limit));
+    try std.testing.expectEqual(1, DownloadBatch.nextBatchSize(&.{ local, a }, DownloadBatch.limit));
+    try std.testing.expectEqual(2, DownloadBatch.nextBatchSize(&.{ a, b, local }, null));
+    var many: [DownloadBatch.limit + 1]Client.Output = @splat(small);
+    try std.testing.expectEqual(Download.batch_limit, DownloadBatch.nextBatchSize(&many, DownloadBatch.limit));
+    for (&many) |*out| out.size = 4096;
+    try std.testing.expectEqual(DownloadBatch.limit, DownloadBatch.nextBatchSize(&many, DownloadBatch.limit));
+    try std.testing.expectEqual(Download.batch_limit, DownloadBatch.nextBatchSize(&many, Download.batch_limit));
+    many[Download.batch_limit] = local;
+    try std.testing.expectEqual(Download.batch_limit, DownloadBatch.nextBatchSize(&many, null));
+    many[Download.batch_limit] = small;
+    for (&many) |*out| out.size = std.math.maxInt(u64);
+    try std.testing.expectEqual(Download.batch_limit, DownloadBatch.nextBatchSize(&many, null));
 }
 
 test "ordered downloads can disable parallel range reads" {
@@ -2973,7 +2995,7 @@ test "failed plans return their range slots" {
     const term: recon.Term = .{ .hash = hashing.zero, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
     var terms = [_]recon.Term{ term, term, term };
     const file: DownloadBatch.File = .{
-        .out = .{ .id = hashing.zero, .writer = &writer },
+        .out = &.{ .id = hashing.zero, .writer = &writer },
         .plan = .{ .terms = &terms, .locations = &.{}, .file_hash = hashing.zero },
         .loc = null,
         .length = terms.len,
@@ -3012,7 +3034,8 @@ test "independent reads borrow a worker released after the first group" {
     var terms: [3]recon.Term = undefined;
     var locations: [3]recon.Location = undefined;
     var files: [3]DownloadBatch.File = undefined;
-    for (&files, &terms, &locations, "abc", [_]*std.Io.Writer{ &first.writer, &second.writer, &last }) |*file, *term, *loc, byte, writer| {
+    var outputs: [3]Client.Output = undefined;
+    for (&outputs, &files, &terms, &locations, "abc", [_]*std.Io.Writer{ &first.writer, &second.writer, &last }) |*out, *file, *term, *loc, byte, writer| {
         const hash = hashing.data(&.{byte});
         const id = try hashing.file(a, &.{.{ .hash = hash, .size = 1 }});
         term.* = .{ .hash = hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
@@ -3020,8 +3043,9 @@ test "independent reads borrow a worker released after the first group" {
         var reader = std.Io.Reader.fixed(&.{ 0, 1, 0, 0, 0, 1, 0, 0, byte });
         var discard = std.Io.Writer.Discarding.init(&.{});
         try std.testing.expect(try cache.tryConsumeOpened(a, id, term.*, 0, &reader, &discard.writer, null));
+        out.* = .{ .id = id, .writer = writer };
         file.* = .{
-            .out = .{ .id = id, .writer = writer },
+            .out = out,
             .plan = .{ .terms = term[0..1], .locations = loc[0..1], .file_hash = id },
             .loc = null,
             .length = term.unpacked_length,

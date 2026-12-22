@@ -1040,6 +1040,35 @@ test "oversized reconstruction requests retry with fewer IDs" {
     try std.testing.expectEqualStrings(&xet.hash.toHex(bad), keys.value[1].hash);
 }
 
+test "a rejected large POST falls back without growing GET URLs" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const replies = [_]support.HttpResponse{
+        .{ .status = .payload_too_large },
+        .{ .status = .method_not_allowed },
+        .{ .status = .unauthorized },
+    };
+    var server = try support.Loopback.init(a, io, &replies);
+    defer server.deinit();
+    try server.start();
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+
+    var sink = std.Io.Writer.fixed(&.{});
+    var files: [2 * xet.Download.batch_limit]xet.Client.Output = undefined;
+    for (&files, 0..) |*out, i| out.* = .{
+        .id = xet.hash.data(&.{@intCast(i)}),
+        .writer = &sink,
+        .size = 4096,
+    };
+    try std.testing.expectError(error.Unauthorized, client.downloadMany(&files));
+    try server.finish();
+    const req = server.exchanges.items;
+    try std.testing.expectEqual(files.len, std.mem.count(u8, req[0].body, "\"hash\""));
+    try std.testing.expectEqual(files.len / 2, std.mem.count(u8, req[1].body, "\"hash\""));
+    try std.testing.expectEqual(files.len / 2, std.mem.count(u8, req[2].target, "file_id="));
+}
+
 test "a GET-only reconstruction endpoint is remembered across batches" {
     const a = std.testing.allocator;
     const io = std.testing.io;

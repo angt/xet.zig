@@ -14,7 +14,7 @@ pub const Fill = @import("fill.zig").Fill;
 /// Inclusive byte offsets. Both endpoints refer to bytes in the file.
 pub const ByteRange = @import("stream.zig").ByteRange;
 
-/// Maximum number of independent whole files in one reconstruction request.
+/// Whole files per batch. A POST can combine two batches of small files.
 pub const batch_limit = 48;
 
 /// Look up a possible local file by Xet file ID and exact byte length.
