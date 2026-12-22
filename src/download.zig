@@ -39,6 +39,10 @@ pub const Base = struct {
 pub const Output = struct {
     id: hashing.Hash,
     writer: *std.Io.Writer,
+    /// Optional slot for a verified whole file borrowed from the cache instead
+    /// of writing it. Start each slot at null and release any view, even on
+    /// batch failure. The writer remains the fallback.
+    view: ?*?@import("cache.zig").View = null,
     /// Appends verified chunks in file order using the client allocator. Discard
     /// appended entries on failure.
     chunks: ?*std.ArrayList(hashing.Node) = null,

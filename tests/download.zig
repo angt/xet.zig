@@ -1558,15 +1558,15 @@ test "mixed batches send only the missing middle file and preserve ordered write
 
         var ids: [2]xet.Hash = undefined;
         var reader = std.Io.Reader.fixed(raw_records);
-        var sink = std.Io.Writer.Discarding.init(&.{});
         for (&ids, [_][]const u8{ "AAA", "BBB" }, 0..) |*id, bytes, i| {
             const start: u32 = @intCast(i);
             id.* = try xet.hash.file(a, &.{.{ .hash = xet.hash.data(bytes), .size = 3 }});
-            try std.testing.expect(try cache.tryConsumeOpened(a, id.*, .{
+            var view = (try cache.borrowOpened(a, id.*, .{
                 .hash = xet.hash.data(raw_records),
                 .range = .{ .start = start, .end = start + 1 },
                 .unpacked_length = 3,
-            }, start, &reader, &sink.writer, null));
+            }, start, &reader, null)).?;
+            view.release();
         }
         var buf: [9]u8 = undefined;
         var nodes: std.ArrayList(xet.hash.Node) = .empty;

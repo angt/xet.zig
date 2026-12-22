@@ -101,6 +101,7 @@ const Entry = struct {
     ready: Io.Condition = .init,
     failed: bool = false,
     refs: usize = 1,
+    single_end: [1]u64 = undefined,
     storage: []align(@alignOf(u64)) u8 = &.{},
     next_xorb: ?*Entry,
     node: std.DoublyLinkedList.Node = .{},
@@ -123,24 +124,27 @@ const Entry = struct {
     }
 
     fn allocate(e: *Entry, a: Allocator) !void {
-        e.storage = try a.alignedAlloc(u8, .of(u64), charge(e.term));
+        // Keep a single frame end inline so page-sized payloads stay page-sized.
+        const size = if (e.term.range.end - e.term.range.start == 1) e.term.unpacked_length else charge(e.term);
+        e.storage = try a.alignedAlloc(u8, .of(u64), size);
     }
 
-    fn ends(e: *const Entry) []u64 {
-        return std.mem.bytesAsSlice(u64, e.storage[0 .. e.storage.len - e.term.unpacked_length]);
+    fn ends(e: *Entry) []u64 {
+        const n = e.storage.len - e.term.unpacked_length;
+        return if (n == 0) &e.single_end else std.mem.bytesAsSlice(u64, e.storage[0..n]);
     }
 
     fn data(e: *const Entry) []u8 {
         return e.storage[e.storage.len - e.term.unpacked_length ..];
     }
 
-    fn offset(e: *const Entry, index: u32) usize {
+    fn offset(e: *Entry, index: u32) usize {
         const n = index - e.term.range.start;
         return if (n == 0) 0 else @intCast(e.ends()[n - 1]);
     }
 
     // A cached subrange can start at any frame. Rebase one group at a time.
-    fn verifyRange(e: *const Entry, v: *verify.Verifier, cpu: Compute, first: usize, last: usize) !void {
+    fn verifyRange(e: *Entry, v: *verify.Verifier, cpu: Compute, first: usize, last: usize) !void {
         const limits = e.ends();
         var pos = if (first == 0) 0 else limits[first - 1];
         var i = first;
@@ -154,7 +158,7 @@ const Entry = struct {
         }
     }
 
-    fn slice(e: *const Entry, term: recon.Term) []const u8 {
+    fn slice(e: *Entry, term: recon.Term) []const u8 {
         return e.data()[e.offset(term.range.start)..e.offset(term.range.end)];
     }
 };
@@ -613,24 +617,24 @@ const Batch = struct {
 };
 
 /// Internal HTTP batch helper for one complete file in a shared response.
-/// On false the stream is untouched and the caller must consume the interval.
+/// Release the returned view. On null the stream is untouched and the caller must consume the interval.
 /// Custom backends should use `borrowPlan` or `tryConsume`.
-pub fn tryConsumeOpened(
+pub fn borrowOpened(
     c: *Cache,
     a: Allocator,
     id: Hash,
     term: recon.Term,
     base: u32,
     reader: *Io.Reader,
-    sink: *Io.Writer,
     chunks: ?*std.ArrayList(hashing.Node),
-) !bool {
+) !?View {
     if (base > term.range.start or term.range.start >= term.range.end) return error.InvalidRange;
-    if (!c.fits(term)) return false;
+    if (!c.fits(term)) return null;
     var parts = [_]Part{.{ .entry = undefined }};
     var b: Batch = .{ .cache = c, .parts = &parts };
-    defer b.release(.release);
-    if (!try b.reserve(&.{term}, id, term.unpacked_length) or parts[0].producer == null) return false;
+    var outcome: Batch.Outcome = .release;
+    defer b.release(outcome);
+    if (!try b.reserve(&.{term}, id, term.unpacked_length) or parts[0].producer == null) return null;
     const e = parts[0].entry;
     try e.allocate(c.allocator);
     const data = e.data();
@@ -642,8 +646,8 @@ pub fn tryConsumeOpened(
     defer verifier.deinit();
     try verifier.finishWith(data, id);
     b.publish(&.{term}, id, decoded.bytes);
-    try sink.writeAll(data);
-    return true;
+    outcome = .transfer;
+    return .{ .bytes = data, .file_size = data.len, .entry = e, .cache = c };
 }
 
 fn fits(c: *Cache, term: recon.Term) bool {
@@ -789,4 +793,20 @@ pub fn borrowPrepared(c: *Cache, read: *recon.Prepared, opener: stream.Opener, o
     batch.publish(terms, plan.file_hash, length);
     outcome = .transfer;
     return result;
+}
+
+test "one frame keeps the payload allocation exact and the offset in the budget" {
+    const a = std.testing.allocator;
+    var e = Entry{
+        .term = .{ .hash = hashing.zero, .unpacked_length = 4096, .range = .{ .start = 7, .end = 8 } },
+        .pending = null,
+        .next_xorb = null,
+    };
+    try e.allocate(a);
+    defer a.free(e.storage);
+    try std.testing.expectEqual(4096, e.storage.len);
+    try std.testing.expectEqual(4096 + @sizeOf(u64), charge(e.term));
+    e.ends()[0] = 4096;
+    @memset(e.data(), 0);
+    try std.testing.expectEqual(4096, e.slice(e.term).len);
 }

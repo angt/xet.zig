@@ -301,6 +301,12 @@ IDs share one verified stream within each window of 4,096 outputs.
 `size` is an optional scheduling hint. The caller owns and flushes the
 writers.
 
+To borrow a verified whole file from a shared response, give each output
+its own `var slot: ?xet.Cache.View = null` and set `.view = &slot`. If
+Xet fills the slot, read `slot.?.bytes`. Otherwise it uses the supplied
+writer. Release every populated slot before closing the cache, even on
+batch failure.
+
 Concurrent positional downloads can also share an exact Xorb chunk range
 across different file IDs. Keep the output files open and exclusive
 until the call returns. Readers copy blocks from the first output as

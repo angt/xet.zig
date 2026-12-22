@@ -511,6 +511,7 @@ pub const Client = struct {
         for (groups, unique[0..groups.len]) |*g, *out| {
             out.* = outputs[g.head];
             if (links[g.head].next == outputs.len) continue;
+            out.view = null;
             out.writer = &g.writer;
             out.base = g.base;
             out.chunks = g.manifest;
@@ -1382,9 +1383,16 @@ pub const DownloadBatch = struct {
         output: Client.Output,
     ) !void {
         if (client.cache) |cache| {
-            const consumed = cache.tryConsumeOpened(client.allocator, output.id, term, base, reader, output.writer, output.chunks) catch |err|
+            var borrowed = cache.borrowOpened(client.allocator, output.id, term, base, reader, output.chunks) catch |err|
                 return if (err == error.ReadFailed) ResponseStream.readError(response) orelse err else err;
-            if (consumed) {
+            if (borrowed) |*view| {
+                if (output.view) |slot| {
+                    std.debug.assert(slot.* == null);
+                    slot.* = view.*;
+                } else {
+                    defer view.release();
+                    try output.writer.writeAll(view.bytes);
+                }
                 metrics.download(client.stats, term.unpacked_length, 0, true);
                 return;
             }
@@ -3004,6 +3012,49 @@ test "failed plans return their range slots" {
     try std.testing.expectEqual(3, budget.idle.load(.monotonic));
 }
 
+test "shared downloads lend verified bytes and fall back when the cache is pinned" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var cache = try Cache.init(a, io, .{ .max_entries = 1, .retain = false });
+    defer cache.deinit();
+    var client = try Client.init(a, io, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    client.cache = &cache;
+
+    const raw = &[_]u8{ 0, 3, 0, 0, 0, 3, 0, 0, 'a', 'b', 'c' };
+    const id = try hashing.file(a, &.{.{ .hash = hashing.data("abc"), .size = 3 }});
+    var term: recon.Term = .{ .hash = hashing.zero, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 3 };
+    var src = std.Io.Reader.fixed(raw);
+    var buf: [3]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var slot: ?Cache.View = null;
+    const out: Client.Output = .{ .id = id, .writer = &writer, .view = &slot };
+    {
+        try DownloadBatch.readFileTerm(&client, &src, &src, term, 0, out);
+        defer slot.?.release();
+        try std.testing.expectEqualStrings("abc", slot.?.bytes);
+        try std.testing.expectEqual(0, writer.end);
+        try std.testing.expectEqual(1, cache.stats().entries);
+
+        term.hash = hashing.data("other");
+        src = .fixed(raw);
+        var fallback: ?Cache.View = null;
+        try DownloadBatch.readFileTerm(&client, &src, &src, term, 0, .{ .id = id, .writer = &writer, .view = &fallback });
+        try std.testing.expect(fallback == null);
+        try std.testing.expectEqualStrings("abc", writer.buffered());
+    }
+    try std.testing.expectEqual(0, cache.stats().entries);
+    slot = null;
+    src = .fixed(raw);
+    try std.testing.expectError(error.HashMismatch, DownloadBatch.readFileTerm(&client, &src, &src, term, 0, .{
+        .id = hashing.zero,
+        .writer = &writer,
+        .view = &slot,
+    }));
+    try std.testing.expect(slot == null);
+    try std.testing.expectEqual(0, cache.stats().entries);
+}
+
 test "independent reads borrow a worker released after the first group" {
     const Sink = struct {
         writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
@@ -3041,8 +3092,8 @@ test "independent reads borrow a worker released after the first group" {
         term.* = .{ .hash = hash, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
         loc.* = .{ .hash = hash, .range = term.range, .url = "local", .byte_range = null };
         var reader = std.Io.Reader.fixed(&.{ 0, 1, 0, 0, 0, 1, 0, 0, byte });
-        var discard = std.Io.Writer.Discarding.init(&.{});
-        try std.testing.expect(try cache.tryConsumeOpened(a, id, term.*, 0, &reader, &discard.writer, null));
+        var view = (try cache.borrowOpened(a, id, term.*, 0, &reader, null)).?;
+        view.release();
         out.* = .{ .id = id, .writer = writer };
         file.* = .{
             .out = out,
