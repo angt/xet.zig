@@ -132,16 +132,12 @@ pub const Error = error{
     NotFound,
 };
 
-fn putU32(output: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u32) !void {
-    var bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &bytes, value, .little);
-    try output.appendSlice(allocator, &bytes);
+fn putU32(output: *std.ArrayList(u8), value: u32) void {
+    std.mem.writeInt(u32, output.addManyAsArrayAssumeCapacity(4), value, .little);
 }
 
-fn putU64(output: *std.ArrayList(u8), allocator: std.mem.Allocator, value: u64) !void {
-    var bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &bytes, value, .little);
-    try output.appendSlice(allocator, &bytes);
+fn putU64(output: *std.ArrayList(u8), value: u64) void {
+    std.mem.writeInt(u64, output.addManyAsArrayAssumeCapacity(8), value, .little);
 }
 
 fn readU32(input: []const u8, offset: usize) !u32 {
@@ -159,45 +155,45 @@ fn readHash(input: []const u8, offset: usize) !hashing.Hash {
     return input[offset..][0..32].*;
 }
 
-fn appendFile(output: *std.ArrayList(u8), allocator: std.mem.Allocator, file: File, verified: bool) !void {
+fn appendFile(output: *std.ArrayList(u8), file: File, verified: bool) void {
     const count: u32 = @intCast(file.segments.len);
     var flags: u32 = 0;
     if (verified) flags |= verification_flag;
     if (file.sha256 != null) flags |= metadata_extension_flag;
-    try output.appendSlice(allocator, &file.hash);
-    try putU32(output, allocator, flags);
-    try putU32(output, allocator, count);
-    try putU64(output, allocator, 0);
+    output.appendSliceAssumeCapacity(&file.hash);
+    putU32(output, flags);
+    putU32(output, count);
+    putU64(output, 0);
     for (file.segments) |segment| {
-        try output.appendSlice(allocator, &segment.xorb_hash);
-        try putU32(output, allocator, segment.xorb_flags);
-        try putU32(output, allocator, segment.unpacked_segment_bytes);
-        try putU32(output, allocator, segment.chunk_index_start);
-        try putU32(output, allocator, segment.chunk_index_end);
+        output.appendSliceAssumeCapacity(&segment.xorb_hash);
+        putU32(output, segment.xorb_flags);
+        putU32(output, segment.unpacked_segment_bytes);
+        putU32(output, segment.chunk_index_start);
+        putU32(output, segment.chunk_index_end);
     }
     for (file.verification) |item| {
-        try output.appendSlice(allocator, &item);
-        try output.appendNTimes(allocator, 0, 16);
+        output.appendSliceAssumeCapacity(&item);
+        output.appendNTimesAssumeCapacity(0, 16);
     }
     if (file.sha256) |item| {
-        try output.appendSlice(allocator, &item);
-        try output.appendNTimes(allocator, 0, 16);
+        output.appendSliceAssumeCapacity(&item);
+        output.appendNTimesAssumeCapacity(0, 16);
     }
 }
 
-fn appendXorb(output: *std.ArrayList(u8), allocator: std.mem.Allocator, object: *const Xorb) !void {
-    try output.appendSlice(allocator, &object.hash);
-    try putU32(output, allocator, object.flags);
-    try putU32(output, allocator, @intCast(object.chunks.len));
-    try putU32(output, allocator, object.raw_size);
-    try putU32(output, allocator, object.serialized_size);
+fn appendXorb(output: *std.ArrayList(u8), object: *const Xorb) void {
+    output.appendSliceAssumeCapacity(&object.hash);
+    putU32(output, object.flags);
+    putU32(output, @intCast(object.chunks.len));
+    putU32(output, object.raw_size);
+    putU32(output, object.serialized_size);
     var offset: u32 = 0;
     for (object.chunks, 0..) |chunk, i| {
-        try output.appendSlice(allocator, &chunk.hash);
-        try putU32(output, allocator, offset);
-        try putU32(output, allocator, @intCast(chunk.size));
-        try putU32(output, allocator, object.chunkFlags(i));
-        try putU32(output, allocator, 0);
+        output.appendSliceAssumeCapacity(&chunk.hash);
+        putU32(output, offset);
+        putU32(output, @intCast(chunk.size));
+        putU32(output, object.chunkFlags(i));
+        putU32(output, 0);
         offset += @intCast(chunk.size);
     }
 }
@@ -310,26 +306,26 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
     const chunk_lookup_offset = try offsetAfter(xorb_lookup_offset, xorbs.len, 12);
     const footer_offset = try offsetAfter(chunk_lookup_offset, chunk_count, 16);
 
-    var output = try std.ArrayList(u8).initCapacity(allocator, try offsetAfter(footer_offset, footer_size, 1));
-    errdefer output.deinit(allocator);
-    try output.appendSlice(allocator, &magic);
-    try putU64(&output, allocator, 2);
-    try putU64(&output, allocator, footer_size);
-    for (files) |file| try appendFile(&output, allocator, file, verified);
-    try output.appendSlice(allocator, &bookend);
-    for (xorbs) |object| try appendXorb(&output, allocator, object);
-    try output.appendSlice(allocator, &bookend);
+    const bytes = try allocator.alloc(u8, try offsetAfter(footer_offset, footer_size, 1));
+    var output = std.ArrayList(u8).initBuffer(bytes);
+    output.appendSliceAssumeCapacity(&magic);
+    putU64(&output, 2);
+    putU64(&output, footer_size);
+    for (files) |file| appendFile(&output, file, verified);
+    output.appendSliceAssumeCapacity(&bookend);
+    for (xorbs) |object| appendXorb(&output, object);
+    output.appendSliceAssumeCapacity(&bookend);
 
     var file_index: u32 = 0;
     for (files) |file| {
-        try putU64(&output, allocator, hashing.truncated(file.hash));
-        try putU32(&output, allocator, file_index);
+        putU64(&output, hashing.truncated(file.hash));
+        putU32(&output, file_index);
         file_index += @intCast(file.entryCount());
     }
     var xorb_index: u32 = 0;
     for (xorbs) |object| {
-        try putU64(&output, allocator, hashing.truncated(object.hash));
-        try putU32(&output, allocator, xorb_index);
+        putU64(&output, hashing.truncated(object.hash));
+        putU32(&output, xorb_index);
         xorb_index += @intCast(1 + object.chunks.len);
     }
     const table = output.addManyAsSliceAssumeCapacity(footer_offset - chunk_lookup_offset);
@@ -356,25 +352,25 @@ pub fn serializePrepared(allocator: std.mem.Allocator, files: []const File, xorb
         for (file.segments) |segment| materialized += segment.unpacked_segment_bytes;
     }
 
-    try putU64(&output, allocator, 1);
-    try putU64(&output, allocator, header_size);
-    try putU64(&output, allocator, xorb_info_offset);
-    try putU64(&output, allocator, file_lookup_offset);
-    try putU64(&output, allocator, files.len);
-    try putU64(&output, allocator, xorb_lookup_offset);
-    try putU64(&output, allocator, xorbs.len);
-    try putU64(&output, allocator, chunk_lookup_offset);
-    try putU64(&output, allocator, chunk_count);
-    try output.appendNTimes(allocator, 0, 32);
-    try putU64(&output, allocator, 0);
-    try putU64(&output, allocator, std.math.maxInt(u64));
-    try output.appendNTimes(allocator, 0, 48);
-    try putU64(&output, allocator, stored_on_disk);
-    try putU64(&output, allocator, materialized);
-    try putU64(&output, allocator, stored);
-    try putU64(&output, allocator, footer_offset);
-    if (output.items.len != footer_offset + footer_size) return error.InvalidOffset;
-    return output.toOwnedSlice(allocator);
+    putU64(&output, 1);
+    putU64(&output, header_size);
+    putU64(&output, xorb_info_offset);
+    putU64(&output, file_lookup_offset);
+    putU64(&output, files.len);
+    putU64(&output, xorb_lookup_offset);
+    putU64(&output, xorbs.len);
+    putU64(&output, chunk_lookup_offset);
+    putU64(&output, chunk_count);
+    output.appendNTimesAssumeCapacity(0, 32);
+    putU64(&output, 0);
+    putU64(&output, std.math.maxInt(u64));
+    output.appendNTimesAssumeCapacity(0, 48);
+    putU64(&output, stored_on_disk);
+    putU64(&output, materialized);
+    putU64(&output, stored);
+    putU64(&output, footer_offset);
+    std.debug.assert(output.items.len == bytes.len);
+    return bytes;
 }
 
 /// Total file bytes already computed by `serialize` or `serializePrepared`.
