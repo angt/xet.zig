@@ -540,15 +540,34 @@ while (try reads.next(&request)) |issued| {
 }
 ```
 
-This loop runs each operation immediately. A scheduler can instead fill
-`op.writer` and call `op.complete()` or `op.fail(err)` exactly once. Use
-`op.deinit()` to abandon an unstarted operation. Both `run` and
-`complete` consume it even on error.
-
 Dispatch each operation before asking for the next one. `next` can wait
-for capacity or another reader. A null result ends dispatch. Join all
-    issued operations before releasing the ranges, buffers or session,
-    including on error.
+for capacity or another reader. Null ends dispatch. Join all issued
+operations before releasing the buffers, including on error.
+
+For an event loop, use `poll` throughout the request. Keep the request
+at a stable address. Each turn can issue work up to your own limit.
+
+```zig
+switch (try reads.poll(&request)) {
+    .ready => |op| queue.appendAssumeCapacity(op),
+    .pending => return,
+    .done => return finishRead(),
+}
+```
+
+`poll` starts no tasks and never waits for a slot, reader or lock. Retry
+on a later turn, including after a completion. There is no wakeup
+callback. A shared read copies bytes into waiting destinations during
+completion. Only `.done` or an error from `poll` releases the request,
+range descriptors and destinations.
+
+Consume each operation exactly once. Run `try op.run()` on a worker or
+fill `op.writer` yourself and call `try op.complete()`, `op.fail(err)`
+or `op.cancel()`. Both `run` and `complete` consume the operation even
+on error. Call `reads.cancel(&request)` to stop issuing work and detach
+a waiting reader. Stop your backend before canceling issued operations,
+then keep polling until the terminal result. Other readers can retry a
+canceled source read.
 
 ## Cache decoded Xorbs
 

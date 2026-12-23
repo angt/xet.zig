@@ -155,7 +155,7 @@ pub fn readRanges(self: *Download, ranges: []const Range) !void {
 }
 
 fn execute(self: *Download, req: *Request) !void {
-    while (try self.schedule(req, true)) |work| {
+    while (try self.schedule(req, .automatic)) |work| {
         var op = work;
         try op.run();
     }
@@ -166,7 +166,28 @@ fn execute(self: *Download, req: *Request) !void {
 pub const Request = struct {
     pending: ?Span,
     /// Joining a middle interval leaves two holes. Drain the prefix first.
-    tail: ?Span = null,
+    tail: ?ByteRange = null,
+    waiting: ?*Slot = null,
+    node: std.SinglyLinkedList.Node = .{},
+    active: usize = 0,
+    failure: ?anyerror = null,
+
+    // The producer has exclusive access to the pending span during the copy.
+    fn deliver(req: *Request, src: Span) void {
+        const dst = req.pending.?;
+        const part = dst.slice(@max(src.bounds.start, dst.bounds.start), @min(src.bounds.end, dst.bounds.end));
+        src.copyTo(part);
+        req.remove(part.bounds);
+    }
+
+    fn fail(self: *Request, err: anyerror) void {
+        if (self.failure == null) self.failure = err;
+        if (self.waiting) |slot| {
+            if (slot.state == .done) return;
+            slot.waiters.remove(&self.node);
+            self.waiting = null;
+        }
+    }
 
     /// Pass nonempty ranges sorted by start with no gaps. Overlaps are allowed. An
     /// empty list or a single empty destination needs no work.
@@ -186,14 +207,14 @@ pub const Request = struct {
         if (part.start > span.bounds.start) {
             if (part.end != span.bounds.end) {
                 std.debug.assert(self.tail == null);
-                self.tail = span.slice(part.end + 1, span.bounds.end);
+                self.tail = .{ .start = part.end + 1, .end = span.bounds.end };
             }
             span.bounds.end = part.start - 1;
             self.pending = span;
         } else if (part.end != span.bounds.end) {
             self.pending = span.slice(part.end + 1, span.bounds.end);
         } else {
-            self.pending = self.tail;
+            self.pending = if (self.tail) |tail| span.slice(tail.start, tail.end) else null;
             self.tail = null;
         }
     }
@@ -234,21 +255,23 @@ pub const Operation = struct {
         self.release(err);
     }
 
-    /// Abandons an unstarted operation by reporting `error.Canceled`.
-    pub fn deinit(self: *Operation) void {
+    /// Cancel only after the backend has stopped using the writer.
+    pub fn cancel(self: *Operation) void {
         self.fail(error.Canceled);
     }
+
+    pub const deinit = Operation.cancel;
 
     fn release(self: *Operation, failure: ?anyerror) void {
         const d = self.session;
         const slot = self.slot;
         d.mutex.lockUncancelable(d.io);
         defer d.mutex.unlock(d.io);
-        slot.state = .done;
-        slot.failure = failure;
-        if (slot.readers != 0) {
-            slot.ready.broadcast(d.io);
-            while (slot.readers != 0) slot.ready.waitUncancelable(d.io, &d.mutex);
+        if (slot.readers != 0 or slot.waiters.first != null) slot.notify(d, failure);
+        if (slot.owner) |req| {
+            slot.owner = null;
+            req.active -= 1;
+            if (failure) |err| req.fail(err);
         }
         const bounds = slot.span.bounds;
         d.in_flight -= bounds.end - bounds.start + 1;
@@ -265,56 +288,125 @@ const Slot = struct {
     ready: Io.Condition = .init,
     readers: usize = 0,
     failure: ?anyerror = null,
+    owner: ?*Request = null,
+    waiters: std.SinglyLinkedList = .{},
 
-    /// Pin before unlocking so the producer cannot release its buffers during dispatch.
-    fn join(slot: *Slot, d: *Download, dest: Span, extra: ?Operation) !bool {
-        slot.readers += 1;
-        var op = extra orelse return slot.wait(d, dest);
-        d.mutex.unlock(d.io);
-        var task = d.io.concurrent(Operation.run, .{&op}) catch null;
-        d.mutex.lockUncancelable(d.io);
-        const result = slot.wait(d, dest);
-        d.mutex.unlock(d.io);
-        defer d.mutex.lockUncancelable(d.io);
-        const joined = result catch |err| {
-            if (task) |*t| t.cancel(d.io) catch {} else op.deinit();
-            return err;
-        };
-        if (task) |*t| try t.await(d.io) else try op.run();
-        return joined;
+    fn notify(slot: *Slot, d: *Download, failure: ?anyerror) void {
+        slot.state = .done;
+        slot.failure = failure;
+        if (slot.readers != 0) slot.ready.broadcast(d.io);
+        if (slot.waiters.first != null) slot.deliver(d);
+        while (slot.readers != 0) slot.ready.waitUncancelable(d.io, &d.mutex);
     }
 
-    fn wait(slot: *Slot, d: *Download, dest: Span) !bool {
+    // A polled producer or follower cannot wait for the other to run.
+    // Once done, the list is frozen and copying needs no scheduler lock.
+    fn deliver(slot: *Slot, d: *Download) void {
+        if (slot.failure == null) {
+            d.mutex.unlock(d.io);
+            var it = slot.waiters.first;
+            while (it) |node| : (it = node.next) {
+                const req: *Request = @alignCast(@fieldParentPtr("node", node));
+                req.deliver(slot.span);
+            }
+            d.mutex.lockUncancelable(d.io);
+        }
+        while (slot.waiters.popFirst()) |node| {
+            const req: *Request = @alignCast(@fieldParentPtr("node", node));
+            req.waiting = null;
+            if (slot.failure) |err| if (err != error.Canceled) req.fail(err);
+        }
+    }
+
+    fn wait(slot: *Slot, d: *Download, req: *Request) !void {
         defer {
             slot.readers -= 1;
             if (slot.readers == 0 and slot.state == .done) slot.ready.signal(d.io);
         }
         while (slot.state == .reading) try slot.ready.wait(d.io, &d.mutex);
-        if (slot.failure) |err| {
-            if (err == error.Canceled) return false;
-            return err;
-        }
+        if (slot.failure) |err| return if (err == error.Canceled) {} else err;
         d.mutex.unlock(d.io);
         defer d.mutex.lockUncancelable(d.io);
-        slot.span.copyTo(dest);
-        return true;
+        req.deliver(slot.span);
     }
 };
+
+fn wait(d: *Download, req: *Request, shared: ?*Slot, extra: ?Operation) !void {
+    var op = extra orelse return d.waitForCopy(req, shared);
+    d.mutex.unlock(d.io);
+    var task = d.io.concurrent(Operation.run, .{&op}) catch null;
+    d.mutex.lockUncancelable(d.io);
+    const result = d.waitForCopy(req, shared);
+    d.mutex.unlock(d.io);
+    defer d.mutex.lockUncancelable(d.io);
+    result catch |err| {
+        if (task) |*t| t.cancel(d.io) catch {} else op.cancel();
+        return err;
+    };
+    if (task) |*t| try t.await(d.io) else try op.run();
+}
+
+fn waitForCopy(d: *Download, req: *Request, shared: ?*Slot) !void {
+    if (shared) |slot| return slot.wait(d, req);
+    while (req.waiting != null) d.capacity.wait(d.io, &d.mutex) catch |err| {
+        req.fail(err);
+        while (req.waiting != null) d.capacity.waitUncancelable(d.io, &d.mutex);
+        return err;
+    };
+    if (req.failure) |err| return err;
+}
 
 /// May wait for capacity or an overlapping read. Null means no more work to issue.
 /// Earlier operations can still be running. Discard the request on failure and join
 /// all issued work before releasing buffers.
 pub fn next(self: *Download, req: *Request) !?Operation {
-    return self.schedule(req, false);
+    return self.schedule(req, .blocking);
 }
 
-fn schedule(self: *Download, req: *Request, comptime dispatch: bool) !?Operation {
+pub const Poll = union(enum) { ready: Operation, pending, done };
+
+/// Issue work without waiting or starting tasks. Keep the request at a stable
+/// address and poll again after progress. Only done or an error releases the
+/// request and its destinations. Use either poll or next for a given request.
+pub fn poll(self: *Download, req: *Request) !Poll {
+    if (!self.mutex.tryLock()) return .pending;
+    defer self.mutex.unlock(self.io);
+    if (req.waiting != null) return .pending;
+    if (req.failure) |err| {
+        if (req.active != 0) return .pending;
+        return err;
+    }
+    if (try self.issue(req, .poll)) |op| {
+        op.slot.owner = req;
+        req.active += 1;
+        return .{ .ready = op };
+    }
+    return if (req.pending == null and req.active == 0) .done else .pending;
+}
+
+/// Stop issuing work for a polled request. Consume any issued operations
+/// yourself, then poll until the cancellation or first failure is reported.
+pub fn cancel(self: *Download, req: *Request) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    req.fail(error.Canceled);
+}
+
+const Mode = enum { automatic, blocking, poll };
+
+inline fn schedule(self: *Download, req: *Request, comptime mode: Mode) !?Operation {
     if (req.pending == null) return null;
     try self.mutex.lock(self.io);
     defer self.mutex.unlock(self.io);
+    return self.issue(req, mode);
+}
+
+fn issue(self: *Download, req: *Request, comptime mode: Mode) !?Operation {
     while (req.pending) |span| {
         const start = span.bounds.start;
         var last = span.bounds.end;
+        if (self.in_flight == 0 and last - start < self.max_bytes)
+            return self.claim(req, &self.slots[0], span);
         var free: ?*Slot = null;
         var overlap: ?*Slot = null;
         var multiple = false;
@@ -329,19 +421,26 @@ fn schedule(self: *Download, req: *Request, comptime dispatch: bool) !?Operation
                     if (b.end < start or b.start > last or !hashing.eql(slot.span.id(), span.id())) continue;
                     if (overlap != null) multiple = true;
                     if (overlap == null or b.start < overlap.?.span.bounds.start) overlap = slot;
-                    if (b.start <= start and (!dispatch or b.end >= last or multiple)) break;
+                    if (b.start <= start and (mode == .blocking or b.end >= last or multiple)) break;
                 },
             }
         }
         if (overlap) |slot| {
             const b = slot.span.bounds;
             if (b.start <= start or b.end >= last or req.tail == null) {
-                const shared = span.slice(@max(b.start, start), @min(b.end, last));
-                const extra = if (dispatch and !multiple and free != null)
-                    self.edge(req, free.?, shared.bounds)
+                const extra = if (mode != .blocking and !multiple and free != null)
+                    self.edge(req, free.?, b)
                 else
                     null;
-                if (try slot.join(self, shared, extra)) req.remove(shared.bounds);
+                if (mode == .poll or slot.owner != null) {
+                    req.waiting = slot;
+                    slot.waiters.prepend(&req.node);
+                    if (mode == .poll) return extra;
+                    try self.wait(req, null, extra);
+                } else {
+                    slot.readers += 1;
+                    try self.wait(req, slot, extra);
+                }
                 continue;
             }
             last = b.start - 1;
@@ -349,6 +448,7 @@ fn schedule(self: *Download, req: *Request, comptime dispatch: bool) !?Operation
         last = @min(last, start +| (self.max_bytes - 1));
         const len = last - start + 1;
         if (free == null or len > self.max_bytes - self.in_flight) {
+            if (mode == .poll) return null;
             try self.capacity.wait(self.io, &self.mutex);
             continue;
         }
@@ -371,7 +471,7 @@ fn edge(self: *Download, req: *Request, slot: *Slot, shared: ByteRange) ?Operati
     return self.claim(req, slot, gap);
 }
 
-fn claim(self: *Download, req: *Request, slot: *Slot, span: Span) Operation {
+inline fn claim(self: *Download, req: *Request, slot: *Slot, span: Span) Operation {
     slot.span = span;
     slot.output = .init(span);
     slot.state = .reading;

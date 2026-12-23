@@ -1227,7 +1227,7 @@ fn waitForReaders(session: *xet.Download, n: usize) !void {
     for (0..5000) |_| {
         session.mutex.lockUncancelable(session.io);
         var count: usize = 0;
-        for (session.slots) |*slot| count += slot.readers;
+        for (session.slots) |*slot| count += slot.readers + slot.waiters.len();
         session.mutex.unlock(session.io);
         if (count == n) return;
         try std.Io.sleep(session.io, .fromMilliseconds(1), .awake);
@@ -1392,9 +1392,9 @@ test "download session isolates canceled readers and retries canceled producers"
     const id = xet.hash.zero;
     var buf: [16]u8 = undefined;
     const ranges = [_]xet.Download.Range{.{ .id = id, .start = 0, .dest = &buf }};
-    for (0..4) |i| {
+    for ([_]bool{ false, true }) |polling| for (0..4) |i| {
         var req = try xet.Download.Request.init(&ranges);
-        var op = (try d.next(&req)).?;
+        var op = if (polling) (try d.poll(&req)).ready else (try d.next(&req)).?;
         var dest: [8]u8 = @splat(88);
         var task = try io.concurrent(xet.Download.read, .{ &d, id, 4, &dest });
         defer task.cancel(io) catch {};
@@ -1421,8 +1421,8 @@ test "download session isolates canceled readers and retries canceled producers"
             },
         }
         try std.testing.expectEqualSlices(u8, &@as([8]u8, @splat(88)), &dest);
-    }
-    try std.testing.expectEqual(2, memory.calls.load(.monotonic));
+    };
+    try std.testing.expectEqual(4, memory.calls.load(.monotonic));
 }
 
 test "download session enforces limits across concurrent batches and isolates file IDs" {
@@ -2106,4 +2106,141 @@ test "local files and an unpublished base share a plan and roll back stale reads
     }
     try server.finish();
     try t.expectEqual(16, server.exchanges.items.len);
+}
+
+test "poll shares a scattered read and issues only the missing edge without workers" {
+    const t = std.testing;
+    var memory: MemorySource = .{};
+    var d = try xet.Download.init(t.allocator, .failing, memory.source(), .{ .max_requests = 2, .max_bytes = 12 });
+    defer d.deinit();
+    const id = xet.hash.zero;
+    var src: [8]u8 = undefined;
+    var dest: [10]u8 = undefined;
+    var a = try xet.Download.Request.init(&.{.{ .id = id, .start = 4, .dest = &src }});
+    var b = try xet.Download.Request.init(&.{
+        .{ .id = id, .start = 8, .dest = dest[0..5] },
+        .{ .id = id, .start = 11, .dest = dest[5..] },
+    });
+    {
+        try t.expect(d.mutex.tryLock());
+        defer d.mutex.unlock(d.io);
+        try t.expect(try d.poll(&a) == .pending);
+    }
+    var first = (try d.poll(&a)).ready;
+    var edge = (try d.poll(&b)).ready;
+    try t.expectEqual(12, edge.range.start);
+    try t.expectEqual(15, edge.range.end);
+    try t.expect(try d.poll(&a) == .pending);
+    try t.expect(try d.poll(&b) == .pending);
+    try t.expectEqual(0, memory.calls.load(.monotonic));
+    try edge.run();
+    try t.expect(try d.poll(&b) == .pending);
+    try first.writer.writeAll(&.{ 4, 5, 6, 7, 8, 9, 10, 11 });
+    try first.complete();
+    try t.expect(try d.poll(&a) == .done);
+    try t.expect(try d.poll(&b) == .done);
+    try t.expectEqualSlices(u8, &.{ 8, 9, 10, 11, 12, 11, 12, 13, 14, 15 }, &dest);
+}
+
+test "poll respects shared capacity and cancellation" {
+    const t = std.testing;
+    var memory: MemorySource = .{};
+    var d = try xet.Download.init(t.allocator, .failing, memory.source(), .{ .max_requests = 2, .max_bytes = 4 });
+    defer d.deinit();
+    var small: [2]u8 = undefined;
+    var buf: [9]u8 = undefined;
+    const id = xet.hash.zero;
+    for (0..3) |case| {
+        var a = try xet.Download.Request.init(&.{.{ .id = id, .start = 16, .dest = &small }});
+        var b = try xet.Download.Request.init(&.{.{ .id = id, .start = 0, .dest = &buf }});
+        var held = (try d.poll(&a)).ready;
+        try t.expect(try d.poll(&b) == .pending);
+        try held.run();
+        var op = (try d.poll(&b)).ready;
+        try t.expectEqual(3, op.range.end);
+        if (case == 0) {
+            d.cancel(&b);
+            try t.expect(try d.poll(&b) == .pending);
+            op.cancel();
+            try t.expectError(error.Canceled, d.poll(&b));
+        } else if (case == 1) {
+            op.fail(error.Injected);
+            try t.expectError(error.Injected, d.poll(&b));
+        } else {
+            try op.run();
+            while (true) switch (try d.poll(&b)) {
+                .ready => |issued| {
+                    var more = issued;
+                    try more.run();
+                },
+                .pending => return error.TestUnexpectedResult,
+                .done => break,
+            };
+            try t.expectEqualSlices(u8, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, &buf);
+        }
+        try t.expectEqual(0, d.in_flight);
+    }
+}
+
+test "poll detaches canceled followers, retries a canceled source and rejects short reads" {
+    const t = std.testing;
+    var memory: MemorySource = .{};
+    var d = try xet.Download.init(t.allocator, .failing, memory.source(), .{ .max_requests = 1 });
+    defer d.deinit();
+    const top = std.math.maxInt(u64);
+    for (0..3) |case| {
+        var data: [3][2]u8 = @splat(@splat(1));
+        var ranges: [3]xet.Download.Range = undefined;
+        var requests: [3]xet.Download.Request = undefined;
+        for (&ranges, &requests, &data) |*range, *req, *buf| {
+            range.* = .{ .id = xet.hash.zero, .start = top - 1, .dest = buf };
+            req.* = try .init(range[0..1]);
+        }
+        var leader = (try d.poll(&requests[0])).ready;
+        for (requests[1..]) |*req| try t.expect(try d.poll(req) == .pending);
+        d.cancel(&requests[1]);
+        try t.expectError(error.Canceled, d.poll(&requests[1]));
+        if (case == 0) {
+            leader.cancel();
+            try t.expectError(error.Canceled, d.poll(&requests[0]));
+            var retry = (try d.poll(&requests[2])).ready;
+            try retry.run();
+        } else if (case == 1) {
+            try leader.writer.writeByte(0);
+            try t.expectError(error.SizeMismatch, leader.complete());
+            try t.expectError(error.SizeMismatch, d.poll(&requests[0]));
+            try t.expectError(error.SizeMismatch, d.poll(&requests[2]));
+            try t.expectEqualSlices(u8, &.{ 1, 1 }, &data[2]);
+            continue;
+        } else {
+            try leader.run();
+            try t.expect(try d.poll(&requests[0]) == .done);
+        }
+        try t.expect(try d.poll(&requests[2]) == .done);
+        try t.expectEqualSlices(u8, &.{ 1, 1 }, &data[1]);
+        try t.expectEqualSlices(u8, &.{ 254, 255 }, &data[2]);
+    }
+}
+
+test "poll drains both edges before releasing a failed request" {
+    const t = std.testing;
+    var memory: MemorySource = .{};
+    var d = try xet.Download.init(t.allocator, .failing, memory.source(), .{ .max_requests = 3, .max_bytes = 12 });
+    defer d.deinit();
+    const id = xet.hash.zero;
+    var middle: [4]u8 = undefined;
+    var dest: [12]u8 = undefined;
+    var a = try xet.Download.Request.init(&.{.{ .id = id, .start = 4, .dest = &middle }});
+    var b = try xet.Download.Request.init(&.{.{ .id = id, .start = 0, .dest = &dest }});
+    var op = (try d.poll(&a)).ready;
+    var left = (try d.poll(&b)).ready;
+    try op.run();
+    var right = (try d.poll(&b)).ready;
+    try t.expectEqual(0, left.range.start);
+    try t.expectEqual(8, right.range.start);
+    right.fail(error.Injected);
+    try t.expect(try d.poll(&b) == .pending);
+    left.cancel();
+    try t.expectError(error.Injected, d.poll(&b));
+    try t.expect(try d.poll(&a) == .done);
 }
