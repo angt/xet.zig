@@ -50,13 +50,30 @@ pub const Client = struct {
     /// base IDs remain usable with every policy.
     pub const Probes = struct {
         /// How often to try the first chunk, independent of sampling.
-        first: enum { per_file, per_session, adaptive, never } = .per_file,
+        first: enum { auto, per_file, per_session, adaptive, never } = .auto,
+        /// Auto backs off below this file size. Streams of unknown size probe per file.
+        per_file_min: u64 = 256 << 10,
         /// Also look up chunks eligible for the global index.
         sample: bool = true,
         /// Multiply the adaptive interval after each miss. Zero or one keeps it constant.
         backoff: u16 = 16,
 
         pub const none: Probes = .{ .first = .never, .sample = false };
+
+        fn canPrefetch(p: Probes) bool {
+            return p.first == .auto or p.first == .per_file;
+        }
+
+        // Inspect only the metadata needed to decide whether to back off.
+        fn extent(p: Probes, parts: anytype) u64 {
+            if (p.first != .auto) return 0;
+            var n: u64 = 0;
+            for (parts) |part| {
+                n +|= if (@TypeOf(part) == hashing.Node) part.size else part.data.len;
+                if (n >= p.per_file_min) break;
+            }
+            return n;
+        }
     };
 
     /// Packing and scheduling are independent for each upload.
@@ -1494,7 +1511,7 @@ pub const UploadSession = struct {
     /// Change between files. Local matches take precedence.
     probes: Client.Probes,
     queue_threshold: u32,
-    /// Optional first chunk of a later file. On the first per-file miss,
+    /// Optional first chunk of a later file. On the first auto or per-file miss,
     /// its shard may identify the unchanged suffix of the current file.
     fallback_chunk: ?hashing.Hash = null,
     /// Shared by Xorb writes and lookups.
@@ -1570,7 +1587,7 @@ pub const UploadSession = struct {
         return global.min_wait;
     }
 
-    /// Start distinct first-chunk lookups in per-file mode. They share slots
+    /// Start distinct first-chunk lookups in auto or per-file mode. They share slots
     /// with writes. A limit of one disables prefetch.
     /// Call between files with a thread-safe client allocator. Replaces unused probes.
     /// Normal deduplication still decides whether to read each response.
@@ -1579,7 +1596,7 @@ pub const UploadSession = struct {
         const global = &self.global;
         global.cancelProbes();
         const window = self.limits.max_requests;
-        if (window == 1 or self.probes.first != .per_file) return;
+        if (window == 1 or !self.probes.canPrefetch()) return;
         try global.probes.ensureTotalCapacity(self.core.allocator, @min(window, hashes.len));
         for (hashes) |hash| {
             if (global.missed_remote.contains(hash) or self.core.index.contains(hash)) continue;
@@ -1598,24 +1615,49 @@ pub const UploadSession = struct {
     /// Initializes `file` in place. Only one file can be active. Call `file.deinit()`
     /// even if writing or finishing fails.
     pub fn beginFile(self: *UploadSession, file: *UploadFile) !void {
+        return self.begin(file, null);
+    }
+
+    fn begin(self: *UploadSession, file: *UploadFile, size: ?u64) !void {
         var opts = storage.PublisherOptions.fromPack(self.opts);
         opts.compute = self.client.compute() orelse .{ .io = self.client.http_client.io };
         opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query, .may_contain_fn = GlobalDedup.mayContain };
         self.core.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
         try self.core.begin(file, opts, self.client.stats, .{ .direct = if (self.retain_results) &self.results_list else null });
-        if (self.probes.first != .per_file) self.global.cancelProbes();
-        self.global.first_query = switch (self.probes.first) {
-            .per_file => true,
-            .per_session => self.global.first_query,
-            .adaptive => self.global.first_query or self.core.generation % self.global.probe_stride == 0,
-            .never => false,
-        };
+        const global = &self.global;
+        if (!self.probes.canPrefetch()) global.cancelProbes();
+        global.first_query = self.probeFile(size);
+    }
+
+    fn firstBackoff(self: *const UploadSession) bool {
+        const stride = self.global.probe_stride;
+        return self.probes.first == .auto and stride > 1 and stride == self.probes.backoff;
+    }
+
+    fn probeFile(self: *const UploadSession, size: ?u64) bool {
+        var stride = self.global.probe_stride;
+        switch (self.probes.first) {
+            .per_file => return true,
+            .per_session => return self.global.first_query,
+            .never => return false,
+            .adaptive => {},
+            .auto => {
+                if (size == null or size.? >= self.probes.per_file_min) return true;
+                // Space the first retry by buffered bytes. Bound the wait
+                // by the next file interval even if the Xorb fills first.
+                if (self.firstBackoff()) {
+                    if (self.core.packing.writer.rawSize() >= @as(u64, stride) * constants.min_chunk_size) return true;
+                    stride *|= stride;
+                }
+            },
+        }
+        return self.global.first_query or self.core.generation % stride == 0;
     }
 
     /// Adds a complete in-memory file without staging it in a reader.
     pub fn addBytes(self: *UploadSession, input: []const u8) !storage.PublishResult {
         var file: UploadFile = undefined;
-        try self.beginFile(&file);
+        try self.begin(&file, input.len);
         defer file.deinit();
         return uploading.finishBytes(&file, input);
     }
@@ -1625,7 +1667,7 @@ pub const UploadSession = struct {
     /// The caller may release the slices on return. An empty slice adds an empty file.
     pub fn addChunks(self: *UploadSession, chunks: []const chunker.Chunk) !storage.PublishResult {
         var file: UploadFile = undefined;
-        try self.beginFile(&file);
+        try self.begin(&file, self.probes.extent(chunks));
         defer file.deinit();
         try file.publisher.writePrepared(chunks);
         return file.finish();
@@ -1637,7 +1679,7 @@ pub const UploadSession = struct {
         if (self.opts.strategy != null or size <= constants.max_xorb_size or hashing.eql(base, hashing.zero)) return null;
         const io = self.client.http_client.io;
         var file: UploadFile = undefined;
-        try self.beginFile(&file);
+        try self.begin(&file, size);
         defer file.deinit();
         file.scratch = scratch;
         const n = constants.max_chunk_size;
@@ -1689,14 +1731,18 @@ pub const UploadSession = struct {
     pub fn addFile(self: *UploadSession, source: std.Io.File, opts: AddFileOptions) !storage.PublishResult {
         if (opts.data == .chunks) return self.addChunks(opts.data.chunks);
         const io = self.client.http_client.io;
+        var reader = std.Io.File.Reader.initSize(source, io, &.{}, opts.size);
+        const size = if (opts.data == .nodes)
+            self.probes.extent(opts.data.nodes)
+        else if (self.probes.first == .auto and self.opts.strategy == null)
+            reader.getSize() catch null
+        else
+            opts.size;
         var file: UploadFile = undefined;
-        try self.beginFile(&file);
+        try self.begin(&file, size);
         defer file.deinit();
         file.scratch = opts.scratch;
-        if (opts.data == .none) {
-            var reader = std.Io.File.Reader.initSize(source, io, &.{}, opts.size);
-            return uploading.finishFile(&file, &reader, &.{}, false);
-        }
+        if (opts.data == .none) return uploading.finishFile(&file, &reader, &.{}, false);
 
         const nodes = opts.data.nodes;
         const id = opts.base orelse hashing.zero;
@@ -1765,8 +1811,19 @@ pub const UploadSession = struct {
     fn publishBatch(self: *UploadSession, final: bool) !void {
         try self.core.checkOpen();
         if (final) self.global.cancelProbes();
+        const packing = &self.core.packing;
+        // A new prefix may have hidden a reusable shard. Try one more
+        // independent chunk while earlier files can still be remapped.
+        if (self.firstBackoff()) {
+            const nodes = packing.independentChunks();
+            const pending = nodes[@min(self.core.recheck, nodes.len)..];
+            if (pending.len > 1) {
+                const node = pending[pending.len / 2];
+                if (!self.global.missed_remote.contains(node.hash))
+                    _ = try GlobalDedup.remote(self, &.{node}, null);
+            }
+        }
         if (self.core.recheck != 0) {
-            const packing = &self.core.packing;
             const before = packing.writer.rawSize();
             packing.reuseBuffered(&self.core.index.global, self.core.recheck);
             if (self.client.stats) |s| metrics.add(&s.deduplicated, before - packing.writer.rawSize());
@@ -1814,7 +1871,9 @@ const GlobalDedup = struct {
     }
 
     fn shouldProbe(session: *const UploadSession, hash: hashing.Hash) bool {
-        return session.global.first_query or (session.probes.sample and dedup.eligible(hash));
+        const global = &session.global;
+        return global.first_query or (session.probes.sample and dedup.eligible(hash)) or
+            (session.probes.first == .auto and global.probeIndex(hash) != null);
     }
 
     fn mayContain(raw: *anyopaque, hash: hashing.Hash) bool {
@@ -1829,7 +1888,7 @@ const GlobalDedup = struct {
         const self = &session.global;
         const hash = nodes[0].hash;
         const allow_remote = shouldProbe(session, hash);
-        const fallback = if (self.first_query and session.probes.first == .per_file and
+        const fallback = if (self.first_query and session.probes.canPrefetch() and
             self.missed_remote.count() == 0) session.fallback_chunk else null;
         self.first_query = false;
         const local = &session.core.index;
@@ -1838,6 +1897,12 @@ const GlobalDedup = struct {
             if (try source.query_fn(source.context, nodes)) |match| return match;
         }
         if (!allow_remote) return null;
+        return remote(session, nodes, fallback);
+    }
+
+    fn remote(session: *UploadSession, nodes: []const hashing.Node, fallback: ?hashing.Hash) !?dedup.Run {
+        const self = &session.global;
+        const hash = nodes[0].hash;
         // Back off before I/O so failures also limit probes. A useful shard
         // restores probing for the next file the local index cannot resolve.
         self.probe_stride *|= @max(1, session.probes.backoff);
@@ -1860,10 +1925,10 @@ const GlobalDedup = struct {
                 else => false,
             };
             if (!added) return null;
-            if (session.probes.first == .adaptive)
+            if (session.probes.first == .adaptive or session.probes.first == .auto)
                 session.core.recheck = session.core.packing.writer.count();
         }
-        const found = local.find(nodes) catch |err| switch (err) {
+        const found = session.core.index.find(nodes) catch |err| switch (err) {
             error.InvalidDedupMatch => return err,
             else => null,
         };
@@ -1902,7 +1967,7 @@ const GlobalDedup = struct {
         };
     }
 
-    fn probeIndex(self: *GlobalDedup, hash: hashing.Hash) ?usize {
+    fn probeIndex(self: *const GlobalDedup, hash: hashing.Hash) ?usize {
         for (self.probes.items, 0..) |probe, i| {
             if (hashing.eql(probe.hash, hash)) return i;
         }
@@ -2798,7 +2863,7 @@ test "prefetched chunk probes honor the window and deduplicate by hash" {
     session.probes.first = .per_session;
     try session.prefetchChunks(&.{first});
     try std.testing.expectEqual(0, session.global.probes.items.len);
-    session.probes.first = .per_file;
+    session.probes.first = .auto;
     try session.prefetchChunks(&.{ local, first, first, second, later });
     try std.testing.expectEqual(2, session.global.probes.items.len);
     try std.testing.expect(session.global.probeIndex(first) != null);
@@ -2808,6 +2873,7 @@ test "prefetched chunk probes honor the window and deduplicate by hash" {
     try std.testing.expect(session.global.missed_remote.contains(second));
     try std.testing.expect(!session.global.missed_remote.contains(first));
     _ = try session.addBytes("b");
+    try std.testing.expect(session.global.missed_remote.contains(first));
     try session.prefetchChunks(&.{ first, second });
     try std.testing.expectEqual(0, session.global.probes.items.len);
     try std.testing.expectEqual(std.Io.Duration.zero, session.probeWait());

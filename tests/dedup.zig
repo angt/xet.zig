@@ -378,7 +378,7 @@ test "Client.upload gates remote misses after the first chunk" {
     try std.testing.expect(lookups <= 4);
 }
 
-test "adaptive directory probes follow remote matches across shards" {
+test "automatic probes follow remote matches across shards" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var responses = [_]support.HttpResponse{ .{}, .{}, .{ .body = support.result_json } };
@@ -399,7 +399,6 @@ test "adaptive directory probes follow remote matches across shards" {
     defer client.deinit();
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
-    session.probes.first = .adaptive;
     for ([_][]const u8{ "AAA", "AAA", "BBB", "AAA" }) |data|
         _ = try session.addBytes(data);
     try session.finish();
@@ -410,12 +409,19 @@ test "adaptive directory probes follow remote matches across shards" {
     try std.testing.expectEqual(0, reader.footer.xorb_count);
 }
 
-test "adaptive directory probes stop on cold data" {
-    try checkAdaptive(.{ .first = .adaptive }, 2);
-    try checkAdaptive(.{ .first = .adaptive, .backoff = 2 }, 6);
+test "automatic probes back off on cold data and check the buffered batch" {
+    try checkAdaptive(.{}, 2);
+    try checkAdaptive(.{ .pack = .{ .max_xorb_chunks = 1 }, .probes = .{ .backoff = 2 } }, 5);
+    try checkAdaptive(.{ .probes = .{ .per_file_min = 2 } }, 64);
+    try checkAdaptive(.{ .probes = .{ .first = .per_file } }, 64);
 }
 
-fn checkAdaptive(probes: xet.Client.Probes, expected: usize) !void {
+test "adaptive directory probes stop on cold data" {
+    try checkAdaptive(.{ .probes = .{ .first = .adaptive } }, 2);
+    try checkAdaptive(.{ .probes = .{ .first = .adaptive, .backoff = 2 } }, 6);
+}
+
+fn checkAdaptive(opts: xet.Client.UploadOptions, expected: usize) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var server = try support.Loopback.init(a, io, &.{});
@@ -423,7 +429,7 @@ fn checkAdaptive(probes: xet.Client.Probes, expected: usize) !void {
     try server.startGlobalDedup(null);
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
-    var session = try client.uploadSession(a, .{ .probes = probes });
+    var session = try client.uploadSession(a, opts);
     defer session.deinit();
     for (0..64) |i| {
         var data = [_]u8{ @intCast(i), 0 };
@@ -515,13 +521,19 @@ test "disabled probes still consult a caller index" {
     try std.testing.expectEqualStrings("/v2/shards", server.exchanges.items[0].target);
 }
 
-test "adaptive uploads reuse earlier files discovered by a later probe" {
+test "a later probe can recover buffered files before publication" {
+    try checkBuffered(.{ .first = .adaptive }, 16, 2, 15);
+    try checkBuffered(.{}, 8, 2, 3);
+    try checkBuffered(.{}, 40, 4096, 32);
+}
+
+fn checkBuffered(probes: xet.Client.Probes, comptime n: usize, comptime len: usize, hit: usize) !void {
     const a = std.testing.allocator;
-    var bytes: [16][2]u8 = undefined;
-    var chunks: [16]xet.xorb.Chunk = undefined;
+    var bytes: [n][len]u8 = undefined;
+    var chunks: [n]xet.xorb.Chunk = undefined;
     for (&bytes, &chunks, 0..) |*data, *chunk, i| {
-        data.* = .{ @intCast(i), 0 };
-        while (xet.dedup.eligible(xet.hash.data(data))) data[1] += 1;
+        @memset(data, @intCast(i));
+        while (xet.dedup.eligible(xet.hash.data(data))) data[1] +%= 1;
         chunk.* = .{ .data = data, .hash = xet.hash.data(data) };
     }
     var obj = try xet.xorb.serialize(a, &chunks, .none);
@@ -543,17 +555,57 @@ test "adaptive uploads reuse earlier files discovered by a later probe" {
     client.stats = &stats;
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
-    session.probes.first = .adaptive;
+    session.probes = probes;
     _ = try session.addBytes("AAA");
     for (chunks) |chunk| _ = try session.addBytes(chunk.data);
     try session.finish();
-    try std.testing.expectEqual(35, stats.snapshot().logical);
-    try std.testing.expectEqual(32, stats.snapshot().deduplicated);
+    try std.testing.expectEqual(3 + len * n, stats.snapshot().logical);
+    try std.testing.expectEqual(len * n, stats.snapshot().deduplicated);
     try server.finish();
     try std.testing.expectEqual(4, server.exchanges.items.len);
-    try std.testing.expect(std.mem.endsWith(u8, server.exchanges.items[1].target, &xet.hash.toHex(chunks[15].hash)));
+    try std.testing.expect(std.mem.endsWith(u8, server.exchanges.items[1].target, &xet.hash.toHex(chunks[hit].hash)));
     try support.checkXorbBody(server.exchanges.items[2].body);
     const reader = try xet.shard.Reader.init(server.exchanges.items[3].body);
-    try std.testing.expectEqual(17, reader.footer.file_count);
+    try std.testing.expectEqual(1 + n, reader.footer.file_count);
     try std.testing.expectEqual(1, reader.footer.chunk_count);
+}
+
+test "auto uses file extents and leaves unknown streams and explicit probes alone" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try xet.Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{ .probes = .{ .per_file_min = 3, .sample = false } });
+    defer session.deinit();
+    _ = try session.addBytes("a");
+    _ = try session.addBytes("bb");
+    _ = try session.addChunks(&.{.{ .data = "ccc", .hash = xet.hash.data("ccc") }});
+    _ = try session.addChunks(&.{.{ .data = "dd", .hash = xet.hash.data("dd") }});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    try file.writeStreamingAll(io, "eee");
+    _ = try session.addFile(file, .{});
+    _ = try session.addFile(file, .{ .size = 2 });
+    const nodes = [_]xet.hash.Node{.{ .hash = xet.hash.data("e"), .size = 1 }};
+    _ = try session.addFile(file, .{ .data = .{ .nodes = &nodes } });
+    var reader = std.Io.Reader.fixed("f");
+    _ = try session.addReader(&reader);
+    session.probes.first = .per_file;
+    _ = try session.addBytes("g");
+    try session.finish();
+    try server.finish();
+    const expected = [_][]const u8{ "a", "ccc", "eee", "f", "g" };
+    var n: usize = 0;
+    for (server.exchanges.items) |req| {
+        if (!std.mem.startsWith(u8, req.target, "/v1/chunks/")) continue;
+        try std.testing.expect(n < expected.len);
+        try std.testing.expect(std.mem.endsWith(u8, req.target, &xet.hash.toHex(xet.hash.data(expected[n]))));
+        n += 1;
+    }
+    try std.testing.expectEqual(expected.len, n);
 }

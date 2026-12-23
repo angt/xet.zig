@@ -892,17 +892,24 @@ pub const Packing = struct {
         return result;
     }
 
+    /// One independent chunk per pending reference, in packing order.
+    pub fn independentChunks(self: *const Packing) []const hashing.Node {
+        const waiting = self.batch.waiting.items;
+        if (waiting.len == 0 or waiting.len != self.writer.count()) return &.{};
+        for (waiting, 0..) |seg, i| {
+            if (seg.chunk_index_start != i or seg.chunk_index_end != i + 1) return &.{};
+        }
+        return self.writer.serializer.chunks.items(.node);
+    }
+
     /// A later probe can cover earlier files. Recheck independent chunks before
     /// sealing, leaving shared or multi-chunk segments untouched.
     pub fn reuseBuffered(self: *Packing, index: *const dedup.ShardIndex, limit: u32) void {
         std.debug.assert(!self.writer.claimed);
+        if (self.independentChunks().len == 0) return;
         const buf = &self.writer.serializer;
         const waiting = self.batch.waiting.items;
         var chunks = buf.chunks.slice();
-        if (waiting.len == 0 or waiting.len != chunks.len) return;
-        for (waiting, 0..) |seg, i| {
-            if (seg.chunk_index_start != i or seg.chunk_index_end != i + 1) return;
-        }
         var count: u32 = 0;
         var start: u32 = 0;
         var packed_end: u32 = 0;

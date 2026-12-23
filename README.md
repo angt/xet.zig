@@ -161,8 +161,8 @@ scalar chunking. Set `final` only at EOF. Free the descriptors with
 ## Upload a directory
 
 Use one session to share Xorbs and deduplication metadata across files.
-Feed it from one producer. For a new snapshot, `.per_session` reduces
-first-chunk lookups to one per session. The default is `.per_file`.
+Feed it from one producer. By default Xet backs off first-chunk lookups
+for small files after a miss and resumes them on a hit.
 
 When readers usually request files in path order, feed them to the
 session in that order. Small files share the open Xorb until it reaches
@@ -170,9 +170,7 @@ a packing limit or the session flushes. Keeping neighbors together lets
 a batch read them from one response.
 
 ```zig
-var session = try client.uploadSession(gpa, .{
-    .probes = .{ .first = .per_session },
-});
+var session = try client.uploadSession(gpa, .{});
 defer session.deinit();
 
 for (files) |file| _ = try session.addFile(file, .{});
@@ -254,10 +252,20 @@ A failed upload can surface on a subsequent write, at `flushBatch` or at
 Set `.probes` on either upload call or change `session.probes` between
 files.
 
-- `first` accepts `.per_file`, `.per_session`, `.adaptive` or `.never`.
-  Adaptive probes multiply the interval by `backoff` (default 16) on
-  misses and reset it on a hit. Only `.per_file` enables first-chunk
-  prefetch and the optional fallback chunk.
+- `first` defaults to `.auto`. For `addFile`, `addBytes` and
+  `addChunks`, files smaller than `per_file_min` (256 KiB) use adaptive
+  probing. Files at or above the threshold and streams of unknown size
+  probe per file. After the first miss, the default checks again once
+  the open Xorb holds 128 KiB or at the next 256-file interval. If a
+  batch of independent one-chunk files ends sooner, Xet can check a
+  middle chunk before publishing. A hit can recover earlier buffered
+  files. If all sampled chunks are new, Xet can resend unchanged data.
+
+- Set `first` to `.per_file` to favor discovery, `.per_session` to try
+  once, `.adaptive` to back off for every size or `.never` to skip
+  first-chunk probes. Adaptive probes multiply the interval by `backoff`
+  (default 16) on misses and reset it on a hit. Both `.auto` and
+  `.per_file` support prefetch and the optional fallback chunk.
 
 - `sample` independently enables lookups for eligible chunks by default.
 
