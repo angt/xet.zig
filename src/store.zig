@@ -601,12 +601,16 @@ pub fn wireShardSize(bytes: []const u8) !usize {
 }
 
 fn putShard(destination: Store, bytes: []const u8, raw_size: u64) !void {
-    return destination.put(.{
+    return destination.put(shardObject(bytes, raw_size));
+}
+
+fn shardObject(bytes: []const u8, raw_size: u64) Object {
+    return .{
         .kind = .shard,
         .hash = hashing.data(bytes),
         .data = bytes,
         .raw_size = raw_size,
-    });
+    };
 }
 
 /// File metadata computed during packing. Publication may still be pending.
@@ -722,87 +726,105 @@ pub const BatchPublisher = struct {
 
     /// Publishes the batch with borrowed Xorb metadata once all segments are resolved.
     pub fn finish(self: *BatchPublisher, xorbs: []const shard.Xorb) !void {
+        var it = try self.shards(xorbs);
+        defer it.deinit(self.allocator);
+        try it.write(self.allocator, self.destination);
+    }
+
+    /// Borrow the batch and Xorbs until the last shard is encoded.
+    pub fn shards(self: *BatchPublisher, xorbs: []const shard.Xorb) !Shards {
         if (self.finished) return error.AlreadyFinished;
         if (self.waiting.items.len != 0) return error.XorbLeftOpen;
         self.finished = true;
 
+        var it: Shards = .{};
+        errdefer it.deinit(self.allocator);
         const plans = self.plans.keys();
-        if (plans.len == 0) return;
-        const objects = try self.allocator.alloc(*const shard.Xorb, xorbs.len);
-        defer self.allocator.free(objects);
-        for (objects, xorbs) |*ptr, *object| ptr.* = object;
+        if (plans.len == 0) return it;
+        it.objects = try self.allocator.alloc(*const shard.Xorb, xorbs.len);
+        for (it.objects, xorbs) |*ptr, *object| ptr.* = object;
 
-        // A single record is already in shard order.
         if (plans.len == 1) {
-            const plan = &plans[0];
-            return publishRecords(self.allocator, self.destination, (&plan.file)[0..1], objects, plan.size, max_shard_size);
+            it.files = (&plans[0].file)[0..1];
+            it.raw_size = plans[0].size;
+        } else {
+            it.files = try self.allocator.alloc(shard.File, plans.len);
+            for (it.files, plans) |*file, plan| {
+                file.* = plan.file;
+                it.raw_size = std.math.add(u64, it.raw_size, plan.size) catch return error.FileTooLarge;
+            }
         }
-        const files = try self.allocator.alloc(shard.File, plans.len);
-        defer self.allocator.free(files);
-        var raw_size: u64 = 0;
-        for (files, plans) |*file, plan| {
-            file.* = plan.file;
-            raw_size = std.math.add(u64, raw_size, plan.size) catch return error.FileTooLarge;
-        }
-        try publishRecords(self.allocator, self.destination, files, objects, raw_size, max_shard_size);
+        try it.prepare(max_shard_size);
+        return it;
     }
 };
 
-fn publishRecords(
-    allocator: std.mem.Allocator,
-    destination: Store,
-    files: []shard.File,
-    new_xorbs: []*const shard.Xorb,
-    raw_size: u64,
-    limit: usize,
-) !void {
-    if (limit < empty_shard_size) return error.ShardTooLarge;
-    const capacity = (limit - empty_shard_size) / shard.entry_size;
-    const xorbs = try shard.prepareRecords(files, new_xorbs);
-    var total: usize = 0;
-    inline for (.{ xorbs, files }) |records| {
-        for (records) |record| {
-            const count = record.entryCount();
-            if (count > capacity) return error.ShardTooLarge;
-            total +|= count;
+/// Validate the entire batch before emitting anything. A split batch publishes
+/// all Xorb records before file records. Only one encoded shard is needed.
+pub const Shards = struct {
+    files: []shard.File = &.{},
+    objects: []*const shard.Xorb = &.{},
+    raw_size: u64 = 0,
+    remaining_files: []const shard.File = &.{},
+    remaining_xorbs: []const *const shard.Xorb = &.{},
+    split: ?usize = null,
+
+    pub fn deinit(it: *Shards, a: std.mem.Allocator) void {
+        if (it.files.len > 1) a.free(it.files);
+        a.free(it.objects);
+        it.* = undefined;
+    }
+
+    fn prepare(it: *Shards, limit: usize) !void {
+        if (limit < empty_shard_size) return error.ShardTooLarge;
+        const capacity = (limit - empty_shard_size) / shard.entry_size;
+        it.remaining_xorbs = try shard.prepareRecords(it.files, it.objects);
+        it.remaining_files = it.files;
+        var total: usize = 0;
+        inline for (.{ it.remaining_xorbs, it.remaining_files }) |records| {
+            for (records) |record| {
+                const count = record.entryCount();
+                if (count > capacity) return error.ShardTooLarge;
+                total +|= count;
+            }
+        }
+        if (total > capacity) it.split = capacity;
+    }
+
+    fn prefix(records: anytype, capacity: usize) @TypeOf(records) {
+        var room = capacity;
+        for (records, 0..) |record, i| {
+            const size = record.entryCount();
+            if (size > room) return records[0..i];
+            room -= size;
+        }
+        return records;
+    }
+
+    /// The caller owns the returned bytes.
+    pub fn next(it: *Shards, a: std.mem.Allocator) !?Object {
+        var files = it.remaining_files;
+        var xorbs = it.remaining_xorbs;
+        if (files.len == 0 and xorbs.len == 0) return null;
+        if (it.split) |capacity| {
+            if (xorbs.len != 0) {
+                xorbs = prefix(xorbs, capacity);
+                files = &.{};
+            } else files = prefix(files, capacity);
+        }
+        const bytes = try shard.serializePrepared(a, files, xorbs);
+        it.remaining_files = it.remaining_files[files.len..];
+        it.remaining_xorbs = it.remaining_xorbs[xorbs.len..];
+        return shardObject(bytes, if (it.split == null) it.raw_size else if (files.len == 0) 0 else shard.materializedSize(bytes));
+    }
+
+    fn write(it: *Shards, a: std.mem.Allocator, destination: Store) !void {
+        while (try it.next(a)) |item| {
+            defer a.free(item.data);
+            try destination.put(item);
         }
     }
-    if (total <= capacity) return putRecords(allocator, destination, files, xorbs, raw_size);
-
-    inline for (.{ xorbs, files }) |records| {
-        const is_file = std.meta.Child(@TypeOf(records)) == shard.File;
-        var remaining = records;
-        while (remaining.len != 0) {
-            var room = capacity;
-            var count: usize = 0;
-            for (remaining) |record| {
-                const size = record.entryCount();
-                if (size > room) break;
-                room -= size;
-                count += 1;
-            }
-            const group = remaining[0..count];
-            if (is_file) {
-                try putRecords(allocator, destination, group, &.{}, null);
-            } else {
-                try putRecords(allocator, destination, &.{}, group, 0);
-            }
-            remaining = remaining[count..];
-        }
-    }
-}
-
-fn putRecords(
-    allocator: std.mem.Allocator,
-    destination: Store,
-    files: []const shard.File,
-    xorbs: []const *const shard.Xorb,
-    raw_size: ?u64,
-) !void {
-    const bytes = try shard.serializePrepared(allocator, files, xorbs);
-    defer allocator.free(bytes);
-    try putShard(destination, bytes, raw_size orelse shard.materializedSize(bytes));
-}
+};
 
 /// Shares one open Xorb across files. Keep this value at a stable address from `begin`
 /// or `beginInto` until the last file handle has been released.
@@ -2517,21 +2539,20 @@ test "record-based splitting matches serialized shards and preflights the last r
     try publishShardLimited(a, bytes, 2, expected.store(), limit);
     var actual = MemoryStore{ .allocator = a };
     defer actual.deinit();
-    try publishRecords(a, actual.store(), &files, &objects, 2, limit);
+    var it: Shards = .{ .files = &files, .objects = &objects, .raw_size = 2 };
+    try it.prepare(limit);
+    try it.write(a, actual.store());
     try std.testing.expectEqual(@as(usize, 4), actual.objects.items.len);
     for (expected.objects.items, actual.objects.items, 0..) |left, right, i| {
         try std.testing.expectEqual(@as(u64, @intFromBool(i >= 2)), left.raw_size);
         try std.testing.expectEqualSlices(u8, left.data, right.data);
         try std.testing.expectEqual(left.raw_size, right.raw_size);
     }
-    var failed = MemoryStore{ .allocator = a };
-    defer failed.deinit();
     files[1].sha256 = h;
-    try std.testing.expectError(error.ShardTooLarge, publishRecords(a, failed.store(), &files, &objects, 2, limit));
+    try std.testing.expectError(error.ShardTooLarge, it.prepare(limit));
     files[1].sha256 = null;
     files[1].verification = &.{ h, h };
-    try std.testing.expectError(error.InvalidCounts, publishRecords(a, failed.store(), &files, &objects, 2, limit));
-    try std.testing.expectEqual(@as(usize, 0), failed.puts);
+    try std.testing.expectError(error.InvalidCounts, it.prepare(limit));
 }
 
 test "a batch cannot resolve two independent writers' outstanding file terms" {

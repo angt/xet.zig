@@ -99,6 +99,7 @@ test "concurrent upload bounds Xorbs and publishes after the writes" {
     try std.testing.expect(sink.objects.load(.acquire) >= 6);
     try std.testing.expectEqual(0, upload.pending());
     try std.testing.expect(upload.next() == null);
+    try std.testing.expectError(error.ConcurrentUpload, upload.poll());
     try std.testing.expectEqual(0, sink.shards);
     try upload.flushBatch();
     try std.testing.expectEqual(1, sink.shards);
@@ -2752,4 +2753,90 @@ test "manifest runs share chunk metadata between scheduled upload and download" 
     try second.finish();
     try std.testing.expectEqual(original.file_hash, repeated.file_hash);
     try std.testing.expectEqual(count, objects.count(.xorb));
+}
+
+test "poll drains manual writes out of order before yielding the shard" {
+    const t = std.testing;
+    var store = support.MemoryStore{ .allocator = t.allocator };
+    defer store.deinit();
+    var upload = xet.Upload.init(t.allocator, store.store(), .{});
+    defer upload.deinit();
+
+    try t.expect(try upload.poll() == .pending);
+    const opts: xet.Upload.FileOptions = .{ .max_xorb_chunks = 1 };
+    _ = try upload.addBytes(0, "a", opts);
+    var a = upload.next().?;
+    _ = try upload.addBytes(1, "b", opts);
+    try upload.close();
+    var b = (try upload.poll()).ready;
+    try t.expect(try upload.poll() == .pending);
+    try b.run();
+    try t.expect(try upload.poll() == .pending);
+    try store.store().put(a.work.store);
+    a.complete();
+    var metadata = (try upload.poll()).ready;
+    try t.expect(metadata.work.store.kind == .shard);
+    try t.expectEqual(0, store.count(.shard));
+    try t.expect(try upload.poll() == .pending);
+    const reader = try xet.shard.Reader.init(metadata.work.store.data);
+    try t.expectEqual(2, reader.footer.file_count);
+    try t.expectEqual(2, reader.footer.xorb_count);
+    try metadata.run();
+    try t.expect(try upload.poll() == .done);
+    try t.expect(try upload.poll() == .done);
+    try t.expectEqual(1, store.count(.shard));
+}
+
+test "poll preserves the first upload failure until all operations are released" {
+    const t = std.testing;
+    var store = support.MemoryStore{ .allocator = t.allocator };
+    defer store.deinit();
+    for (0..3) |case| {
+        var upload = xet.Upload.init(t.allocator, store.store(), .{});
+        defer upload.deinit();
+        const opts: xet.Upload.FileOptions = .{ .max_xorb_chunks = 1 };
+        _ = try upload.addBytes(0, "a", opts);
+        _ = try upload.addBytes(1, "b", opts);
+        try upload.close();
+        var a = (try upload.poll()).ready;
+        var b = (try upload.poll()).ready;
+        if (case == 0) {
+            b.fail(error.Injected);
+            try t.expect(try upload.poll() == .pending);
+            a.cancel();
+            try t.expectError(error.Injected, upload.poll());
+            try t.expectError(error.Injected, upload.finish());
+        } else {
+            try a.run();
+            try b.run();
+            var metadata = (try upload.poll()).ready;
+            if (case == 1) {
+                metadata.cancel();
+                try t.expectError(error.Canceled, upload.poll());
+            } else {
+                store.fail_on_put = store.puts;
+                try t.expectError(error.InjectedStoreFailure, metadata.run());
+                try t.expectError(error.InjectedStoreFailure, upload.poll());
+            }
+        }
+        try t.expectEqual(0, store.count(.shard));
+    }
+}
+
+test "poll distinguishes an empty batch from failed synchronous publication" {
+    const t = std.testing;
+    var store = support.MemoryStore{ .allocator = t.allocator, .fail_on_put = 0 };
+    defer store.deinit();
+    var empty = xet.Upload.init(t.allocator, store.store(), .{});
+    defer empty.deinit();
+    try empty.close();
+    try t.expect(try empty.poll() == .done);
+
+    var upload = xet.Upload.init(t.allocator, store.store(), .{});
+    defer upload.deinit();
+    _ = try upload.addBytes(0, "", .{});
+    try upload.close();
+    try t.expectError(error.InjectedStoreFailure, upload.finish());
+    try t.expectError(error.AlreadyFinished, upload.poll());
+    try t.expectEqual(1, store.puts);
 }

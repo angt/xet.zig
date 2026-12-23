@@ -856,9 +856,7 @@ const result = try file.finish();
 try upload.close();
 while (upload.next()) |issued| {
     var op = issued;
-    errdefer op.deinit();
-    if (op.work == .store) try destination.put(op.work.store);
-    op.complete();
+    try op.run();
 }
 try upload.finish();
 return result.file_hash;
@@ -870,13 +868,25 @@ insertion or deletion, wait for the chunker to resynchronize before
 reusing a suffix. Direct reuse computes the Xet ID and segment checks
 but omits the optional SHA-256.
 
-One producer owns planning and `next`. For large inputs, drain `next`
-during ingestion as well as after `close` to bound queued memory. Keep
-each operation alive until its write completes. Call `complete` on
-success or `deinit` to abandon it and prevent publication. Reference
-operations need no write. Set `.report_references = false` to skip them.
-With manual dispatch, drain and retry if `flushBatch` returns
-`error.PendingOperations`.
+One producer owns planning and dispatch. Drain work during ingestion as
+well as after `close` to bound queued memory. With `next`, `finish`
+publishes the shards synchronously. Drain and retry if `flushBatch`
+returns `error.PendingOperations`.
+
+To schedule **all** writes yourself, use `upload.poll()` on a session
+created with `Upload.init`. It returns the same three states as
+`Download.poll`. Before `close`, an empty queue means `.pending`. After
+`close` and successful completion of all data operations, it encodes and
+yields one shard at a time. Polling can allocate and encode metadata but
+never calls the store. Stop at `.done` without calling `finish`.
+
+Use `try op.run()` or write `op.work.store` yourself and call
+`op.complete()`. A `.reference` needs only completion. Set
+`.report_references = false` to skip it. The payload is borrowed until
+completion. On failure or cancellation, stop using it and call
+`op.fail(err)` or `op.cancel()`. Finish or cancel every issued operation
+before releasing the session. Polling reports the first error after
+those operations drain. Writes already stored are not rolled back.
 
 ## Restore from a shard
 

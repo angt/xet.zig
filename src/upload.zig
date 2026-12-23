@@ -46,8 +46,7 @@ const Work = union(enum) {
 };
 
 /// An issued storage write or reference to existing chunks. Keep the session alive
-/// until the operation is consumed. Call `complete` on success or `deinit` to abandon
-/// it. Abandoning an operation prevents publication.
+/// until the operation is consumed. A failure prevents subsequent publication.
 pub const Operation = struct {
     /// A `store` payload must be written before completion. A `reference` only reports
     /// an existing run. Both borrow their data until the operation is consumed.
@@ -55,20 +54,41 @@ pub const Operation = struct {
     /// Session the operation belongs to
     session: *Session,
 
-    /// Reports success and frees the payload
+    /// Write to the session destination. References need no write.
+    /// Consumes the operation even on error.
+    pub fn run(self: *Operation) !void {
+        if (self.work == .store) {
+            self.session.core.packing.batch.destination.put(self.work.store) catch |err| {
+                self.fail(err);
+                return err;
+            };
+        }
+        self.complete();
+    }
+
+    /// Report a successful write and release the payload.
     pub fn complete(self: *Operation) void {
-        self.release(false);
-    }
-
-    /// Frees the payload and prevents this session from publishing.
-    pub fn deinit(self: *Operation) void {
-        self.release(true);
-    }
-
-    fn release(self: *Operation, failed: bool) void {
-        self.work.deinit(self.session.core.allocator);
-        self.session.completeOperation(failed);
+        const session = self.session;
+        self.work.deinit(session.core.allocator);
         self.* = undefined;
+        const previous = session.in_flight.fetchSub(1, .acq_rel);
+        std.debug.assert(previous != 0);
+    }
+
+    /// Report the first failure and release the payload.
+    pub fn fail(self: *Operation, err: anyerror) void {
+        self.session.fail(err);
+        self.complete();
+    }
+
+    /// Cancel only after the backend has stopped using the payload.
+    pub fn cancel(self: *Operation) void {
+        self.fail(error.Canceled);
+    }
+
+    /// Abandon an operation without a specific error.
+    pub fn deinit(self: *Operation) void {
+        self.fail(error.OperationFailed);
     }
 };
 
@@ -185,7 +205,7 @@ pub const Core = struct {
     }
 };
 
-/// One producer plans files and calls `next`. Workers may complete issued operations
+/// One producer plans files and calls `next` or `poll`. Workers may complete issued operations
 /// concurrently. Keep the session at a stable address while in use.
 pub const Session = struct {
     /// One file of this session
@@ -224,8 +244,9 @@ pub const Session = struct {
     queue_head: usize = 0,
     /// Issued operations that are not completed yet
     in_flight: std.atomic.Value(usize) = .init(0),
-    /// True once a worker reports a failure
-    operation_failed: std.atomic.Value(bool) = .init(false),
+    /// First worker error, or zero while all writes have succeeded.
+    first_error: std.atomic.Value(@Int(.unsigned, @bitSizeOf(anyerror))) = .init(0),
+    shards: ?storage.Shards = null,
     /// Caller identifier for the active file
     file_id: FileId = undefined,
 
@@ -266,6 +287,7 @@ pub const Session = struct {
         const a = self.core.allocator;
         for (self.queue.items[self.queue_head..]) |node| node.work.deinit(a);
         self.queue.deinit(a);
+        if (self.shards) |*it| it.deinit(a);
         self.core.deinit();
         self.* = undefined;
     }
@@ -278,7 +300,7 @@ pub const Session = struct {
         file_id: FileId,
         opts: storage.PackOptions,
     ) !void {
-        if (self.operation_failed.load(.acquire)) return error.OperationFailed;
+        if (self.failure()) |err| return err;
         var options = storage.PublisherOptions.fromPack(opts);
         options.dedup_source = self.source();
         options.compute = self.compute;
@@ -349,16 +371,57 @@ pub const Session = struct {
         if (self.queue_head == self.queue.items.len) return null;
         const node = self.queue.items[self.queue_head];
         self.queue_head += 1;
-        _ = self.in_flight.fetchAdd(1, .acq_rel);
         self.compact();
-        return .{ .work = node.work, .session = self };
+        return self.issue(node.work);
+    }
+
+    fn issue(self: *Session, work: Work) module.Operation {
+        _ = self.in_flight.fetchAdd(1, .acq_rel);
+        return .{ .work = work, .session = self };
+    }
+
+    pub const Poll = union(enum) { ready: module.Operation, pending, done };
+
+    /// Like next, but after close also issue the shards, one at a time.
+    /// No store callback runs here. Done replaces finish. Only for manual sessions.
+    pub fn poll(self: *Session) !Poll {
+        if (self.core.writes != null) return error.ConcurrentUpload;
+        const active = self.in_flight.load(.acquire);
+        if (self.failure()) |err| return if (active == 0) err else .pending;
+        if (self.next()) |op| return .{ .ready = op };
+        if (active != 0) return .pending;
+        // A synchronous finish can be in progress or have failed.
+        if (self.core.state == .publishing and self.shards == null) return error.AlreadyFinished;
+        return self.pollShard() catch |err| {
+            self.fail(err);
+            return err;
+        };
+    }
+
+    fn pollShard(self: *Session) !Poll {
+        switch (self.core.state) {
+            .closed => {
+                if (self.core.packing.writer.lost) return error.OperationFailed;
+                self.core.state = .publishing;
+                self.shards = try self.core.packing.batch.shards(self.core.packing.writer.xorbs.items);
+            },
+            .publishing => {},
+            .published => return .done,
+            else => return .pending,
+        }
+        if (try self.shards.?.next(self.core.allocator)) |item|
+            return .{ .ready = self.issue(.{ .store = item }) };
+        self.shards.?.deinit(self.core.allocator);
+        self.shards = null;
+        self.core.state = .published;
+        return .done;
     }
 
     /// Closes input and queues the final Xorb. Drain any remaining operations.
     pub fn close(self: *Session) !void {
         if (self.core.state == .closed or self.core.state == .published) return;
         try self.core.checkOpen();
-        if (self.operation_failed.load(.acquire)) return error.OperationFailed;
+        if (self.failure()) |err| return err;
         if (self.core.packing.writer.count() != 0) {
             self.core.packing.writer.op_listener = .{ .context = self, .callback = enqueueFinal };
             try self.core.packing.seal();
@@ -379,7 +442,8 @@ pub const Session = struct {
             .publishing, .published => return error.AlreadyFinished,
             .open, .closed => {},
         }
-        if (self.operation_failed.load(.acquire) or self.core.packing.writer.lost) return error.OperationFailed;
+        if (self.core.packing.writer.lost) return error.OperationFailed;
+        if (self.failure()) |err| return err;
         if (builtin.is_test) {
             if (test_hook.finish) |hook| {
                 test_hook.finish = null;
@@ -388,7 +452,7 @@ pub const Session = struct {
         }
         if (self.pending() != 0) return error.PendingOperations;
         // The last operation can fail just before pending() reaches zero.
-        if (self.operation_failed.load(.acquire)) return error.OperationFailed;
+        if (self.failure()) |err| return err;
         if (self.core.state == .open) {
             if (self.core.writes == null) return error.InputOpen;
             try self.close();
@@ -501,10 +565,13 @@ pub const Session = struct {
         }
     }
 
-    fn completeOperation(self: *Session, failed: bool) void {
-        if (failed) self.operation_failed.store(true, .release);
-        const previous = self.in_flight.fetchSub(1, .acq_rel);
-        std.debug.assert(previous != 0);
+    fn fail(self: *Session, err: anyerror) void {
+        _ = self.first_error.cmpxchgStrong(0, @intFromError(err), .release, .monotonic);
+    }
+
+    fn failure(self: *const Session) ?anyerror {
+        const code = self.first_error.load(.acquire);
+        return if (code == 0) null else @errorFromInt(code);
     }
 };
 
