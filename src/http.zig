@@ -387,7 +387,9 @@ pub const Client = struct {
         var owned = try self.fetchPlan(id, opts.range, .download, &read);
         defer owned.deinit(self.allocator);
         defer read.deinit();
-        const hit = try cache.borrowPrepared(&read, self.opener(), opts.cacheOptions(self)) orelse return null;
+        var response: ResponseStream = undefined;
+        const opener_ = self.planOpener(&read.plan, &response);
+        const hit = try cache.borrowPrepared(&read, opener_, opts.cacheOptions(self)) orelse return null;
         metrics.download(self.stats, hit.len, hit.reused, hit.verified);
         return hit;
     }
@@ -582,15 +584,16 @@ pub const Client = struct {
         scratch: []u8,
     ) !u64 {
         const sink = out.writer;
+        var response: ResponseStream = undefined;
+        const opener_ = self.planOpener(&read.plan, &response);
         if (self.cache) |cache| {
             if (local == null and opts.strategy == null) {
-                if (try cache.borrowPrepared(read, self.opener(), opts.cacheOptions(self))) |hit|
+                if (try cache.borrowPrepared(read, opener_, opts.cacheOptions(self))) |hit|
                     return self.deliver(out, hit);
             }
         }
         var progress: metrics.Progress = .{ .stats = self.stats };
         errdefer progress.rollback();
-        const opener_ = if (read.plan.file_hash != null) self.opener().verified() else self.opener();
         var staged: std.Io.Writer = .fixed(scratch);
         const dest = if (scratch.len == 0) sink else &staged;
         const n = try concurrent.consumePrepared(read, self.http_client.io, opener_, dest, .{
@@ -608,6 +611,19 @@ pub const Client = struct {
         if (scratch.len != 0) try sink.writeAll(staged.buffered());
         progress.finish(n, read.plan.file_hash != null);
         return n;
+    }
+
+    // One term can open only one reader at a time. Its URL lives with the plan.
+    fn planOpener(self: *Client, plan: *const recon.Plan, response: *ResponseStream) stream.Opener {
+        const verify_file = plan.file_hash != null;
+        if (plan.terms.len != 1) return if (verify_file) self.opener().verified() else self.opener();
+        response.* = .{ .client = self, .verify_file = verify_file };
+        return .{
+            .context = response,
+            .open_fn = ResponseStream.openBorrowed,
+            .close_fn = ResponseStream.closeBorrowed,
+            .read_error_fn = readObjectError,
+        };
     }
 
     fn openObject(raw: *anyopaque, item: stream.Request) !*std.Io.Reader {
@@ -1253,7 +1269,7 @@ pub const DownloadBatch = struct {
             };
         }
         if (spare.ordered) return readFiles(client, files, spare);
-        if (!std.sort.isSorted(File, files, {}, File.less)) std.mem.sort(File, files, {}, File.less);
+        if (!std.sort.isSorted(File, files, {}, File.less)) std.sort.heap(File, files, {}, File.less);
         try readIndependent(client, files, spare);
     }
 
@@ -2161,9 +2177,9 @@ fn responsePrefix(
 
 const ResponseStream = struct {
     client: *Client,
-    url: []const u8,
-    range: ?recon.ByteRange,
     verify_file: bool,
+    url: []const u8 = undefined,
+    range: ?recon.ByteRange = undefined,
     request: std.http.Client.Request = undefined,
     body: *std.Io.Reader = undefined,
     reader: std.Io.Reader = undefined,
@@ -2177,13 +2193,21 @@ const ResponseStream = struct {
         const a = client.allocator;
         const self = try a.create(ResponseStream);
         errdefer a.destroy(self);
+        self.* = .{ .client = client, .verify_file = verify_file };
+        var owned = item;
+        owned.url = try a.dupe(u8, item.url);
+        errdefer a.free(owned.url);
+        return openBorrowed(self, owned);
+    }
+
+    fn openBorrowed(raw: *anyopaque, item: stream.Request) !*std.Io.Reader {
+        const self: *ResponseStream = @ptrCast(@alignCast(raw));
         self.* = .{
-            .client = client,
-            .url = try a.dupe(u8, item.url),
+            .client = self.client,
+            .verify_file = self.verify_file,
+            .url = item.url,
             .range = item.byte_range,
-            .verify_file = verify_file,
         };
-        errdefer a.free(self.url);
         try self.start(null);
         self.reader = .{ .vtable = &.{ .stream = read }, .buffer = &self.range_buffer, .seek = 0, .end = 0 };
         return &self.reader;
@@ -2269,9 +2293,14 @@ const ResponseStream = struct {
         return fromReader(reader).failure;
     }
 
-    fn close(reader: *std.Io.Reader) void {
+    fn closeBorrowed(_: *anyopaque, reader: *std.Io.Reader) void {
         const self = fromReader(reader);
         if (self.failure == null) self.disconnect();
+    }
+
+    fn close(reader: *std.Io.Reader) void {
+        const self = fromReader(reader);
+        closeBorrowed(self, reader);
         const a = self.client.allocator;
         a.free(self.url);
         a.destroy(self);

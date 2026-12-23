@@ -1538,7 +1538,11 @@ test "independent fills and hits lend verified bytes and release unclaimed pins 
     var object = try xet.xorb.serialize(a, &.{.{ .data = "abc", .hash = xet.hash.data("abc") }}, .none);
     defer object.deinit(a);
     const id = try xet.hash.file(a, object.nodes);
-    var replies = [_]support.HttpResponse{ .{}, .{ .body = object.bytes } };
+    var replies = [_]support.HttpResponse{
+        .{},
+        .{ .raw = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n\x00\x03\x00" },
+        .{ .status = .partial_content, .body = object.bytes },
+    };
     var server = try support.Loopback.init(a, io, &replies);
     defer server.deinit();
     const url = try server.objectUrl(a);
@@ -1576,6 +1580,8 @@ test "independent fills and hits lend verified bytes and release unclaimed pins 
     }
     try std.testing.expectEqual(0, cache.stats().entries);
     try server.finish();
+    const requests = server.exchanges.items;
+    try std.testing.expectEqualStrings(requests[1].range.?, requests[2].range.?);
 }
 
 test "mixed batches send only the missing middle file and preserve ordered writes" {
@@ -1820,8 +1826,11 @@ test "HTTP retry recovers an interrupted plan and resumes the original signed ra
     var plan_owner = try client.getPlan(xet.hash.data("file"), null);
     defer plan_owner.deinit(a);
     const op = client.opener();
-    const reader = try op.open(.{ .hash = xet.hash.zero, .url = server.origin, .byte_range = .{ .start = 3, .end = 8 } });
+    const url = try a.dupe(u8, server.origin);
+    defer a.free(url);
+    const reader = try op.open(.{ .hash = xet.hash.zero, .url = url, .byte_range = .{ .start = 3, .end = 8 } });
     defer op.close(reader);
+    @memset(url, 'x'); // The public opener owns its URL across retries.
     var bytes: [6]u8 = undefined;
     try reader.readSliceAll(&bytes);
     try std.testing.expectEqualStrings("abcdef", &bytes);
