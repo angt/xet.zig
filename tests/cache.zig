@@ -163,7 +163,12 @@ test "Xorb cache never publishes a failed verification and drops poisoned range 
     defer c.deinit();
     plan.file_hash = id;
     s.object.bytes[8] ^= 1;
-    try std.testing.expectError(error.HashMismatch, read(&c, &s, &plan, &buf));
+    var chunks: std.ArrayList(xet.hash.Node) = .empty;
+    defer chunks.deinit(a);
+    try chunks.append(a, .{ .hash = id, .size = 9 });
+    var writer: Io.Writer = .fixed(&buf);
+    try std.testing.expectError(error.HashMismatch, c.tryConsume(a, &plan, s.opener(), &writer, .{ .chunks = &chunks }));
+    try std.testing.expectEqual(1, chunks.items.len);
     try std.testing.expectEqual(0, c.stats().bytes);
     try std.testing.expect(try c.get(id, null) == null);
     try std.testing.expect(std.mem.allEqual(u8, &buf, 0));
@@ -265,6 +270,63 @@ test "Xorb cache writes verified spans across terms and only fetches the request
     out.end = 0;
     try std.testing.expect(try c.write(id, null, &out) == null);
     try std.testing.expectEqual(0, out.end);
+}
+
+test "Xorb cache fills a shared response in frame order and verifies in file order" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    const grant = try s.piece(0, 3, "all");
+    const first = try s.piece(0, 1, "first");
+    const middle = try s.piece(1, 2, "middle");
+    const last = try s.piece(2, 3, "last");
+    const bytes = "ccBBBBaaacc";
+    const plan = xet.recon.Plan{
+        .terms = &.{ last.terms[0], middle.terms[0], first.terms[0], last.terms[0] },
+        .locations = &grant.locations,
+        .file_hash = try fileId(bytes),
+    };
+    var c = try Cache.init(a, io, .{ .max_entries = 4, .max_bytes = 33 });
+    defer c.deinit();
+    var buf: [bytes.len]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    var chunks: std.ArrayList(xet.hash.Node) = .empty;
+    defer chunks.deinit(a);
+    var result = (try c.borrowPlan(a, &plan, s.opener(), .{ .window = 4, .chunks = &chunks })).?;
+    try std.testing.expectEqual(2, result.reused);
+    try std.testing.expectEqual(bytes.len, try result.write(&w));
+    try std.testing.expectEqualStrings(bytes, w.buffered());
+    try std.testing.expectEqual(1, chunks.items.len);
+    try std.testing.expectEqual(1, s.opens.load(.monotonic));
+    try std.testing.expectEqual(33, c.stats().bytes);
+    w.end = 0;
+    try std.testing.expectEqual(bytes.len, (try c.write(plan.file_hash.?, null, &w)).?);
+    try std.testing.expectEqualStrings(bytes, w.buffered());
+}
+
+test "Xorb cache copies overlapping frames and rejects an invalid shared fill" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    const grant = try s.piece(0, 3, "all");
+    const left = try s.piece(0, 2, "left");
+    const right = try s.piece(1, 3, "right");
+    const bytes = "BBBBccaaaBBBB";
+    var terms = [_]xet.recon.Term{ right.terms[0], left.terms[0] };
+    const plan = xet.recon.Plan{ .terms = &terms, .locations = &grant.locations, .file_hash = try fileId(bytes) };
+    var c = try Cache.init(a, io, .{});
+    defer c.deinit();
+    var buf: [bytes.len]u8 = undefined;
+    terms[0].unpacked_length = 3;
+    try std.testing.expectError(error.SizeMismatch, read(&c, &s, &plan, &buf));
+    try std.testing.expectEqual(0, c.stats().entries);
+    try std.testing.expect(try c.borrow(plan.file_hash.?, null) == null);
+    terms[0] = right.terms[0];
+    try read(&c, &s, &plan, &buf);
+    try std.testing.expectEqualStrings(bytes, &buf);
+    try std.testing.expectEqual(2, s.opens.load(.monotonic));
+    const last = try s.piece(2, 3, "last");
+    try read(&c, &s, &last.view(), buf[0..2]);
+    try std.testing.expectEqualStrings("cc", buf[0..2]);
+    try std.testing.expectEqual(2, s.opens.load(.monotonic));
 }
 
 test "Xorb cache lends repeated spans and shared subranges after verifying each file" {

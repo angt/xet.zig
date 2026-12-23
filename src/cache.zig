@@ -12,6 +12,7 @@ const stream = @import("stream.zig");
 const recon = @import("recon.zig");
 const concurrent = @import("concurrent.zig");
 const verify = @import("verify.zig");
+const xorb = @import("xorb.zig");
 const constants = @import("constants.zig");
 
 /// Admission limits for decoded runs. Both limits must be positive.
@@ -142,6 +143,42 @@ const Entry = struct {
     fn offset(e: *Entry, index: u32) usize {
         const n = index - e.term.range.start;
         return if (n == 0) 0 else @intCast(e.ends()[n - 1]);
+    }
+
+    fn location(e: *Entry) *const recon.Location {
+        return e.pending.?.location;
+    }
+
+    fn less(_: void, a: *Entry, b: *Entry) bool {
+        if (a.location() != b.location()) return @intFromPtr(a.location()) < @intFromPtr(b.location());
+        return a.term.range.start < b.term.range.start;
+    }
+
+    // Runs arrive in frame order. The furthest run still covers any overlap.
+    fn decode(e: *Entry, decoder: *xorb.Decoder, base: u32, previous: ?*Entry) !void {
+        const range = e.term.range;
+        const cursor = if (previous) |p| p.term.range.end else base;
+        var writer: Io.Writer = .fixed(e.data());
+        var offsets = e.ends();
+        if (range.start < cursor) {
+            const p = previous.?;
+            const end = @min(cursor, range.end);
+            const start = p.offset(range.start);
+            writer.writeAll(p.data()[start..p.offset(end)]) catch return error.SizeMismatch;
+            const count = end - range.start;
+            const first = range.start - p.term.range.start;
+            for (offsets[0..count], p.ends()[first..][0..count]) |*dst, pos| dst.* = pos - start;
+            offsets = offsets[count..];
+        }
+        if (range.end > cursor) {
+            const prefix = writer.end;
+            _ = decoder.decode(range.start -| cursor, range.end - cursor, &writer, .{ .ends = offsets }) catch |err|
+                return if (err == error.WriteFailed) error.SizeMismatch else err;
+            if (prefix != 0) for (offsets) |*pos| {
+                pos.* += prefix;
+            };
+        }
+        if (writer.end != writer.buffer.len) return error.SizeMismatch;
     }
 
     // A cached subrange can start at any frame. Rebase one group at a time.
@@ -464,7 +501,7 @@ fn charge(term: recon.Term) usize {
 
 const Part = struct {
     entry: *Entry,
-    location: ?*const recon.Location = null,
+    location: *const recon.Location = undefined,
     producer: ?*Batch = null,
     repeated: bool = false,
     nodes: []hashing.Node = &.{},
@@ -534,42 +571,45 @@ const Batch = struct {
         return true;
     }
 
-    fn load(b: *Batch, opener: stream.Opener) !void {
+    fn load(b: *Batch, opener: stream.Opener, misses: []const *Entry) !void {
         const a = b.cache.allocator;
         while (true) {
             const i = b.next.fetchAdd(1, .monotonic);
-            if (i >= b.count) return;
-            const part = &b.parts[i];
-            const loc = (part.location orelse continue).*;
-            const e = part.entry;
-            const term = e.term;
-            try e.allocate(a);
-            const data = e.data();
-            const ends = e.ends();
-            const reader = try opener.open(.{ .hash = term.hash, .url = loc.url, .byte_range = loc.byte_range });
+            if (i >= misses.len) return;
+            const loc = misses[i].location();
+            if (i != 0 and misses[i - 1].location() == loc) continue;
+            const single = i + 1 == misses.len or misses[i + 1].location() != loc;
+            const reader = try opener.open(.{ .hash = loc.hash, .url = loc.url, .byte_range = loc.byte_range });
             defer opener.close(reader);
-            var writer: Io.Writer = .fixed(data);
-            if (b.verifier) |verifier| {
-                try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, verifier, .{ .ends = ends });
-                continue;
-            }
-            const pipeline = b.compute != null and term.unpacked_length >= verify.parallel_threshold and loc.byte_range != null;
-            const prehash = b.compute != null and b.count > 1 and ends.len > 1;
-            if (pipeline or part.repeated or prehash) {
-                part.nodes = try a.alloc(hashing.Node, ends.len);
+            var decoder: xorb.Decoder = .{ .allocator = a, .source = reader };
+            defer decoder.clearAndFree();
+            const base = if (loc.byte_range == null) 0 else loc.range.start;
+            var previous: ?*Entry = null;
+            for (misses[i..]) |e| {
+                if (e.location() != loc) break;
+                const part = e.pending.?;
+                const term = e.term;
+                try e.allocate(a);
+                const ends = e.ends();
+                const pipeline = single and b.compute != null and term.unpacked_length >= verify.parallel_threshold and loc.byte_range != null;
+                const prehash = b.compute != null and b.count > 1 and ends.len > 1;
+                if (b.verifier == null and (pipeline or part.repeated or prehash))
+                    part.nodes = try a.alloc(hashing.Node, ends.len);
                 if (pipeline) {
-                    try concurrent.streamFrames(a, b.compute.?, opener, term, loc, reader, &writer, part.nodes, .{ .ends = ends });
-                    continue;
+                    var writer: Io.Writer = .fixed(e.data());
+                    if (b.verifier) |verifier| {
+                        try concurrent.streamFrames(a, b.compute.?, opener, term, loc.*, reader, &writer, verifier, .{ .ends = ends });
+                    } else {
+                        try concurrent.streamFrames(a, b.compute.?, opener, term, loc.*, reader, &writer, part.nodes, .{ .ends = ends });
+                    }
+                    break;
                 }
+                e.decode(&decoder, base, previous) catch |err|
+                    return if (err == error.ReadFailed) opener.readError(reader, err) else err;
+                if (previous == null or term.range.end > previous.?.term.range.end) previous = e;
+                if (part.nodes.len != 0)
+                    try verify.Verifier.prepareFrames(if (part.repeated or !single) b.compute else null, e.data(), ends, part.nodes);
             }
-            const n = recon.decodeLocatedFrames(a, term, loc, reader, &writer, ends) catch |err| switch (err) {
-                error.ReadFailed => return opener.readError(reader, err),
-                error.WriteFailed => return error.SizeMismatch,
-                else => return err,
-            };
-            if (n != data.len or writer.end != data.len) return error.SizeMismatch;
-            if (part.nodes.len != 0)
-                try verify.Verifier.prepareFrames(if (part.repeated) b.compute else null, data, ends, part.nodes);
         }
     }
 
@@ -639,7 +679,7 @@ pub fn borrowOpened(
     id: Hash,
     term: recon.Term,
     base: u32,
-    decoder: *@import("xorb.zig").Decoder,
+    decoder: *xorb.Decoder,
     chunks: ?*std.ArrayList(hashing.Node),
 ) !?View {
     if (base > term.range.start or term.range.start >= term.range.end) return error.InvalidRange;
@@ -651,15 +691,12 @@ pub fn borrowOpened(
     if (!try b.reserve(&.{term}, id, term.unpacked_length) or parts[0].producer == null) return null;
     const e = parts[0].entry;
     try e.allocate(c.allocator);
+    try e.decode(decoder, base, null);
     const data = e.data();
-    var out: Io.Writer = .fixed(data);
-    const decoded = decoder.decode(term.range.start - base, term.range.end - base, &out, .{ .ends = e.ends() }) catch |err|
-        return if (err == error.WriteFailed) error.SizeMismatch else err;
-    if (decoded.bytes != data.len or out.end != data.len) return error.SizeMismatch;
     var verifier: verify.Verifier = .{ .allocator = decoder.allocator, .chunks = chunks };
     defer verifier.deinit();
     try verifier.finishWith(data, id);
-    b.publish(&.{term}, id, decoded.bytes);
+    b.publish(&.{term}, id, data.len);
     outcome = .transfer;
     return .{ .bytes = data, .file_size = data.len, .entry = e, .cache = c };
 }
@@ -746,21 +783,41 @@ pub fn borrowPrepared(c: *Cache, read: *recon.Prepared, opener: stream.Opener, o
     var outcome: Batch.Outcome = .release;
     defer batch.release(outcome);
     if (!try batch.reserve(terms, plan.file_hash, length)) return null;
+    // Use the result's entry vector as the fill queue. Pins stay in file order.
+    var result: Read = .{ .cache = c, .verified = plan.file_hash != null };
+    const start = if (opts.chunks) |list| list.items.len else 0;
+    defer if (outcome != .transfer) {
+        result.many.deinit(c.allocator);
+        if (opts.chunks) |list| list.shrinkRetainingCapacity(start);
+    };
+    if (parts.len > 1) try result.many.resize(c.allocator, parts.len);
+    const entries = if (parts.len > 1) result.many.items(.entry) else (&result.first.entry)[0..1];
     var misses: usize = 0;
+    var exact = true;
     for (parts, terms) |*part, term| {
         if (part.producer == null) continue;
         part.location = try read.location(term);
+        if (!std.meta.eql(term.range, part.location.range)) exact = false;
+        entries[misses] = part.entry;
         misses += 1;
     }
     var check: ?verify.Verifier = if (plan.file_hash != null) .{ .allocator = a, .chunks = opts.chunks } else null;
     defer if (check) |*v| v.deinit();
-    const start = if (opts.chunks) |list| list.items.len else 0;
     if (batch.compute != null and parts.len == 1 and misses == 1 and
-        length >= verify.parallel_threshold and parts[0].location.?.byte_range != null)
+        length >= verify.parallel_threshold and parts[0].location.byte_range != null)
         batch.verifier = &check.?;
     if (misses != 0) {
         const source = if (plan.file_hash != null) opener.verified() else opener;
-        try concurrent.runWorkers(a, c.io, @min(opts.window, misses), Batch.load, .{ &batch, source });
+        const queue = entries[0..misses];
+        // Exact duplicates already share a pin. Only wider grants can cover multiple misses.
+        var groups = misses;
+        if (!exact and misses > 1) {
+            std.sort.heap(*Entry, queue, {}, Entry.less);
+            for (queue[1..], queue[0 .. misses - 1]) |e, prev| {
+                if (e.location() == prev.location()) groups -= 1;
+            }
+        }
+        try concurrent.runWorkers(a, c.io, @min(opts.window, groups), Batch.load, .{ &batch, source, queue });
     }
     if (batch.joined and !try batch.wait()) return null;
 
@@ -788,20 +845,18 @@ pub fn borrowPrepared(c: *Cache, read: *recon.Prepared, opener: stream.Opener, o
         verifier.finish(root) catch |err| {
             if (err == error.HashMismatch and batch.joined) {
                 outcome = .invalidate;
-                if (opts.chunks) |list| list.shrinkRetainingCapacity(start);
                 return null;
             }
             return err;
         };
     }
-    var result: Read = .{ .cache = c, .verified = plan.file_hash != null };
-    errdefer result.many.deinit(c.allocator);
-    if (parts.len > 1) try result.many.ensureTotalCapacity(c.allocator, parts.len);
-    for (parts, terms) |part, term| {
+    for (parts, terms, entries, result.buffers()) |part, term, *entry, *buffer| {
         const bytes = part.entry.slice(term)[@intCast(skip)..];
         const n: usize = @intCast(@min(bytes.len, length - result.len));
-        try result.append(part.entry, bytes[0..n]);
-        if (part.location == null) result.reused += n;
+        entry.* = part.entry;
+        buffer.* = bytes[0..n];
+        result.len += n;
+        if (part.producer == null) result.reused += n;
         skip = 0;
     }
     batch.publish(terms, plan.file_hash, length);
