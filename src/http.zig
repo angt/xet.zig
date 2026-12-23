@@ -146,8 +146,8 @@ pub const Client = struct {
     transport: Transport,
     /// Confirmed reconstruction version. Zero probes v2 first.
     recon_version: std.atomic.Value(u8) = .init(0),
-    /// Remembers which batch reconstruction method this endpoint accepted.
-    batch_post: std.atomic.Value(bool) = .init(true),
+    /// Learned reconstruction POST limit. Zero selects GET.
+    post_limit: std.atomic.Value(u8) = .init(DownloadBatch.limit),
     /// Shard API version, lowered to 1 when the server answers 404 or 501
     shard_version: std.atomic.Value(u8) = .init(2),
 
@@ -547,8 +547,10 @@ pub const Client = struct {
         const workers = for (outputs) |out| {
             if ((out.size orelse 0) > constants.target_xorb_size) break max_requests;
         } else @max(2, @divCeil(max_requests, 2));
-        // Combine neighboring files only when each worker still gets a batch.
-        const width = std.math.clamp(@divCeil(outputs.len, workers), Download.batch_limit, DownloadBatch.limit);
+        // Keep up to four batches busy even if each gets a single shared range.
+        // Independent reads within a batch can use the other request slots.
+        const limit = @max(Download.batch_limit, self.post_limit.load(.monotonic));
+        const width = std.math.clamp(@divCeil(outputs.len, @min(4, workers)), Download.batch_limit, limit);
         while (remaining.len != 0 and count < workers) : (count += 1) {
             remaining = remaining[DownloadBatch.nextBatchSize(remaining, width)..];
         }
@@ -1190,23 +1192,26 @@ pub const DownloadBatch = struct {
         const allocator = arena.allocator();
         var ids: [limit]hashing.Hash = undefined;
         var n: usize = 0;
-        for (outputs) |out| {
-            for (ids[0..n]) |id| {
-                if (hashing.eql(id, out.id)) break;
-            } else {
-                ids[n] = out.id;
-                n += 1;
-            }
+        // Concurrent groups already removed duplicates before splitting the work.
+        unique: for (outputs) |out| {
+            if (spare.ordered or spare.window == null) for (ids[0..n]) |id| {
+                if (hashing.eql(id, out.id)) continue :unique;
+            };
+            ids[n] = out.id;
+            n += 1;
         }
-        const post = client.batch_post.load(.monotonic);
+        const limit_ids = client.post_limit.load(.monotonic);
+        const post = limit_ids != 0;
         var retry: Client.Transport.Retry = .{};
-        // Only POST can combine two batches. Keep GET URLs within the usual limit.
+        // Keep GET URLs short and remember when a POST had to split.
         const wide = n > Download.batch_limit;
-        var reply = if (wide and !post) Reply.too_large else try query(allocator, client, ids[0..n], post, &retry);
+        var reply = if (wide and n > limit_ids) Reply.too_large else try query(allocator, client, ids[0..n], post, &retry);
+        if (wide and n <= limit_ids and reply != .ok)
+            _ = client.post_limit.fetchMin(Download.batch_limit, .monotonic);
         var split = wide or reply == .too_large;
         if (!wide and reply != .ok) {
             reply = try query(allocator, client, ids[0..n], !post, &retry);
-            if (reply == .ok) client.batch_post.store(!post, .monotonic);
+            if (reply == .ok) client.post_limit.store(if (post) 0 else Download.batch_limit, .monotonic);
             split = split or reply == .too_large;
         }
         const body = if (reply == .ok) reply.ok else {
@@ -1234,8 +1239,12 @@ pub const DownloadBatch = struct {
             const hex = hashing.toHex(out.id);
             const values = response.files.map.get(&hex) orelse return error.NotFound;
             const terms = try parseTerms(allocator, values);
-            const plan: recon.Plan = .{ .terms = terms, .locations = locations, .file_hash = out.id };
             const loc = if (terms.len == 1) try locator.select(terms[0]) else null;
+            const plan: recon.Plan = .{
+                .terms = terms,
+                .locations = if (loc) |l| l[0..1] else locations,
+                .file_hash = out.id,
+            };
             f.* = .{
                 .out = out,
                 .plan = plan,
@@ -1244,7 +1253,7 @@ pub const DownloadBatch = struct {
             };
         }
         if (spare.ordered) return readFiles(client, files, spare);
-        std.mem.sort(File, files, {}, File.less);
+        if (!std.sort.isSorted(File, files, {}, File.less)) std.mem.sort(File, files, {}, File.less);
         try readIndependent(client, files, spare);
     }
 
@@ -1254,10 +1263,13 @@ pub const DownloadBatch = struct {
         var jobs = std.Io.Select(Completion).init(client.http_client.io, &slots);
         defer jobs.cancelDiscard();
         var pending: usize = 0;
+        // Split the remaining files evenly across this batch's share of workers.
+        // A late release can still help a worker that started alone.
+        var width = @max(2, spare.window orelse 1);
         var rest = files;
         while (rest.len != 0) {
             const idle = spare.idle.load(.monotonic);
-            var end: usize = if (idle == 0) 1 else @divCeil(rest.len, idle + 1);
+            var end: usize = if (idle == 0) 1 else @divCeil(rest.len, @min(width, idle + 1));
             while (end < rest.len and share(rest[end - 1], rest[end])) end += 1;
             if (idle == 0 or end == rest.len) {
                 try readFiles(client, rest[0..end], spare);
@@ -1266,6 +1278,7 @@ pub const DownloadBatch = struct {
                 const args = .{ client, rest[0..end], spare };
                 jobs.concurrent(.done, readGroup, args) catch jobs.async(.done, readGroup, args);
                 pending += 1;
+                width -= 1;
             }
             rest = rest[end..];
         }
@@ -2158,8 +2171,7 @@ const ResponseStream = struct {
     offset: u64 = 0,
     remaining: u64 = undefined,
     failure: ?anyerror = null,
-    transfer_buffer: [16 * 1024]u8 = undefined,
-    range_buffer: [16 * 1024]u8 = undefined,
+    range_buffer: [1024]u8 = undefined,
 
     fn open(client: *Client, item: stream.Request, verify_file: bool) !*std.Io.Reader {
         const a = client.allocator;
@@ -2201,7 +2213,8 @@ const ResponseStream = struct {
         var res = try Client.Transport.receive(&self.request);
         try self.retry.status(&res);
         const prefix = try responsePrefix(&res, self.range, self.verify_file);
-        self.body = res.reader(&self.transfer_buffer);
+        // The body only streams and discards. The range reader owns the buffer.
+        self.body = res.reader(&.{});
         // Keep the original signed range. Skip exactly what this reader
         // already delivered, including bytes buffered by its caller.
         var skip = prefix.skip + self.offset;
