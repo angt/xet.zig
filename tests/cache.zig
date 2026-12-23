@@ -543,6 +543,10 @@ test "Xorb cache borrows a prefix once per ID and rolls back pins on cancellatio
     var producer = try io.concurrent(read, .{ &cache, &s, &next, &bytes });
     defer producer.cancel(io) catch {};
     try waitFor(&s.opens, 2);
+    const ready = try cache.getReadyPrefix(&ids, &buf);
+    try std.testing.expectEqual(2, ready.len);
+    Cache.View.releaseAll(ready);
+    try std.testing.expectEqual(0, cache.stats().joins);
     var waiter = try io.concurrent(Cache.getPrefix, .{ &cache, &ids, &buf });
     defer _ = waiter.cancel(io) catch {};
     try waitFor(&cache, 1);

@@ -40,6 +40,20 @@ pub fn send(
     options: Client.RequestOptions,
     body: ?[]const u8,
 ) !Client.Request {
+    return t.sendQueued(client, method, uri, options, body, null);
+}
+
+/// Optionally bound queued starts for timed sends. A permit is returned
+/// as soon as the task starts, before DNS, TCP or TLS. Pool hits skip it.
+pub fn sendQueued(
+    t: *const Transport,
+    client: *Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: Client.RequestOptions,
+    body: ?[]const u8,
+    start: ?*Io.Semaphore,
+) !Client.Request {
     std.debug.assert(options.connection == null and options.redirect_behavior == .unhandled);
     var state: Send = .{};
     if (t.timeout_ms == 0) return transmit(try client.request(method, uri, options), body, &state);
@@ -57,9 +71,17 @@ pub fn send(
 
     // A connect includes DNS and the TLS handshake. A blocking send can
     // stall even after a socket is writable, so cancel the whole operation.
-    var task = try t.io.concurrent(Send.run, .{ &state, client, method, uri, options, body });
-    while (true) {
-        state.done.waitTimeout(t.io, t.timeout().toDeadline(t.io)) catch |err| {
+    var deadline = t.timeout().toDeadline(t.io);
+    if (start) |sem| sem.waitTimeout(t.io, deadline) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => return error.ConnectionTimedOut,
+    };
+    var task = t.io.concurrent(Send.run, .{ &state, client, method, uri, options, body, start }) catch |err| {
+        if (start) |sem| sem.post(t.io);
+        return err;
+    };
+    while (true) : (deadline = t.timeout().toDeadline(t.io)) {
+        state.done.waitTimeout(t.io, deadline) catch |err| {
             if (err == error.Timeout and state.progress.swap(false, .monotonic)) continue;
             if (task.cancel(t.io)) |sent| {
                 var req = sent;
@@ -85,7 +107,9 @@ const Send = struct {
         uri: std.Uri,
         opts: Client.RequestOptions,
         body: ?[]const u8,
+        start: ?*Io.Semaphore,
     ) anyerror!Client.Request {
+        if (start) |sem| sem.post(client.io);
         defer s.done.set(client.io);
         return transmit(try client.request(method, uri, opts), body, s);
     }

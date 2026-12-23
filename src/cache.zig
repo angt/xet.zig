@@ -260,6 +260,17 @@ pub fn get(c: *Cache, id: Hash, range: ?stream.ByteRange) !?View {
 /// Borrows whole files until the first miss or multi-run file. Provide at least one
 /// view slot per ID. Release the returned prefix with `View.releaseAll`.
 pub fn getPrefix(c: *Cache, ids: []const Hash, views: []View) ![]View {
+    return c.borrowPrefix(ids, views, .join);
+}
+
+/// Like getPrefix, but stop before a pending fill so other work can start.
+pub fn getReadyPrefix(c: *Cache, ids: []const Hash, views: []View) ![]View {
+    return c.borrowPrefix(ids, views, .stop);
+}
+
+const Pending = enum { join, stop };
+
+fn borrowPrefix(c: *Cache, ids: []const Hash, views: []View, pending: Pending) ![]View {
     std.debug.assert(ids.len <= views.len);
     if (ids.len == 0) return views[0..0];
     try c.mutex.lock(c.io);
@@ -267,7 +278,7 @@ pub fn getPrefix(c: *Cache, ids: []const Hash, views: []View) ![]View {
     var n: usize = 0;
     errdefer for (views[0..n]) |v| c.unpin(v.entry);
     for (ids) |id| {
-        views[n] = try c.findLocked(id, null, null) orelse break;
+        views[n] = try c.findLocked(id, null, null, pending) orelse break;
         n += 1;
     }
     return views[0..n];
@@ -365,7 +376,7 @@ pub fn borrow(c: *Cache, id: Hash, range: ?stream.ByteRange) !?Read {
     defer c.mutex.unlock(c.io);
     while (start + result.len < end) {
         const rest: stream.ByteRange = .{ .start = start + result.len, .end = end - 1 };
-        const next = try c.findLocked(id, rest, &cursor) orelse return null;
+        const next = try c.findLocked(id, rest, &cursor, .join) orelse return null;
         errdefer c.unpin(next.entry);
         try result.append(next.entry, next.bytes);
     }
@@ -382,7 +393,7 @@ fn find(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor) !?View 
     if (range) |r| _ = try stream.rangeLength(r);
     try c.mutex.lock(c.io);
     defer c.mutex.unlock(c.io);
-    return c.findLocked(id, range, cursor);
+    return c.findLocked(id, range, cursor, .join);
 }
 
 /// The previous run stays pinned while a vector is being assembled.
@@ -399,7 +410,7 @@ const Cursor = struct {
 };
 
 /// A cursor accepts a prefix. A standalone view must cover the entire range.
-fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor) !?View {
+fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor, pending: Pending) !?View {
     const start = if (range) |r| r.start else 0;
     var it = if (cursor) |p| p.next(id, start) else null;
     if (it == null) it = Alias.atOrBefore(&c.bucketAt(id, 0).files, start);
@@ -410,6 +421,7 @@ fn findLocked(c: *Cache, id: Hash, range: ?stream.ByteRange, cursor: ?*Cursor) !
         const end = if (range) |r| @min(r.end +| 1, f.size) else f.size;
         const limit = f.offset + f.len;
         if (start >= end or start >= limit or (cursor == null and end > limit)) continue;
+        if (pending == .stop and e.pending != null) return null;
         c.pin(e);
         errdefer c.unpin(e);
         while (e.pending != null) try e.ready.wait(c.io, &c.mutex);
@@ -693,9 +705,16 @@ pub fn borrowOpened(
     try e.allocate(c.allocator);
     try e.decode(decoder, base, null);
     const data = e.data();
-    var verifier: verify.Verifier = .{ .allocator = decoder.allocator, .chunks = chunks };
-    defer verifier.deinit();
-    try verifier.finishWith(data, id);
+    // A nonempty file this short has exactly one canonical chunk.
+    if (data.len <= constants.min_chunk_size) {
+        const node = hashing.Node{ .hash = hashing.data(data), .size = data.len };
+        if (!hashing.eql(try hashing.file(decoder.allocator, &.{node}), id)) return error.HashMismatch;
+        if (chunks) |list| try list.append(decoder.allocator, node);
+    } else {
+        var verifier: verify.Verifier = .{ .allocator = decoder.allocator, .chunks = chunks };
+        defer verifier.deinit();
+        try verifier.finishWith(data, id);
+    }
     b.publish(&.{term}, id, data.len);
     outcome = .transfer;
     return .{ .bytes = data, .file_size = data.len, .entry = e, .cache = c };

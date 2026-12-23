@@ -144,6 +144,8 @@ pub const Client = struct {
     http_client: std.http.Client,
     /// HTTP timeouts shared by all requests made by this client.
     transport: Transport,
+    // Only the launch of a cold Xorb request needs this permit.
+    xorb_starts: std.Io.Semaphore = .{ .permits = 1 },
     /// Confirmed reconstruction version. Zero probes v2 first.
     recon_version: std.atomic.Value(u8) = .init(0),
     /// Learned reconstruction POST limit. Zero selects GET.
@@ -478,7 +480,16 @@ pub const Client = struct {
         }
     }
 
-    fn downloadGroup(self: *Client, outputs: []const Output, max_requests: usize) !void {
+    fn downloadGroup(self: *Client, group: []const Output, max_requests: usize) !void {
+        // Lend a warm prefix before building the ID map or starting workers.
+        var outputs = group;
+        while (self.cache != null and outputs[0].view != null) {
+            const batch = outputs[0..@min(outputs.len, DownloadBatch.limit)];
+            const hits = try DownloadBatch.writeCached(self, batch, .views);
+            outputs = outputs[hits..];
+            if (outputs.len == 0) return;
+            if (hits < batch.len) break;
+        }
         if (outputs.len <= 16) {
             var tags: u64 = 0;
             for (outputs) |out| {
@@ -707,7 +718,7 @@ pub const Client = struct {
         self: *Client,
         target: []const u8,
         body: ?Body,
-        authenticated: bool,
+        target_kind: enum { cas, xorb },
         range: ?recon.ByteRange,
         identity_only: bool,
     ) !std.http.Client.Request {
@@ -729,18 +740,18 @@ pub const Client = struct {
         const method: std.http.Method = if (body == null) .GET else .POST;
         if (self.stats) |s| metrics.add(&s.active_requests, 1);
         errdefer self.endRequest();
-        const req = try self.transport.send(&self.http_client, method, uri, .{
+        const req = try self.transport.sendQueued(&self.http_client, method, uri, .{
             .extra_headers = if (range != null) &headers else &.{},
             .redirect_behavior = .unhandled,
             .headers = .{
-                .authorization = if (authenticated) .{ .override = self.bearer } else .omit,
+                .authorization = if (target_kind == .cas) .{ .override = self.bearer } else .omit,
                 .content_type = if (body) |b| .{ .override = switch (b) {
                     .binary => "application/octet-stream",
                     .json => "application/json",
                 } } else .default,
                 .accept_encoding = if (identity_only) .{ .override = "identity" } else .default,
             },
-        }, bytes);
+        }, bytes, if (target_kind == .xorb) &self.xorb_starts else null);
         if (self.stats) |s| {
             if (body != null and body.? == .binary) metrics.add(&s.sent, bytes.?.len);
         }
@@ -778,7 +789,7 @@ pub const Client = struct {
     fn attempt(self: *Client, retry: *Transport.Retry, op: Exchange) ![]u8 {
         try budgets.acquire(self.budget, self.http_client.io);
         defer budgets.release(self.budget, self.http_client.io);
-        var req = try self.request(op.target, op.body, true, op.range, op.shard_version != null);
+        var req = try self.request(op.target, op.body, .cas, op.range, op.shard_version != null);
         defer self.closeRequest(&req);
         var res = try Transport.receive(&req);
         try retry.status(&res);
@@ -1039,16 +1050,17 @@ pub const DownloadBatch = struct {
         fn borrow(b: *Budget, terms: usize, opts: *Client.DownloadOptions) usize {
             const window = b.window orelse return 0;
             if (terms < 2) return 0;
-            const wanted = @min(terms, window, opts.window) - 1;
+            const n = b.take(@min(terms, window, opts.window) - 1);
+            opts.window = n + 1;
+            return n;
+        }
+
+        fn take(b: *Budget, wanted: usize) usize {
             var idle = b.idle.load(.monotonic);
             while (idle != 0 and wanted != 0) {
                 const n = @min(idle, wanted);
-                idle = b.idle.cmpxchgWeak(idle, idle - n, .monotonic, .monotonic) orelse {
-                    opts.window = n + 1;
-                    return n;
-                };
+                idle = b.idle.cmpxchgWeak(idle, idle - n, .monotonic, .monotonic) orelse return n;
             }
-            opts.window = 1;
             return 0;
         }
 
@@ -1168,17 +1180,22 @@ pub const DownloadBatch = struct {
         return .{ .ok = bytes };
     }
 
-    fn writeCached(client: *Client, outputs: []const Client.Output, comptime reverse: bool) !usize {
+    fn writeCached(client: *Client, outputs: []const Client.Output, mode: enum { prefix, suffix, views }) !usize {
+        const reverse = mode == .suffix;
         const cache = client.cache.?;
         var ids: [limit]hashing.Hash = undefined;
         var n: usize = 0;
         while (n < outputs.len) : (n += 1) {
             const out = outputs[if (reverse) outputs.len - 1 - n else n];
             if (out.chunks != null) break;
+            if (mode == .views and (out.view == null or out.base != null or out.strategy != null)) break;
             ids[n] = out.id;
         }
         var buf: [limit]Cache.View = undefined;
-        const views = try cache.getPrefix(ids[0..n], &buf);
+        const views = if (mode == .views)
+            try cache.getReadyPrefix(ids[0..n], &buf)
+        else
+            try cache.getPrefix(ids[0..n], &buf);
         var pending = views;
         defer Cache.View.releaseAll(pending);
         for (views, 0..) |view, i| {
@@ -1199,10 +1216,10 @@ pub const DownloadBatch = struct {
         var outputs = batch;
         if (batch.len > 1) {
             if (client.cache != null) {
-                outputs = outputs[try writeCached(client, outputs, false)..];
+                outputs = outputs[try writeCached(client, outputs, .prefix)..];
                 if (outputs.len == 0) return;
                 if (!spare.ordered and outputs.len > 1) {
-                    const tail = try writeCached(client, outputs[1..], true);
+                    const tail = try writeCached(client, outputs[1..], .suffix);
                     outputs = outputs[0 .. outputs.len - tail];
                 }
             }
@@ -1314,12 +1331,10 @@ pub const DownloadBatch = struct {
             return if (n == one.files.len) one else .{ .kind = .joined, .files = files[0..n] };
         }
 
-        fn sameSource(a: *const recon.Location, b: *const recon.Location) bool {
-            return hashing.eql(a.hash, b.hash) and std.mem.eql(u8, a.url, b.url);
-        }
-
-        fn shares(r: Read, next_file: File) bool {
-            return sameSource(r.files[0].loc orelse return false, next_file.loc orelse return false);
+        fn sameSource(left: ?*const recon.Location, right: ?*const recon.Location) bool {
+            const a = left orelse return false;
+            const b = right orelse return false;
+            return a == b or (hashing.eql(a.hash, b.hash) and std.mem.eql(u8, a.url, b.url));
         }
 
         fn copies(files: []const File) usize {
@@ -1331,6 +1346,13 @@ pub const DownloadBatch = struct {
         fn run(r: Read, client: *Client, spare: *Budget) !void {
             var files = r.files;
             while (files.len != 0) {
+                // One short term needs neither a second plan nor a parallel verifier.
+                if (files.len == 1 and files[0].loc != null and client.cache == null and
+                    files[0].length > 0 and files[0].length < verify.parallel_threshold)
+                {
+                    _ = try readRange(client, files, false);
+                    return;
+                }
                 if (r.kind != .file and files.len > 1 and try readRange(client, files, r.kind == .joined)) return;
 
                 // If the server refuses a join, use the original grant and retry the suffix.
@@ -1349,69 +1371,83 @@ pub const DownloadBatch = struct {
         }
     };
 
-    fn readFiles(client: *Client, files: []const File, spare: *Budget) !void {
-        var buf: [limit]Read = undefined;
-        var pending_files = files;
-        if (spare.window == null or spare.ordered) {
-            while (Read.next(&pending_files)) |read| try read.run(client, spare);
-            return;
+    // Each offset starts a run of files with one signed source.
+    const Queue = struct {
+        files: []const File,
+        offsets: [limit + 1]u8 = undefined,
+        count: usize = 0,
+        next: Counter = .init(0),
+        step: u8 = 1,
+        first: u8 = 0,
+
+        fn group(q: *const Queue, i: usize) []const File {
+            // Start the widest run first and keep the other sources in order.
+            const j = if (i == 0) q.first else if (i <= q.first) i - 1 else i;
+            return q.files[q.offsets[j]..q.offsets[j + q.step]];
         }
-        // Size the worker pool by file spans, then balance its actual reads.
-        // A wide grant should not cause extra connections for the other files.
+
+        fn work(q: *Queue, client: *Client, spare: *Budget, first: usize) anyerror!void {
+            defer spare.release(1);
+            errdefer q.next.store(q.count, .monotonic);
+            var i = first;
+            while (i < q.count) : (i = q.next.fetchAdd(q.step, .monotonic))
+                try readGroup(client, q.group(i), spare);
+        }
+    };
+
+    fn readFiles(client: *Client, files: []const File, spare: *Budget) !void {
+        if (spare.ordered or spare.window == null or Read.sameSource(files[0].loc, files[files.len - 1].loc))
+            return readGroup(client, files, spare);
+
+        // Size the pool by file spans. Keep a signed Xorb URL on one worker.
         const workers = @max(2, spare.window.?);
         var width: usize = 1;
-        var split = files.len - @divCeil(files.len, workers);
-        var count: usize = 0;
-        while (Read.next(&pending_files)) |read| {
-            buf[count] = read;
-            count += 1;
-            const left = pending_files.len;
-            if (left != 0 and left <= split and !read.shares(pending_files[0])) {
-                split = left - @divCeil(left, workers - width);
+        var split = @divCeil(files.len, workers);
+        var queue: Queue = .{ .files = files };
+        queue.offsets[0] = 0;
+        var uniform = files[0].length <= constants.max_chunk_size;
+        for (files, 1..) |f, end| {
+            if (f.loc == null or f.length != files[0].length) uniform = false;
+            if (end < files.len and Read.sameSource(f.loc, files[end].loc)) continue;
+            if (queue.count > 0 and end - queue.offsets[queue.count] > queue.offsets[queue.first + 1] - queue.offsets[queue.first])
+                queue.first = @intCast(queue.count);
+            queue.count += 1;
+            queue.offsets[queue.count] = @intCast(end);
+            if (end >= split and end < files.len) {
+                split = end + @divCeil(files.len - end, workers - width);
                 width += 1;
             }
         }
-        const reads = buf[0..count];
-        if (width == 1) return readGroup(client, reads, spare, false);
+
+        // Pair small independent reads only when every worker can take
+        // at least two pairs and there is no short final round.
+        if (uniform and queue.count == files.len and files.len >= 4 * width and files.len % (2 * width) == 0)
+            queue.step = 2;
+
         const Completion = union(enum) { done: anyerror!void };
         var slots: [limit - 1]Completion = undefined;
         var jobs = std.Io.Select(Completion).init(client.http_client.io, &slots);
         defer jobs.cancelDiscard();
+        errdefer queue.next.store(queue.count, .monotonic);
         var pending: usize = 0;
-        // A late release can still help a worker that started alone.
-        var rest = reads;
-        var left = files.len;
-        while (rest.len != 0) {
-            const idle = spare.idle.load(.monotonic);
-            const n = @min(width, idle + 1);
-            const requests = if (idle == 0) 1 else @divCeil(rest.len, n);
-            const outputs = @divCeil(left, n);
-            var end: usize = 1;
-            var used = rest[0].files.len;
-            while (end < rest.len) : (end += 1) {
-                // Stop at the file quota only if the other workers can fit the remaining reads.
-                const full = end >= requests or (used >= outputs and rest.len - end <= (n - 1) * requests);
-                if (full and !rest[end - 1].shares(rest[end].files[0])) break;
-                used += rest[end].files.len;
+        while (true) {
+            const i = queue.next.fetchAdd(queue.step, .monotonic);
+            if (i >= queue.count) break;
+            // Keep working inline and retry if another batch returns a slot.
+            if (pending + 1 == width or i + queue.step >= queue.count or spare.take(1) == 0) {
+                try readGroup(client, queue.group(i), spare);
+                continue;
             }
-            if (idle == 0 or end == rest.len) {
-                try readGroup(client, rest[0..end], spare, false);
-            } else {
-                if (spare.idle.cmpxchgWeak(idle, idle - 1, .monotonic, .monotonic) != null) continue;
-                const args = .{ client, rest[0..end], spare, true };
-                jobs.concurrent(.done, readGroup, args) catch jobs.async(.done, readGroup, args);
-                pending += 1;
-                width -= 1;
-            }
-            left -= used;
-            rest = rest[end..];
+            const args = .{ &queue, client, spare, i };
+            jobs.concurrent(.done, Queue.work, args) catch jobs.async(.done, Queue.work, args);
+            pending += 1;
         }
         for (0..pending) |_| try (try jobs.await()).done;
     }
 
-    fn readGroup(client: *Client, reads: []const Read, spare: *Budget, borrowed: bool) anyerror!void {
-        defer if (borrowed) spare.release(1);
-        for (reads) |read| try read.run(client, spare);
+    fn readGroup(client: *Client, files: []const File, spare: *Budget) !void {
+        var rest = files;
+        while (Read.next(&rest)) |read| try read.run(client, spare);
     }
 
     fn writeCopies(
@@ -2007,7 +2043,7 @@ const GlobalDedup = struct {
         return .{
             .client = client,
             .target = target,
-            .request = try client.request(target, null, true, null, true),
+            .request = try client.request(target, null, .cas, null, true),
         };
     }
 
@@ -2247,7 +2283,7 @@ const ResponseStream = struct {
     fn connect(self: *ResponseStream) !void {
         try budgets.acquire(self.client.budget, self.client.http_client.io);
         errdefer budgets.release(self.client.budget, self.client.http_client.io);
-        self.request = try self.client.request(self.url, null, false, self.range, true);
+        self.request = try self.client.request(self.url, null, .xorb, self.range, true);
         errdefer self.client.closeRequest(&self.request);
         var res = try Client.Transport.receive(&self.request);
         try self.retry.status(&res);
@@ -3149,6 +3185,17 @@ test "failed plans return their range slots" {
     };
     try std.testing.expectError(error.MissingLocation, DownloadBatch.readFiles(&client, &.{file}, &budget));
     try std.testing.expectEqual(3, budget.idle.load(.monotonic));
+
+    // Force inline dispatch. The caller must see the worker's error without
+    // starting the next file, which would fail its hash check.
+    var serial = try Client.init(std.testing.allocator, .failing, "http://127.0.0.1:1", "");
+    defer serial.deinit();
+    var bad = file;
+    bad.terms = &.{};
+    bad.length = 0;
+    bad.out = &.{ .id = hashing.data("not empty"), .writer = &writer };
+    try std.testing.expectError(error.MissingLocation, DownloadBatch.readFiles(&serial, &.{ file, bad }, &budget));
+    try std.testing.expectEqual(3, budget.idle.load(.monotonic));
 }
 
 test "shared downloads lend verified bytes and fall back when the cache is pinned" {
@@ -3194,6 +3241,60 @@ test "shared downloads lend verified bytes and fall back when the cache is pinne
     }));
     try std.testing.expect(slot == null);
     try std.testing.expectEqual(0, cache.stats().entries);
+}
+
+test "shared downloads capture canonical chunks across wire frames" {
+    const a = std.testing.allocator;
+    var cache = try Cache.init(a, std.testing.io, .{ .retain = false });
+    defer cache.deinit();
+    const data: [constants.min_chunk_size + 1]u8 = @splat('z');
+    for (data.len - 2..data.len + 1) |n| {
+        const bytes = data[0..n];
+        var encoded = try xorb.serialize(a, &.{
+            .{ .data = bytes[0..3], .hash = hashing.data(bytes[0..3]) },
+            .{ .data = bytes[3..], .hash = hashing.data(bytes[3..]) },
+        }, .none);
+        defer encoded.deinit(a);
+        const term: recon.Term = .{ .hash = encoded.hash, .range = .{ .start = 0, .end = 2 }, .unpacked_length = @intCast(n) };
+        var src = std.Io.Reader.fixed(encoded.bytes);
+        var decoder: xorb.Decoder = .{ .allocator = a, .source = &src };
+        defer decoder.clearAndFree();
+        const node = hashing.Node{ .hash = hashing.data(bytes), .size = n };
+        const id = try hashing.file(a, &.{node});
+        var chunks: std.ArrayList(hashing.Node) = .empty;
+        defer chunks.deinit(a);
+        var view = (try cache.borrowOpened(id, term, 0, &decoder, &chunks)).?;
+        defer view.release();
+        try std.testing.expectEqualSlices(u8, bytes, view.bytes);
+        try std.testing.expectEqualSlices(hashing.Node, &.{node}, chunks.items);
+    }
+}
+
+test "warm views skip grouping across batches and stop at writer outputs" {
+    const a = std.testing.allocator;
+    var client = try Client.init(a, std.testing.io, "http://127.0.0.1:1", "");
+    defer client.deinit();
+    var cache = try Cache.init(a, std.testing.io, .{});
+    defer cache.deinit();
+    client.cache = &cache;
+    const id = try hashing.file(a, &.{.{ .hash = hashing.data("a"), .size = 1 }});
+    var src = std.Io.Reader.fixed(&.{ 0, 1, 0, 0, 0, 1, 0, 0, 'a' });
+    var decoder: xorb.Decoder = .{ .allocator = a, .source = &src };
+    defer decoder.clearAndFree();
+    const term: recon.Term = .{ .hash = hashing.zero, .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+    var first = (try cache.borrowOpened(id, term, 0, &decoder, null)).?;
+    first.release();
+
+    var buf: [1]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var outputs: [DownloadBatch.limit + 2]Client.Output = undefined;
+    var views: [outputs.len - 1]?Cache.View = @splat(null);
+    defer for (&views) |*v| if (v.*) |*view| view.release();
+    for (outputs[0..views.len], &views) |*out, *v| out.* = .{ .id = id, .writer = &writer, .view = v };
+    outputs[views.len] = .{ .id = id, .writer = &writer };
+    try client.downloadManyConcurrent(&outputs, 4);
+    for (views) |v| try std.testing.expectEqualStrings("a", v.?.bytes);
+    try std.testing.expectEqualStrings("a", writer.buffered());
 }
 
 test "batch reads split at byte gaps and retry rejected joins without duplicating output" {

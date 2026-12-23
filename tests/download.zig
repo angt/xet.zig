@@ -1919,6 +1919,17 @@ test "HTTP send bounds a stalled connect unless timeouts are disabled" {
     const uri = try std.Uri.parse("http://127.0.0.1/");
     const opts: std.http.Client.RequestOptions = .{ .redirect_behavior = .unhandled };
     try std.testing.expectError(error.ConnectionTimedOut, t.send(&http, .GET, uri, opts, null));
+    var starts: std.Io.Semaphore = .{ .permits = 0 };
+    try std.testing.expectError(error.ConnectionTimedOut, t.sendQueued(&http, .GET, uri, opts, null, &starts));
+    try std.testing.expectEqual(0, starts.permits);
+    starts.post(io);
+    try std.testing.expectError(error.ConnectionTimedOut, t.sendQueued(&http, .GET, uri, opts, null, &starts));
+    try std.testing.expectEqual(1, starts.permits);
+
+    // Failing to schedule a task must also return its launch permit.
+    var unavailable: xet.Client.Transport = .{ .io = .failing };
+    try std.testing.expectError(error.ConcurrencyUnavailable, unavailable.sendQueued(&http, .POST, uri, opts, null, &starts));
+    try std.testing.expectEqual(1, starts.permits);
     t.timeout_ms = 0;
     try std.testing.expectError(error.ConnectionRefused, t.send(&http, .GET, uri, opts, null));
 }

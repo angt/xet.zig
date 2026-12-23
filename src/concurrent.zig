@@ -1042,7 +1042,6 @@ pub fn consumePrepared(
     repeatable: bool,
 ) !u64 {
     const plan = &read.plan;
-    const allocator = read.locator.allocator;
     const wanted = read.length;
     const limit = if (opts.budget) |b| @min(opts.prefetch_bytes, b.staging_bytes) else opts.prefetch_bytes;
     if (repeatable) if (fileWriter(sink)) |out| {
@@ -1057,6 +1056,22 @@ pub fn consumePrepared(
     if (wanted == 0 or (repeatable and opts.local == null and plan.terms.len == 1 and
         (plan.file_hash == null or opts.strategy != null or wanted < verify.parallel_threshold)))
         return recon.consumeRecording(read, null, opener, sink, opts.strategy, opts.chunks, opts.progress);
+    // Keep the range and verification scratch off the single-term path.
+    return consumeTerms(read, io, opener, sink, opts, repeatable, limit);
+}
+
+fn consumeTerms(
+    read: *recon.Prepared,
+    io: std.Io,
+    opener: stream.Opener,
+    sink: *std.Io.Writer,
+    opts: ConsumeOptions,
+    repeatable: bool,
+    limit: usize,
+) !u64 {
+    const plan = &read.plan;
+    const allocator = read.locator.allocator;
+    const wanted = read.length;
     const bounds = read.bounds(repeatable);
     const first = bounds.first;
     const needed = bounds.end;
