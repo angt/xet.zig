@@ -327,9 +327,10 @@ An attached decoded cache still handles plans it can admit. Ordered
 writers and local repairs that may rewind keep their existing paths.
 
 For a single download, `.window` limits concurrent terms and defaults to
-eight. A plan fetch under 16 ms caps the window at eight to limit
-contention. On slower connections, `.window = 16` allows 16 reads of 8
-MiB or two reads of 64 MiB with the default prefetch target.
+eight. A whole-file plan fetch under 16 ms caps the window at eight to
+limit contention. With a slower plan and `.window = 16`, a readable
+output file can have 16 positional reads in flight using 14 MiB of
+decode buffers by default, even for Xorbs larger than 8 MiB.
 
 A window of one keeps requests serial. For large whole files, Xet can
 verify one group of frames while decoding the next. Set `compute.lanes`
@@ -342,12 +343,13 @@ buffer need no extra staging.
 
 Set `client.prefetch_bytes` before sharing the client. This per-file
 target defaults to 128 MiB outside the cache. Ordered reads reserve the
-bytes staged for each range until consumed. Up to eight positional
-workers each reserve up to 4 MiB for remote reads or 256 KiB for local
-reads. Zero turns off read-ahead on these paths. A single term can
-always make progress. Cache storage, repeated ranges, transport buffers
-and verification use separate memory. For a strict allocation budget,
-supply a bounded allocator and handle `error.OutOfMemory`.
+bytes staged for each range until consumed. Positional reads reserve
+decode space per active worker. Local repairs use up to eight workers
+and at most 256 KiB per local read. Zero turns off read-ahead on these
+paths. A single term can always make progress. Cache storage, repeated
+ranges, transport buffers and verification use separate memory. For a
+strict allocation budget, supply a bounded allocator and handle
+`error.OutOfMemory`.
 
 `client.download` accepts a `*std.Io.Writer` or a `*std.Io.File.Writer`.
 Open the temporary file with `.read = true` for parallel positional
@@ -360,16 +362,28 @@ _ = try client.download(id, &writer, .{});
 try writer.interface.flush();
 ```
 
-With at least two slots, eligible large whole files can use up to eight
-workers to write at separate offsets. This includes files built from
-ordinary 8 MiB Xorbs. Smaller terms can stay on the ordered path to keep
-wider prefetch or avoid reading back long runs of maximum-sized chunks.
-A slot is reused once its hashes have been merged in file order. Each
-remote worker uses 4 MiB of decode buffers, or 2 MiB when a concurrent
-file has a single slot. For split chunks, Xet reads back the affected
-bytes until chunk boundaries agree again. One 128 KiB scratch buffer is
-allocated on the first split. This works with or without `.chunks` and
-avoids fetching the file again.
+For eligible whole files, Xet writes independent ranges at their final
+offsets. The remote window allows one worker per 2 MiB of staging, up to
+16. By default, parallel workers verify each group before reusing a
+single 2 MiB buffer. Above eight workers, or when two full groups per
+worker would exceed the staging target, the buffer shrinks to 896 KiB per worker.
+An explicit `budget.compute` keeps its runtime and lanes. It overlaps
+decoding and verification with two 2 MiB buffers per worker, or two
+1 MiB buffers in the smaller configuration.
+
+For sustained reads above eight workers, Xet prefers ordered prefetch
+when the staging limit can hold a window of average-sized terms. Plans
+made of large ranges (32 MiB or more before the final term) still use
+positional writes. Small terms and long runs of maximum-sized chunks can
+also use ordered reads. For either path, the default compute policy
+divides hashing lanes across the remote window. With eight or more
+workers, each verifies its own frames inline. An explicit compute policy
+keeps its own runtime and lane count.
+
+A slot is reused once its hashes have been merged in file order. For
+split chunks, Xet reads back the affected bytes until chunk boundaries
+agree again. One 128 KiB scratch buffer is allocated on the first split.
+This works with or without `.chunks` and avoids fetching the file again.
 
 Write-only files use the ordered path from the first request. Keep the
 output exclusive to the download. Flush after success and discard the

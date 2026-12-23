@@ -15,22 +15,22 @@ pub const Fill = struct {
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     result: ?anyerror!u64 = null,
-    regions: [workers]Region = undefined,
-    count: usize = 0,
+    // The writer publishes and clears this slice under the mutex before run returns.
+    regions: []const Region = &.{},
 
     const Region = struct { start: u64, end: u64 };
 
     /// Run once on a task that can progress independently of the readers.
     /// Only a successful return verifies the file. Discard provisional reads on error.
     pub fn run(f: *Fill, client: *Client, id: Hash, buffer: []u8, opts: Client.DownloadOptions) !u64 {
-        const result = f.download(client, id, buffer, opts);
+        var out: Output = .{ .fill = f, .writer = f.file.writer(f.io, buffer) };
+        const result = download(&out, client, id, opts);
         f.finish(result);
         return result;
     }
 
-    fn download(f: *Fill, client: *Client, id: Hash, buffer: []u8, opts: Client.DownloadOptions) !u64 {
+    fn download(out: *Output, client: *Client, id: Hash, opts: Client.DownloadOptions) !u64 {
         if (opts.range != null) return error.InvalidOptions;
-        var out: Output = .{ .fill = f, .writer = f.file.writer(f.io, buffer) };
         // Reuse may rewind the writer and replace bytes. Wait for verification.
         if (opts.base == null and client.files == null) out.writer.interface.vtable = &.{ .drain = drain };
         const saved = if (opts.chunks) |list| list.items.len else 0;
@@ -49,6 +49,7 @@ pub const Fill = struct {
         f.mutex.lockUncancelable(f.io);
         defer f.mutex.unlock(f.io);
         std.debug.assert(f.result == null);
+        f.regions = &.{};
         f.result = result;
         f.changed.broadcast(f.io);
     }
@@ -60,7 +61,7 @@ pub const Fill = struct {
         try f.mutex.lock(f.io);
         defer f.mutex.unlock(f.io);
         while (f.result == null) {
-            for (f.regions[0..f.count]) |r| if (r.start <= start and end <= r.end) return;
+            for (f.regions) |r| if (r.start <= start and end <= r.end) return;
             try f.changed.wait(f.io, &f.mutex);
         }
         if (end > try f.result.?) return error.InvalidRange;
@@ -76,6 +77,7 @@ pub const Fill = struct {
 const Output = struct {
     fill: *Fill,
     writer: Io.File.Writer,
+    regions: [workers]Fill.Region = undefined,
 };
 
 pub fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
@@ -95,9 +97,10 @@ pub fn publish(out: *Io.File.Writer, start: u64, end: u64) void {
     f.mutex.lockUncancelable(f.io);
     defer f.mutex.unlock(f.io);
     var region: Fill.Region = .{ .start = start, .end = end };
+    var count = f.regions.len;
     var i: usize = 0;
-    while (i < f.count) {
-        const r = f.regions[i];
+    while (i < count) {
+        const r = o.regions[i];
         if (r.end == start) {
             region.start = r.start;
         } else if (r.start == end) {
@@ -106,11 +109,11 @@ pub fn publish(out: *Io.File.Writer, start: u64, end: u64) void {
             i += 1;
             continue;
         }
-        f.count -= 1;
-        f.regions[i] = f.regions[f.count];
+        count -= 1;
+        o.regions[i] = o.regions[count];
     }
-    f.regions[f.count] = region;
-    f.count += 1;
+    o.regions[count] = region;
+    f.regions = o.regions[0 .. count + 1];
     f.changed.broadcast(f.io);
 }
 
@@ -126,11 +129,11 @@ test "fill publishes only actual writes and joins both sides of a gap" {
     var out: Output = .{ .fill = &f, .writer = file.writer(io, &buf) };
     out.writer.interface.vtable = &.{ .drain = drain };
     try out.writer.interface.writeAll("ab");
-    try t.expectEqual(0, f.count);
+    try t.expectEqual(0, f.regions.len);
     try out.writer.interface.flush();
     try file.writePositionalAll(io, "ef", 4);
     publish(&out.writer, 4, 6);
-    try t.expectEqual(2, f.count);
+    try t.expectEqual(2, f.regions.len);
     try f.read(4, buf[0..2]);
     try t.expectEqualStrings("ef", buf[0..2]);
     var canceled = try io.concurrent(Fill.wait, .{ &f, 1, 4 });
@@ -139,10 +142,11 @@ test "fill publishes only actual writes and joins both sides of a gap" {
     defer pending.cancel(io) catch {};
     try file.writePositionalAll(io, "cd", 2);
     publish(&out.writer, 2, 4);
-    try t.expectEqual(1, f.count);
+    try t.expectEqual(1, f.regions.len);
     try pending.await(io);
     try t.expectEqualStrings("bcde", buf[0..4]);
     f.finish(error.HashMismatch);
+    try t.expectEqual(0, f.regions.len);
     try t.expectError(error.HashMismatch, f.read(0, buf[0..1]));
 }
 
@@ -156,13 +160,16 @@ test "fill tracks one bounded window across many rounds" {
             const start = base + j * 2;
             publish(&out.writer, start, start + 1);
         }
-        try std.testing.expectEqual(workers, f.count);
+        try std.testing.expectEqual(workers, f.regions.len);
         for (0..workers) |j| {
             const end = base + 2 * (workers - j);
             publish(&out.writer, end - 1, end);
         }
-        try std.testing.expectEqual(1, f.count);
+        try std.testing.expectEqual(1, f.regions.len);
         try std.testing.expectEqual(0, f.regions[0].start);
         try std.testing.expectEqual(base + 2 * workers, f.regions[0].end);
     }
+    f.finish(100 * 2 * workers);
+    try std.testing.expectEqual(0, f.regions.len);
+    try f.wait(0, 100 * 2 * workers);
 }

@@ -107,7 +107,7 @@ pub const Client = struct {
         /// Verification can still use multiple compute lanes.
         /// Whole-file prefetch scales down for large terms and fast plan requests.
         /// Zero is invalid.
-        window: usize = 8,
+        window: usize = concurrent.default_window,
 
         fn cacheOptions(opts: DownloadOptions, client: *const Client) Cache.ReadOptions {
             return .{ .window = client.requestLimit(opts.window), .chunks = opts.chunks, .compute = client.compute() };
@@ -292,7 +292,7 @@ pub const Client = struct {
             }
         }
         const io = self.http_client.io;
-        const start = if (opts.window > 8 and opts.range == null) std.Io.Timestamp.now(io, .awake) else null;
+        const start = if (opts.window > concurrent.default_window and opts.range == null) std.Io.Timestamp.now(io, .awake) else null;
         var read: recon.Prepared = undefined;
         var owned = try self.fetchPlan(out.id, opts.range, .download, &read);
         defer owned.deinit(self.allocator);
@@ -302,7 +302,7 @@ pub const Client = struct {
         const extra = if (spare) |b| b.borrow(plan.terms.len, &effective) else 0;
         defer if (spare) |b| b.release(extra);
         if (start) |t| {
-            if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = 8;
+            if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = concurrent.default_window;
         }
         return self.restore(&read, out, effective, if (spare) |b| b.flights else null);
     }
@@ -456,7 +456,7 @@ pub const Client = struct {
     /// Supply independent writers and chunk lists and a thread-safe allocator.
     /// Null uses the shared budget or eight requests without a budget.
     pub fn downloadManyConcurrent(self: *Client, outputs: []const Output, limit: ?usize) !void {
-        const max_requests = if (self.budget) |b| @min(limit orelse b.requests, b.requests) else limit orelse 8;
+        const max_requests = if (self.budget) |b| @min(limit orelse b.requests, b.requests) else limit orelse concurrent.default_window;
         if (max_requests == 0) return error.InvalidConcurrency;
         if (outputs.len == 1) {
             var opts = fileOptions(outputs[0]);
