@@ -331,6 +331,8 @@ pub fn consumeFile(
 const Grants = recon.RangeSet(recon.Location);
 
 const Reuse = struct {
+    terms: []const recon.Term = &.{},
+    offsets: ?[]const ?u64 = null,
     selected: Grants = .{},
     repeated: [Grants.capacity]bool = @splat(false),
     cursor: usize = 0,
@@ -402,7 +404,7 @@ const Reuse = struct {
 
     fn deinit(self: *Reuse, a: std.mem.Allocator) void {
         for (self.ranges) |r| {
-            for (r.decoded) |frame| a.free(frame);
+            for (r.decoded) |frame| a.free(frame.bytes);
             a.free(r.decoded);
             a.free(r.hashes);
             a.free(r.offsets);
@@ -419,7 +421,33 @@ const Shared = struct {
     data: []u8,
     offsets: []u32 = &.{},
     hashes: []?hashing.Hash = &.{},
-    decoded: [][]u8 = &.{},
+    decoded: []Decoded = &.{},
+
+    const Decoded = struct {
+        bytes: []u8 = &.{},
+        uses: isize = 0,
+    };
+
+    // A shared grant need not mean shared frames. Mark interval endpoints
+    // so even long repeated terms take constant work to count.
+    fn countUses(r: *Shared, a: std.mem.Allocator, reuse: *const Reuse) !void {
+        const loc = r.location;
+        r.decoded = try a.alloc(Decoded, loc.range.end - loc.range.start);
+        @memset(r.decoded, .{});
+        for (reuse.terms, 0..) |*term, i| {
+            if (reuse.offsets) |base| if (base[i] != null) continue;
+            const span = term.range;
+            if (span.start < loc.range.start or span.end > loc.range.end or
+                !hashing.eql(term.hash, loc.hash)) continue;
+            r.decoded[span.start - loc.range.start].uses += 1;
+            if (span.end < loc.range.end) r.decoded[span.end - loc.range.start].uses -= 1;
+        }
+        var uses: isize = 0;
+        for (r.decoded) |*f| {
+            uses += f.uses;
+            f.uses = uses;
+        }
+    }
 
     fn load(r: *Shared, ctx: *Context, source: *std.Io.Reader) !void {
         const loc = r.location;
@@ -444,18 +472,19 @@ const Shared = struct {
     fn frame(r: *Shared, a: std.mem.Allocator, k: usize, reuse: *Reuse) ![]const u8 {
         const enc = r.data[r.offsets[k]..r.offsets[k + 1]];
         if (xorb.rawFrame(enc)) |raw| return raw;
-        if (r.decoded.len != 0 and r.decoded[k].len != 0) return r.decoded[k];
+        if (r.decoded.len != 0 and r.decoded[k].bytes.len != 0) return r.decoded[k].bytes;
         const size = std.mem.readInt(u24, enc[5..8], .little);
-        const dst = if (size != 0 and size <= constants.max_chunk_size and size <= reuse.budget) dst: {
-            if (r.decoded.len == 0) {
-                r.decoded = try a.alloc([]u8, r.hashes.len);
-                @memset(r.decoded, &.{});
-            }
-            r.decoded[k] = try a.alloc(u8, size);
+        const fits = size != 0 and size <= constants.max_chunk_size and size <= reuse.budget;
+        if (fits and r.decoded.len == 0) try r.countUses(a, reuse);
+        const dst = if (fits and r.decoded[k].uses > 1) dst: {
+            r.decoded[k].bytes = try a.alloc(u8, size);
             reuse.budget -= size;
-            break :dst r.decoded[k];
+            break :dst r.decoded[k].bytes;
         } else dst: {
-            if (reuse.scratch.len == 0) reuse.scratch = try a.alloc(u8, constants.max_chunk_size);
+            if (size > reuse.scratch.len) {
+                const capacity = @min(constants.max_chunk_size, std.ArrayList(u8).growCapacity(size));
+                reuse.scratch = try a.realloc(reuse.scratch, capacity);
+            }
             break :dst reuse.scratch;
         };
         var src: std.Io.Reader = .fixed(enc);
@@ -1092,7 +1121,10 @@ fn consumeTerms(
     var serial = local == null and (limit == 0 or width == 1 or (repeatable and plan.terms.len == 1));
     var largest: u32 = 0;
     var large_local = false;
-    var reuse: Reuse = .{};
+    var reuse = Reuse{
+        .terms = terms,
+        .offsets = if (offsets) |base| base[first..needed] else null,
+    };
     defer reuse.deinit(allocator);
     var run_head: ?*const recon.Term = null;
     for (terms, first..) |*term, i| {
@@ -3280,6 +3312,44 @@ test "late non-adjacent ranges survive a long unique prefix, duplicate grants an
         try std.testing.expectEqualSlices(u8, input[prefix + 1 ..][0..8], sink.buffered());
         try std.testing.expectEqual(opens, source.opens.load(.monotonic));
     }
+}
+
+test "shared compressed ranges keep only frames used by multiple remote terms" {
+    const a = std.testing.allocator;
+    const bytes = &@as([4096]u8, @splat(1));
+    const chunks: [4]xorb.Chunk = @splat(.{ .data = bytes, .hash = hashing.data(bytes) });
+    var obj = try xorb.serialize(a, &chunks, .lz4);
+    defer obj.deinit(a);
+    const loc = recon.Location{
+        .hash = obj.hash,
+        .range = .{ .start = 2, .end = 6 },
+        .url = term_urls[0],
+        .byte_range = .{ .start = 0, .end = obj.body_length - 1 },
+    };
+    const terms = [_]recon.Term{
+        .{ .hash = obj.hash, .range = .{ .start = 2, .end = 4 }, .unpacked_length = 2 * bytes.len },
+        .{ .hash = obj.hash, .range = loc.range, .unpacked_length = 4 * bytes.len },
+        .{ .hash = hashing.zero, .range = loc.range, .unpacked_length = 4 * bytes.len },
+        .{ .hash = obj.hash, .range = .{ .start = 3, .end = 6 }, .unpacked_length = 3 * bytes.len },
+    };
+    var reuse = Reuse{ .terms = &terms, .offsets = &.{ null, 0, null, null } };
+    defer reuse.deinit(a);
+    reuse.note(&loc);
+    reuse.note(&loc);
+    try reuse.prepare(a, obj.body_length + bytes.len);
+    const r = reuse.find(&loc).?;
+    @memcpy(r.data, obj.bytes[0..r.data.len]);
+    r.offsets = try a.alloc(u32, chunks.len + 1);
+    try xorb.indexFrames(r.data, r.offsets);
+
+    // Just one frame fits. The first frame must leave room for the overlap.
+    for ([_]usize{ 0, 1, 1, 2, 3 }) |k| {
+        const frame = try r.frame(a, k, &reuse);
+        try std.testing.expectEqualSlices(u8, bytes, frame);
+        try std.testing.expectEqual(k != 1, frame.ptr == reuse.scratch.ptr);
+    }
+    try std.testing.expectEqual(0, reuse.budget);
+    try std.testing.expect(reuse.scratch.len < 2 * bytes.len);
 }
 
 test "shared compressed ranges clip partial replies, check custom chunks and reuse decoded frames" {
