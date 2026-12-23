@@ -1096,12 +1096,17 @@ pub const DownloadBatch = struct {
 
     const File = struct {
         out: *const Client.Output,
-        plan: recon.Plan,
+        terms: []const recon.Term,
+        locations: []const recon.Location,
         loc: ?*const recon.Location,
         length: u64,
 
+        fn plan(f: File) recon.Plan {
+            return .{ .terms = f.terms, .locations = f.locations, .file_hash = f.out.id };
+        }
+
         fn download(f: *const File, client: *Client, out: *const Client.Output, opts: Client.DownloadOptions, flights: ?*concurrent.Flights) !u64 {
-            var read = recon.Prepared{ .plan = f.plan, .locator = .init(client.allocator, f.plan.locations), .length = f.length };
+            var read = recon.Prepared{ .plan = f.plan(), .locator = .init(client.allocator, f.locations), .length = f.length };
             defer read.deinit();
             return client.restore(&read, out, opts, flights);
         }
@@ -1119,8 +1124,8 @@ pub const DownloadBatch = struct {
             if (order != .eq) return order == .lt;
             if (left.byte_range.?.start != right.byte_range.?.start)
                 return left.byte_range.?.start < right.byte_range.?.start;
-            const x = a.plan.terms[0].range.start;
-            const y = b.plan.terms[0].range.start;
+            const x = a.terms[0].range.start;
+            const y = b.terms[0].range.start;
             if (x != y) return x < y;
             return hashing.order(a.out.id, b.out.id) == .lt;
         }
@@ -1256,88 +1261,157 @@ pub const DownloadBatch = struct {
             const values = response.files.map.get(&hex) orelse return error.NotFound;
             const terms = try parseTerms(allocator, values);
             const loc = if (terms.len == 1) try locator.select(terms[0]) else null;
-            const plan: recon.Plan = .{
-                .terms = terms,
-                .locations = if (loc) |l| l[0..1] else locations,
-                .file_hash = out.id,
-            };
             f.* = .{
                 .out = out,
-                .plan = plan,
+                .terms = terms,
+                .locations = if (loc) |l| l[0..1] else locations,
                 .loc = if (loc != null and loc.?.byte_range != null) loc else null,
-                .length = if (loc != null) terms[0].unpacked_length else try plan.indexedLength(&locator),
+                .length = undefined,
             };
+            f.length = if (loc != null) terms[0].unpacked_length else try f.plan().indexedLength(&locator);
         }
-        if (spare.ordered) return readFiles(client, files, spare);
-        if (!std.sort.isSorted(File, files, {}, File.less)) std.sort.heap(File, files, {}, File.less);
-        try readIndependent(client, files, spare);
+        if (!spare.ordered and !std.sort.isSorted(File, files, {}, File.less)) std.sort.heap(File, files, {}, File.less);
+        try readFiles(client, files, spare);
     }
 
-    fn readIndependent(client: *Client, files: []const File, spare: *Budget) !void {
+    /// One verified file (possibly with copies), a covering grant or adjacent grants.
+    const Read = struct {
+        files: []const File,
+        kind: enum { file, shared, joined },
+
+        fn next(rest: *[]const File) ?Read {
+            const files = rest.*;
+            if (files.len == 0) return null;
+            const f = files[0];
+            var n = if (f.length <= max_bytes) copies(files) else 1;
+            defer rest.* = files[n..];
+            const one = Read{ .kind = .file, .files = files[0..n] };
+            if (n == files.len) return one;
+            const first = f.loc orelse return one;
+
+            // A covering grant can contain gaps. The locator returns the same
+            // entry for identical grants, and decoding only moves forward.
+            if (!std.meta.eql(first.range, f.terms[0].range)) {
+                if (n > 1) return one;
+                while (n < files.len and files[n].loc == first and
+                    files[n].terms[0].range.start >= files[n - 1].terms[0].range.end) n += 1;
+                return if (n == 1) one else .{ .kind = .shared, .files = files[0..n] };
+            }
+
+            // Separate grants can only be joined at exact byte boundaries.
+            const range = first.byte_range.?;
+            var end = range.end;
+            while (n < files.len) {
+                const next_file = files[n];
+                const loc = next_file.loc orelse break;
+                const bytes = loc.byte_range.?;
+                if (end == std.math.maxInt(u64) or bytes.start != end + 1 or
+                    bytes.end - range.start >= max_bytes or !std.meta.eql(loc.range, next_file.terms[0].range) or
+                    !sameSource(first, loc)) break;
+                end = bytes.end;
+                n += if (next_file.length <= max_bytes) copies(files[n..]) else 1;
+            }
+            return if (n == one.files.len) one else .{ .kind = .joined, .files = files[0..n] };
+        }
+
+        fn sameSource(a: *const recon.Location, b: *const recon.Location) bool {
+            return hashing.eql(a.hash, b.hash) and std.mem.eql(u8, a.url, b.url);
+        }
+
+        fn shares(r: Read, next_file: File) bool {
+            return sameSource(r.files[0].loc orelse return false, next_file.loc orelse return false);
+        }
+
+        fn copies(files: []const File) usize {
+            var n: usize = 1;
+            while (n < files.len and hashing.eql(files[0].out.id, files[n].out.id)) n += 1;
+            return n;
+        }
+
+        fn run(r: Read, client: *Client, spare: *Budget) !void {
+            var files = r.files;
+            while (files.len != 0) {
+                if (r.kind != .file and files.len > 1 and try readRange(client, files, r.kind == .joined)) return;
+
+                // If the server refuses a join, use the original grant and retry the suffix.
+                const f = files[0];
+                var opts = Client.fileOptions(f.out.*);
+                const extra = spare.borrow(f.terms.len, &opts);
+                defer spare.release(extra);
+                const n = if (r.kind == .file) files.len else copies(files);
+                if (n > 1) {
+                    try writeCopies(client, files[0..n], @intCast(f.length), null, opts.window);
+                } else {
+                    _ = try f.download(client, f.out, opts, spare.flights);
+                }
+                files = files[n..];
+            }
+        }
+    };
+
+    fn readFiles(client: *Client, files: []const File, spare: *Budget) !void {
+        var buf: [limit]Read = undefined;
+        var pending_files = files;
+        if (spare.window == null or spare.ordered) {
+            while (Read.next(&pending_files)) |read| try read.run(client, spare);
+            return;
+        }
+        // Size the worker pool by file spans, then balance its actual reads.
+        // A wide grant should not cause extra connections for the other files.
+        const workers = @max(2, spare.window.?);
+        var width: usize = 1;
+        var split = files.len - @divCeil(files.len, workers);
+        var count: usize = 0;
+        while (Read.next(&pending_files)) |read| {
+            buf[count] = read;
+            count += 1;
+            const left = pending_files.len;
+            if (left != 0 and left <= split and !read.shares(pending_files[0])) {
+                split = left - @divCeil(left, workers - width);
+                width += 1;
+            }
+        }
+        const reads = buf[0..count];
+        if (width == 1) return readGroup(client, reads, spare, false);
         const Completion = union(enum) { done: anyerror!void };
         var slots: [limit - 1]Completion = undefined;
         var jobs = std.Io.Select(Completion).init(client.http_client.io, &slots);
         defer jobs.cancelDiscard();
         var pending: usize = 0;
-        // Split the remaining files evenly across this batch's share of workers.
         // A late release can still help a worker that started alone.
-        var width = @max(2, spare.window orelse 1);
-        var rest = files;
+        var rest = reads;
+        var left = files.len;
         while (rest.len != 0) {
             const idle = spare.idle.load(.monotonic);
-            var end: usize = if (idle == 0) 1 else @divCeil(rest.len, @min(width, idle + 1));
-            while (end < rest.len and share(rest[end - 1], rest[end])) end += 1;
+            const n = @min(width, idle + 1);
+            const requests = if (idle == 0) 1 else @divCeil(rest.len, n);
+            const outputs = @divCeil(left, n);
+            var end: usize = 1;
+            var used = rest[0].files.len;
+            while (end < rest.len) : (end += 1) {
+                // Stop at the file quota only if the other workers can fit the remaining reads.
+                const full = end >= requests or (used >= outputs and rest.len - end <= (n - 1) * requests);
+                if (full and !rest[end - 1].shares(rest[end].files[0])) break;
+                used += rest[end].files.len;
+            }
             if (idle == 0 or end == rest.len) {
-                try readFiles(client, rest[0..end], spare);
+                try readGroup(client, rest[0..end], spare, false);
             } else {
                 if (spare.idle.cmpxchgWeak(idle, idle - 1, .monotonic, .monotonic) != null) continue;
-                const args = .{ client, rest[0..end], spare };
+                const args = .{ client, rest[0..end], spare, true };
                 jobs.concurrent(.done, readGroup, args) catch jobs.async(.done, readGroup, args);
                 pending += 1;
                 width -= 1;
             }
+            left -= used;
             rest = rest[end..];
         }
         for (0..pending) |_| try (try jobs.await()).done;
     }
 
-    fn readGroup(client: *Client, files: []const File, spare: *Budget) anyerror!void {
-        defer spare.release(1);
-        try readFiles(client, files, spare);
-    }
-
-    fn share(a: File, b: File) bool {
-        if (hashing.eql(a.out.id, b.out.id)) return true;
-        const x = a.loc orelse return false;
-        const y = b.loc orelse return false;
-        return hashing.eql(x.hash, y.hash) and std.mem.eql(u8, x.url, y.url);
-    }
-
-    fn readFiles(client: *Client, files: []const File, spare: *Budget) anyerror!void {
-        var i: usize = 0;
-        while (i < files.len) {
-            const count = try readRangeRun(client, files[i..]);
-            if (count != 0) {
-                i += count;
-                continue;
-            }
-            const f = files[i];
-            const plan = &f.plan;
-            var opts = Client.fileOptions(f.out.*);
-            const extra = spare.borrow(plan.terms.len, &opts);
-            defer spare.release(extra);
-            var end = i + 1;
-            while (end < files.len and hashing.eql(f.out.id, files[end].out.id)) end += 1;
-            if (end > i + 1) {
-                if (f.length <= max_bytes) {
-                    try writeCopies(client, files[i..end], @intCast(f.length), null, opts.window);
-                    i = end;
-                    continue;
-                }
-            }
-            _ = try f.download(client, f.out, opts, spare.flights);
-            i += 1;
-        }
+    fn readGroup(client: *Client, reads: []const Read, spare: *Budget, borrowed: bool) anyerror!void {
+        defer if (borrowed) spare.release(1);
+        for (reads) |read| try read.run(client, spare);
     }
 
     fn writeCopies(
@@ -1357,7 +1431,7 @@ pub const DownloadBatch = struct {
             if (f.out.chunks != null) break &chunks;
         } else null;
         if (source) |src| {
-            try readFileTerm(client, src.decoder, src.response, first.plan.terms[0], first.loc.?.range.start, .{
+            try readFileTerm(client, src.decoder, src.response, first.terms[0], first.loc.?.range.start, .{
                 .writer = &sink,
                 .id = first.out.id,
                 .chunks = capture,
@@ -1369,72 +1443,6 @@ pub const DownloadBatch = struct {
             if (f.out.chunks) |list| try list.appendSlice(client.allocator, chunks.items);
             try f.out.writer.writeAll(sink.buffered());
             if (i != 0) metrics.download(client.stats, sink.end, sink.end, true);
-        }
-    }
-
-    fn readRangeRun(
-        client: *Client,
-        files: []const File,
-    ) !usize {
-        if (files.len < 2) return 0;
-        const first = files[0].loc orelse return 0;
-        var range = first.byte_range.?;
-        const length = try rangeLength(range);
-
-        var count: usize = 1;
-        while (count < files.len) : (count += 1) {
-            const next = files[count].loc orelse break;
-            if (!sameLocation(first.*, next.*) or
-                files[count].plan.terms[0].range.start < files[count - 1].plan.terms[0].range.end) break;
-        }
-        if (count > 1) {
-            try readShared(client, first.*, files[0..count]);
-            return count;
-        }
-
-        if (length > max_bytes or !std.meta.eql(first.range, files[0].plan.terms[0].range)) return 0;
-        while (count < files.len) : (count += 1) {
-            const next = files[count].loc orelse break;
-            const bytes = next.byte_range.?;
-            if (hashing.eql(files[count].out.id, files[count - 1].out.id)) {
-                if (files[count].plan.terms[0].unpacked_length > max_bytes) break;
-                continue;
-            }
-            if (!std.meta.eql(next.range, files[count].plan.terms[0].range) or
-                range.end == std.math.maxInt(u64) or bytes.start != range.end + 1 or
-                bytes.end - range.start >= max_bytes or !hashing.eql(next.hash, first.hash) or
-                !std.mem.eql(u8, first.url, next.url)) break;
-            range.end = bytes.end;
-        }
-        if (count <= 1) return 0;
-        if (try readJoined(client, first.*, range, files[0..count])) return count;
-        return 0;
-    }
-
-    fn sameLocation(a: recon.Location, b: recon.Location) bool {
-        return std.meta.eql(a.range, b.range) and std.meta.eql(a.byte_range, b.byte_range) and
-            hashing.eql(a.hash, b.hash) and std.mem.eql(u8, a.url, b.url);
-    }
-
-    /// The same authorized response covers these files in forward chunk order
-    fn readShared(
-        client: *Client,
-        loc: recon.Location,
-        files: []const File,
-    ) !void {
-        const reader = try ResponseStream.open(client, .{
-            .hash = loc.hash,
-            .url = loc.url,
-            .byte_range = loc.byte_range,
-        }, true);
-        defer ResponseStream.close(reader);
-        var decoder: xorb.Decoder = .{ .allocator = client.allocator, .source = reader };
-        defer decoder.clearAndFree();
-        var cursor = loc.range.start;
-        for (files) |f| {
-            const term = f.plan.terms[0];
-            try readFileTerm(client, &decoder, reader, term, cursor, f.out.*);
-            cursor = term.range.end;
         }
     }
 
@@ -1474,32 +1482,39 @@ pub const DownloadBatch = struct {
         metrics.download(client.stats, result.bytes, 0, true);
     }
 
-    fn readJoined(
-        client: *Client,
-        first: recon.Location,
-        range: stream.ByteRange,
-        files: []const File,
-    ) !bool {
-        const reader = ResponseStream.open(
-            client,
-            .{ .hash = first.hash, .url = first.url, .byte_range = range },
-            true,
-        ) catch |err| switch (err) {
-            error.BadRequest, error.Forbidden, error.RangeNotSatisfiable, error.InvalidResponse => return false,
+    fn readRange(client: *Client, files: []const File, joined: bool) !bool {
+        const first = files[0].loc.?;
+        var response: ResponseStream = .{ .client = client, .verify_file = true };
+        const reader = ResponseStream.openBorrowed(&response, .{
+            .hash = first.hash,
+            .url = first.url,
+            .byte_range = .{ .start = first.byte_range.?.start, .end = files[files.len - 1].loc.?.byte_range.?.end },
+        }) catch |err| switch (err) {
+            error.BadRequest, error.Forbidden, error.RangeNotSatisfiable, error.InvalidResponse => if (joined) return false else return err,
             else => return err,
         };
-        defer ResponseStream.close(reader);
+        defer ResponseStream.closeBorrowed(&response, reader);
+        var decoder: xorb.Decoder = .{ .allocator = client.allocator, .source = reader };
+        defer decoder.clearAndFree();
+        if (!joined) {
+            var cursor = first.range.start;
+            for (files) |f| {
+                const term = f.terms[0];
+                try readFileTerm(client, &decoder, reader, term, cursor, f.out.*);
+                cursor = term.range.end;
+            }
+            return true;
+        }
+
         var buffer: [4096]u8 = undefined;
         var limited: std.Io.Reader.Limited = undefined;
-        var decoder: xorb.Decoder = .{ .allocator = client.allocator, .source = &limited.interface };
-        defer decoder.clearAndFree();
+        decoder.source = &limited.interface;
         var i: usize = 0;
         while (i < files.len) {
             const f = files[i];
-            const term = f.plan.terms[0];
+            const term = f.terms[0];
             const loc = f.loc.?;
-            var end = i + 1;
-            while (end < files.len and hashing.eql(f.out.id, files[end].out.id)) end += 1;
+            const end = i + Read.copies(files[i..]);
             limited = .init(
                 reader,
                 .limited64(try rangeLength(loc.byte_range.?)),
@@ -3127,11 +3142,12 @@ test "failed plans return their range slots" {
     var terms = [_]recon.Term{ term, term, term };
     const file: DownloadBatch.File = .{
         .out = &.{ .id = hashing.zero, .writer = &writer },
-        .plan = .{ .terms = &terms, .locations = &.{}, .file_hash = hashing.zero },
+        .terms = &terms,
+        .locations = &.{},
         .loc = null,
         .length = terms.len,
     };
-    try std.testing.expectError(error.MissingLocation, DownloadBatch.readIndependent(&client, &.{file}, &budget));
+    try std.testing.expectError(error.MissingLocation, DownloadBatch.readFiles(&client, &.{file}, &budget));
     try std.testing.expectEqual(3, budget.idle.load(.monotonic));
 }
 
@@ -3180,6 +3196,53 @@ test "shared downloads lend verified bytes and fall back when the cache is pinne
     try std.testing.expectEqual(0, cache.stats().entries);
 }
 
+test "batch reads split at byte gaps and retry rejected joins without duplicating output" {
+    const support = @import("test_support");
+    const t = std.testing;
+    const frame = "\x00\x01\x00\x00\x00\x01\x00\x00";
+    const replies = [_]support.HttpResponse{
+        .{ .status = .forbidden },
+        .{ .body = frame ++ "a" },
+        .{ .body = frame ++ "b" ++ frame ++ "c" },
+    };
+    var server = try support.Loopback.init(t.allocator, t.io, &replies);
+    defer server.deinit();
+    const url = try server.objectUrl(t.allocator);
+    defer t.allocator.free(url);
+    var client = try Client.init(t.allocator, t.io, server.origin, "");
+    defer client.deinit();
+    var buf: [4]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    var outputs: [3]Client.Output = undefined;
+    var terms: [3]recon.Term = undefined;
+    var locations: [3]recon.Location = undefined;
+    var files: [3]DownloadBatch.File = undefined;
+    for (&files, &outputs, &terms, &locations, "abc", 0..) |*f, *out, *term, *loc, byte, i| {
+        const start: u32 = @intCast(i);
+        const id = try hashing.file(t.allocator, &.{.{ .hash = hashing.data(&.{byte}), .size = 1 }});
+        out.* = .{ .id = id, .writer = &writer };
+        term.* = .{ .hash = hashing.zero, .range = .{ .start = start, .end = start + 1 }, .unpacked_length = 1 };
+        loc.* = .{ .hash = term.hash, .range = term.range, .url = url, .byte_range = .{ .start = i * 9, .end = i * 9 + 8 } };
+        f.* = .{ .out = out, .terms = term[0..1], .locations = loc[0..1], .loc = loc, .length = 1 };
+    }
+    var rest: []const DownloadBatch.File = &files;
+    locations[0].byte_range.?.end = 7;
+    try t.expectEqual(.file, DownloadBatch.Read.next(&rest).?.kind);
+    try t.expectEqual(.joined, DownloadBatch.Read.next(&rest).?.kind);
+    try t.expect(DownloadBatch.Read.next(&rest) == null);
+
+    locations[0].byte_range.?.end = 8;
+    try server.start();
+    var spare: DownloadBatch.Budget = .{ .ordered = true };
+    try DownloadBatch.readFiles(&client, &.{ files[0], files[0], files[1], files[2] }, &spare);
+    try server.finish();
+    try t.expectEqualStrings("aabc", writer.buffered());
+    try t.expectEqual(3, server.exchanges.items.len);
+    try t.expectEqualStrings("bytes=0-26", server.exchanges.items[0].range.?);
+    try t.expectEqualStrings("bytes=0-8", server.exchanges.items[1].range.?);
+    try t.expectEqualStrings("bytes=9-26", server.exchanges.items[2].range.?);
+}
+
 test "independent reads borrow a worker released after the first group" {
     const Sink = struct {
         writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
@@ -3224,12 +3287,13 @@ test "independent reads borrow a worker released after the first group" {
         out.* = .{ .id = id, .writer = writer };
         file.* = .{
             .out = out,
-            .plan = .{ .terms = term[0..1], .locations = loc[0..1], .file_hash = id },
+            .terms = term[0..1],
+            .locations = loc[0..1],
             .loc = null,
             .length = term.unpacked_length,
         };
     }
-    try DownloadBatch.readIndependent(&client, &files, &spare);
+    try DownloadBatch.readFiles(&client, &files, &spare);
     try std.testing.expectEqualStrings("c", last.buffered());
     try std.testing.expectEqual(1, spare.idle.load(.monotonic));
 }
