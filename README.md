@@ -63,7 +63,8 @@ Pass the raw token. The client adds `Bearer`. Use `xet.hash.toHex` and
 `xet.hash.fromHex` to convert between binary IDs and their 64-digit Xet
 form.
 
-Whole-file downloads verify the file ID. A failure can arrive after
+Whole-file downloads hash the decoded chunks at their stored Xorb
+boundaries and verify the resulting file ID. A failure can arrive after
 bytes reach the writer. For a local file, write to a temporary file and
 publish it only after the download and flush succeed. Range reads alone
 cannot verify the whole file.
@@ -318,10 +319,9 @@ batch failure.
 Concurrent positional downloads can also share an exact Xorb chunk range
 across different file IDs. Keep the output files open and exclusive
 until the call returns. Readers copy blocks from the first output as
-they land. Each file checks its own root and resolves its own split
-chunks. The batch tracks up to 64 ranges and 8,192 complete chunk
-hashes. It retains no decoded blocks for this purpose. When all slots
-are busy, a new range can still proceed independently.
+they land. Each file checks its own root. The batch shares up to 64
+ranges and 8,192 chunk hashes without retaining decoded blocks. If
+either limit is reached, new ranges can proceed independently.
 
 An attached decoded cache still handles plans it can admit. Ordered
 writers and local repairs that may rewind keep their existing paths.
@@ -380,10 +380,10 @@ divides hashing lanes across the remote window. With eight or more
 workers, each verifies its own frames inline. An explicit compute policy
 keeps its own runtime and lane count.
 
-A slot is reused once its hashes have been merged in file order. For
-split chunks, Xet reads back the affected bytes until chunk boundaries
-agree again. One 128 KiB scratch buffer is allocated on the first split.
-This works with or without `.chunks` and avoids fetching the file again.
+A slot is reused once its hashes have been merged in file order. Local
+bytes without stored boundaries still use the chunker. If a local range
+ends inside a chunk, Xet reads back the affected bytes using up to 128
+KiB of scratch until the boundaries agree again.
 
 Write-only files use the ordered path from the first request. Keep the
 output exclusive to the download. Flush after success and discard the
@@ -926,10 +926,17 @@ inclusive byte range in the encoded object.
 
 ## Choose chunk boundaries
 
-Use the default boundaries for Hub files. Changing chunk boundaries can
-change the Xet ID of the same bytes. If you control both ends, pass the
-same strategy on upload and verification. For fixed boundaries use `var
-fixed = try xet.chunker.Fixed.init(16 << 10);` and `fixed.strategy()`.
+The same bytes can have different Xet IDs with different chunk
+boundaries. Leave `.strategy` unset for Hub downloads. The stored frames
+include the original boundaries, even when the uploader used a custom
+detector.
+
+If a custom source splits the bytes differently, pass the original
+strategy when streaming. On an ID mismatch, a complete output buffer, a
+pinned cache view or a readable positional worker output also allows a
+local check with the default chunker. This never reopens the source. For
+fixed boundaries use `var fixed = try xet.chunker.Fixed.init(16 << 10);`
+and `fixed.strategy()`.
 
 A custom detector only needs a public `next` method. This one cuts at
 newlines.
@@ -947,17 +954,17 @@ const Lines = struct {
 var lines: Lines = .{};
 const strategy = xet.chunker.Strategy.init(&lines);
 const file = try client.upload(reader, .{ .pack = .{ .strategy = strategy } });
-_ = try client.download(file.file_hash, writer, .{ .strategy = strategy });
+_ = try client.download(file.file_hash, writer, .{});
 try writer.flush();
 ```
 
 The first slice holds earlier bytes of the current chunk. Return a
 positive offset in the new input or `null` to continue. Xet cuts at 128
 KiB and calls an optional public `reset()` before a file and after every
-chunk. Keep the detector alive and at a stable address. In a batch, set
-`.strategy` on each custom output and give each active file its own
-detector. These files skip the canonical cache and local base reuse and
-are verified independently.
+chunk. Keep the detector alive and at a stable address. If you override
+`.strategy` on download, give each active file its own detector. These
+files skip the decoded cache and local base reuse and are verified
+independently.
 
 ## Share an execution budget
 

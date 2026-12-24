@@ -1,5 +1,4 @@
-//! Recomputes the Xet file ID while streaming bytes, optionally forwarding them to a
-//! writer.
+//! File identities from stored Xorb chunks or locally chunked bytes.
 
 const std = @import("std");
 const Io = std.Io;
@@ -14,9 +13,6 @@ pub const parallel_threshold = 4 * 1024 * 1024;
 
 /// Number of decoded frames verified in one group
 pub const frame_group = 16;
-
-/// Maximum number of chunk boundaries to check in a coalesced local read.
-pub const local_frames = 64;
 
 /// A worker records complete chunks. Only the file verifier builds the tree.
 pub const Collector = struct {
@@ -37,17 +33,13 @@ pub const Collector = struct {
         try feed(self, input, false);
     }
 
-    pub fn updateFrames(self: *Collector, compute: Compute, input: []const u8, ends: []const u64) anyerror!void {
-        return feedFrames(frame_group, self, compute, input, ends);
-    }
-
     pub fn finish(self: *Collector) !void {
         try feed(self, &.{}, true);
     }
 };
 
-/// Feed bytes through `update` to hash them, or through the writer to forward them as
-/// well. Call `finish` to compare the resulting ID.
+/// Hash decoded frames at their stored boundaries. Raw bytes from scans and
+/// explicit strategies go through the chunker instead.
 pub const Verifier = struct {
     /// Allocator used for buffered chunk tails
     allocator: std.mem.Allocator,
@@ -59,13 +51,8 @@ pub const Verifier = struct {
     chunk_limit: usize = std.math.maxInt(usize),
     /// Optional writer that receives every forwarded byte
     output: ?*std.Io.Writer = null,
-    interface: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
-    remaining: ?usize = null,
-    /// First error raised inside the writer interface
-    error_value: ?anyerror = null,
+    direct: std.Io.Writer = .fixed(&.{}),
 
-    /// Creates a verifier that forwards to `output`.
-    /// A null `strategy` verifies the canonical Xet file identity.
     pub fn initWith(
         allocator: std.mem.Allocator,
         output: ?*std.Io.Writer,
@@ -86,43 +73,16 @@ pub const Verifier = struct {
         self.chunker.deinit(self.allocator);
     }
 
-    /// For one complete file, let the decoder fill the output before hashing it.
-    pub fn wholeWriter(self: *Verifier, size: usize) *std.Io.Writer {
+    /// Keep a small file in the writer's spare capacity until its ID matches.
+    pub fn wholeWriter(self: *Verifier, size: usize) *Io.Writer {
         const out = self.output.?;
-        if (self.chunker.strategy == null and size != 0) {
-            if (size <= out.unusedCapacityLen())
-                self.interface = .fixed(out.unusedCapacitySlice()[0..size])
-            else
-                self.remaining = size;
-        }
-        return &self.interface;
+        if (size > out.unusedCapacityLen()) return out;
+        self.direct = .fixed(out.unusedCapacitySlice()[0..size]);
+        return &self.direct;
     }
 
-    /// Returns the first recorded error, or `err`
     pub fn failure(self: *const Verifier, err: anyerror) anyerror {
-        if (err == error.WriteFailed and self.interface.buffer.len != 0) return error.SizeMismatch;
-        return self.error_value orelse err;
-    }
-
-    fn drain(
-        interface: *std.Io.Writer,
-        data: []const []const u8,
-        splat: usize,
-    ) std.Io.Writer.Error!usize {
-        const self: *Verifier = @alignCast(@fieldParentPtr("interface", interface));
-        for (data[0 .. data.len - 1]) |bytes| {
-            self.write(bytes) catch |err| {
-                self.error_value = err;
-                return error.WriteFailed;
-            };
-        }
-        for (0..splat) |_| {
-            self.write(data[data.len - 1]) catch |err| {
-                self.error_value = err;
-                return error.WriteFailed;
-            };
-        }
-        return std.Io.Writer.countSplat(data, splat);
+        return if (err == error.WriteFailed and self.direct.buffer.len != 0) error.SizeMismatch else err;
     }
 
     /// Adds `input` to the running identity without forwarding it
@@ -130,7 +90,7 @@ pub const Verifier = struct {
         try feed(self, input, false);
     }
 
-    /// Accept a verified chunk at a known canonical boundary.
+    /// Append one complete chunk in file order.
     pub fn addNode(self: *Verifier, node: hashing.Node) !void {
         std.debug.assert(self.chunker.pending.items.len == 0 or self.chunker.returned_pending);
         try self.nodes.add(node);
@@ -141,14 +101,11 @@ pub const Verifier = struct {
 
     fn hashFrame(input: []const u8, ends: []const u64, frames: []hashing.Node, i: usize) void {
         const begin: usize = if (i == 0) 0 else @intCast(ends[i - 1]);
-        const frame = input[begin..@intCast(ends[i])];
-        frames[i] = if (chunker.isCompleteChunk(frame))
-            .{ .hash = hashing.data(frame), .size = frame.len }
-        else
-            .{ .hash = undefined, .size = 0 };
+        const bytes = input[begin..@intCast(ends[i])];
+        frames[i] = .{ .hash = hashing.data(bytes), .size = bytes.len };
     }
 
-    /// One slot per decoded frame. A zero size requires normal streaming verification.
+    /// The decoder has already delimited every original chunk, including short ones.
     pub fn prepareFrames(compute: ?Compute, input: []const u8, ends: []const u64, frames: []hashing.Node) anyerror!void {
         if (frames.len != ends.len) return error.SizeMismatch;
         try validateFrames(input, ends);
@@ -169,33 +126,33 @@ pub const Verifier = struct {
         if (prev != input.len) return error.SizeMismatch;
     }
 
-    /// Uses offsets produced by the frame decoder to check canonical cuts and hash in parallel.
+    /// Hashes a group of decoded chunks in parallel.
     pub fn updateFrames(self: *Verifier, compute: Compute, input: []const u8, ends: []const u64) anyerror!void {
-        return feedFrames(frame_group, self, compute, input, ends);
-    }
-
-    fn write(self: *Verifier, input: []const u8) !void {
-        // The last frame can be hashed directly, including its short final chunk.
-        if (self.remaining) |*left| {
-            if (input.len > left.*) return error.SizeMismatch;
-            left.* -= input.len;
+        if (ends.len > frame_group) return error.SizeMismatch;
+        if (self.chunker.strategy != null or self.partial()) {
+            try Verifier.validateFrames(input, ends);
+            return feedBatch(self, compute, input);
         }
-        try feed(self, input, self.remaining == 0);
-        if (self.output) |output| try output.writeAll(input);
+        var nodes: [frame_group]hashing.Node = undefined;
+        const frames = nodes[0..ends.len];
+        try Verifier.prepareFrames(compute, input, ends, frames);
+        for (frames) |node| try self.addNode(node);
     }
 
-    /// Reuses a hash only for the same immutable frame at a canonical chunk boundary.
+    pub fn frame(self: *Verifier, input: []const u8) !void {
+        var cached: ?hashing.Hash = null;
+        try self.updateFrame(input, &cached);
+    }
+
+    /// Cache only the hash of an immutable decoded frame.
     pub fn updateFrame(self: *Verifier, input: []const u8, cached: *?hashing.Hash) !void {
-        if (self.chunker.strategy == null and
-            (self.chunker.pending.items.len == 0 or self.chunker.returned_pending))
-        {
-            if (cached.* == null and chunker.isCompleteChunk(input)) cached.* = hashing.data(input);
-            if (cached.*) |hash| {
-                try self.addNode(.{ .hash = hash, .size = input.len });
-                return;
-            }
-        }
-        try self.update(input);
+        if (self.chunker.strategy != null or self.partial()) return self.update(input);
+        if (cached.* == null) cached.* = hashing.data(input);
+        try self.addNode(.{ .hash = cached.*.?, .size = input.len });
+    }
+
+    fn partial(self: *const Verifier) bool {
+        return self.chunker.pending.items.len != 0 and !self.chunker.returned_pending;
     }
 
     /// Adds `count` copies of a term and forwards their bytes. When the term starts on
@@ -211,28 +168,40 @@ pub const Verifier = struct {
 
     /// Checks a decoded term without forwarding it to the output.
     pub fn updateTerm(self: *Verifier, input: []const u8, nodes: []const hashing.Node) !void {
-        if (self.chunker.strategy != null or
-            (self.chunker.pending.items.len != 0 and !self.chunker.returned_pending))
-            return self.update(input);
+        if (self.chunker.strategy != null or self.partial()) return self.update(input);
         var covered: usize = 0;
         for (nodes) |node| {
             try self.addNode(node);
             covered += @intCast(node.size);
         }
-        try self.update(input[covered..]);
+        if (covered != input.len) try self.update(input[covered..]);
+    }
+
+    /// Discard just this file's nodes before checking a re-framed source.
+    pub fn restart(self: *Verifier) void {
+        if (self.chunks) |list| list.shrinkRetainingCapacity(list.items.len - @as(usize, @intCast(self.nodes.leaves)));
+        self.nodes.reset();
+        self.chunker.reset();
     }
 
     /// Adds the last chunk and checks the identity against `expected`.
     /// Returns `error.HashMismatch` when the bytes do not match.
     pub fn finish(self: *Verifier, expected: hashing.Hash) !void {
-        const bytes = self.interface.buffered();
-        try self.finishWith(bytes, expected);
-        if (bytes.len != 0) self.output.?.advance(bytes.len);
+        if (self.partial()) try feed(self, &.{}, true);
+        if (!hashing.eql(expected, try self.nodes.fileHash())) {
+            // A source can split canonical chunks across frames. Retry only
+            // from retained bytes, never by opening the source twice.
+            if (self.output == null or self.chunker.strategy != null) return error.HashMismatch;
+            const data = if (self.direct.end != 0) self.direct.buffered() else self.output.?.buffered();
+            if (self.nodes.size > data.len) return error.HashMismatch;
+            try self.checkBytes(data[data.len - @as(usize, @intCast(self.nodes.size)) ..], expected);
+        }
+        if (self.direct.end != 0) self.output.?.advance(self.direct.end);
     }
 
-    /// The final buffer stays valid through verification, including its last short chunk.
-    pub fn finishWith(self: *Verifier, bytes: []const u8, expected: hashing.Hash) !void {
-        try feed(self, bytes, true);
+    pub fn checkBytes(self: *Verifier, data: []const u8, expected: hashing.Hash) !void {
+        self.restart();
+        try feed(self, data, true);
         if (!hashing.eql(expected, try self.nodes.fileHash())) return error.HashMismatch;
     }
 };
@@ -259,7 +228,6 @@ pub const File = struct {
     // Only a whole-file scan ends the last chunk. A local range leaves it open.
     pub fn scan(src: File, dest: *Verifier, size: u64, buffer: []u8, writer: ?*Io.Writer, opts: struct {
         compute: Compute,
-        ends: ?[]const u64 = null,
         chunks: ?*std.ArrayList(chunker.Chunk) = null,
         progress: ?*std.atomic.Value(u64) = null,
     }) !void {
@@ -274,10 +242,7 @@ pub const File = struct {
             const overlap = next.len != 0 or (!src.whole and opts.compute.width(part.len) > 1);
             var job = if (overlap) src.io.async(advance, .{ src, offset, next, writer, part }) else null;
             errdefer if (job) |*work| work.cancel(src.io) catch {};
-            if (opts.ends) |ends| {
-                std.debug.assert(!src.whole and size == part.len);
-                try feedFrames(local_frames, dest, opts.compute, part, ends);
-            } else try collect(dest, opts.compute, part, src.whole and offset == size, opts.chunks);
+            try collect(dest, opts.compute, part, src.whole and offset == size, opts.chunks);
             if (job) |*work| try work.await(src.io) else if (writer) |out| try out.writeAll(part);
             if (opts.progress) |p| metrics.add(p, part.len);
             spare = part;
@@ -311,58 +276,10 @@ fn collect(dest: anytype, compute: ?Compute, input: []const u8, final: bool, chu
     }
 }
 
-fn feedFrames(comptime capacity: usize, dest: anytype, compute: Compute, input: []const u8, ends: []const u64) !void {
-    if (ends.len > capacity or dest.chunker.strategy != null or compute.width(input.len) == 1 or
-        (dest.chunker.pending.items.len != 0 and !dest.chunker.returned_pending))
-    {
-        try Verifier.validateFrames(input, ends);
-        return feedBatch(dest, compute, input);
-    }
-    var nodes: [capacity]hashing.Node = undefined;
-    const frames = nodes[0..ends.len];
-    try Verifier.prepareFrames(compute, input, ends, frames);
-    var pos: usize = 0;
-    for (frames, ends) |node, end| {
-        if (node.size == 0) continue;
-        // Rechunk the gap. A prepared hash is usable only at a canonical cut.
-        const start: usize = @intCast(end - node.size);
-        while (pos < start) {
-            const result = try dest.chunker.next(dest.allocator, input[pos..], false);
-            const chunk = result.chunk orelse return;
-            try dest.addNode(chunk.node());
-            pos += result.consumed;
-        }
-        if (pos != start) continue;
-        try dest.addNode(node);
-        pos = @intCast(end);
-    }
-    if (pos < input.len) try feedBatch(dest, compute, input[pos..]);
-}
-
-test "verifier writer preserves allocation failures and releases pending input" {
-    const support = @import("test_support");
-    var tracker = support.TrackingAllocator{ .backing = std.testing.allocator, .fail_at = 0 };
-    defer tracker.deinit();
-    var verifier = Verifier.initWith(tracker.allocator(), null, null);
+test "verifier preserves allocation failures and releases pending input" {
+    var verifier = Verifier.initWith(std.testing.failing_allocator, null, null);
     defer verifier.deinit();
-    try std.testing.expectError(error.WriteFailed, verifier.interface.writeAll("pending"));
-    try std.testing.expectEqual(error.OutOfMemory, verifier.failure(error.WriteFailed));
-    try std.testing.expectEqual(@as(usize, 0), tracker.outstanding());
-}
-
-test "verifier writer consumes every splat repetition once" {
-    const allocator = std.testing.allocator;
-    var bytes: [9]u8 = undefined;
-    var output: std.Io.Writer = .fixed(&bytes);
-    var verifier = Verifier.initWith(allocator, &output, null);
-    defer verifier.deinit();
-    var parts = [_][]const u8{"abc"};
-    try verifier.interface.writeSplatAll(&parts, 3);
-    try verifier.finish(try hashing.file(allocator, &.{.{
-        .hash = hashing.data("abcabcabc"),
-        .size = 9,
-    }}));
-    try std.testing.expectEqualStrings("abcabcabc", output.buffered());
+    try std.testing.expectError(error.OutOfMemory, verifier.update("pending"));
 }
 
 test "a term beginning mid-chunk is verified with the preceding bytes" {
@@ -372,7 +289,7 @@ test "a term beginning mid-chunk is verified with the preceding bytes" {
     @memset(data, 0x77);
     var scalar = Verifier.initWith(allocator, null, null);
     defer scalar.deinit();
-    try scalar.write(data);
+    try scalar.update(data);
     const expected = try scalar.nodes.fileHash();
     var checked = Verifier.initWith(allocator, null, null);
     defer checked.deinit();
@@ -391,42 +308,32 @@ test "invalid frame offsets leave the verifier unchanged" {
     try v.finish(hashing.zero);
 }
 
-test "worker keeps a split chunk pending until file EOF" {
+test "a worker hashes every stored frame including short interior chunks" {
     const a = std.testing.allocator;
     const size = @import("constants.zig").max_chunk_size;
     const input = try a.alloc(u8, 4 * size + 1);
     defer a.free(input);
     @memset(input, 0x77);
-    var nodes: std.ArrayList(hashing.Node) = .empty;
-    defer nodes.deinit(a);
-    var worker: Collector = .{ .allocator = a, .chunks = &nodes };
-    defer worker.deinit();
-
     const ends = [_]u64{ size, 2 * size, 2 * size + 1, 3 * size, 4 * size, input.len };
-    try worker.updateFrames(.{ .io = std.testing.io }, input, &ends);
-    try std.testing.expectEqual(4, nodes.items.len);
-    try worker.finish();
-    const expected = try chunker.chunkBuffer(a, input);
-    defer a.free(expected);
-    try std.testing.expectEqual(expected.len, nodes.items.len);
-    for (expected, nodes.items) |chunk, node|
-        try std.testing.expectEqual(hashing.Node{ .hash = chunk.hash, .size = chunk.data.len }, node);
+    var nodes: [ends.len]hashing.Node = undefined;
+    try Verifier.prepareFrames(.{ .io = std.testing.io }, input, &ends, &nodes);
+    var start: usize = 0;
+    for (ends, nodes) |end, node| {
+        try std.testing.expectEqual(hashing.Node{ .hash = hashing.data(input[start..end]), .size = end - start }, node);
+        start = end;
+    }
 }
 
-test "cached frames preserve canonical cuts and manifest across a partial chunk" {
+test "cached frames preserve the stored chunk sequence" {
     const a = std.testing.allocator;
     const size = @import("constants.zig").max_chunk_size;
     const frame = try a.alloc(u8, size);
     defer a.free(frame);
     @memset(frame, 0x77);
     const parts = [_][]const u8{ frame, frame, "prefix", frame, "tail" };
-    const input = try std.mem.concat(a, u8, &parts);
-    defer a.free(input);
-    const chunks = try chunker.chunkBuffer(a, input);
-    defer a.free(chunks);
     var nodes: std.ArrayList(hashing.Node) = .empty;
     defer nodes.deinit(a);
-    for (chunks) |c| try nodes.append(a, .{ .hash = c.hash, .size = c.data.len });
+    for (parts) |bytes| try nodes.append(a, .{ .hash = hashing.data(bytes), .size = bytes.len });
     var v = Verifier.initWith(a, null, null);
     defer v.deinit();
     var seen: std.ArrayList(hashing.Node) = .empty;
@@ -434,8 +341,11 @@ test "cached frames preserve canonical cuts and manifest across a partial chunk"
     v.chunks = &seen;
     var hash: ?hashing.Hash = null;
     var short: ?hashing.Hash = null;
-    for (parts) |part| try v.updateFrame(part, if (part.len == size) &hash else &short);
-    try std.testing.expect(hash != null and short == null);
+    for (parts) |part| {
+        short = null;
+        try v.updateFrame(part, if (part.len == size) &hash else &short);
+    }
+    try std.testing.expect(hash != null and short != null);
     try v.finish(try hashing.file(a, nodes.items));
     try std.testing.expectEqualSlices(hashing.Node, nodes.items, seen.items);
 }
@@ -447,6 +357,7 @@ test "failed whole-file verification leaves the output cursor alone" {
     var v = Verifier.initWith(std.testing.allocator, &out, null);
     defer v.deinit();
     try v.wholeWriter(3).writeAll("abc");
+    try v.frame("abc");
     try std.testing.expectError(error.HashMismatch, v.finish(hashing.zero));
     try std.testing.expectEqualStrings("!", out.buffered());
 }
@@ -469,18 +380,6 @@ test "a streamed final frame needs no pending storage" {
     var out: Io.Writer.Discarding = .init(&.{});
     var v = Verifier.initWith(t.failing_allocator, &out.writer, null);
     defer v.deinit();
-    const writer = v.wholeWriter(6);
-    try writer.writeAll("abcdef");
+    try v.frame("abcdef");
     try v.finish(id);
-    try t.expectEqual(6, out.count);
-    try t.expectError(error.WriteFailed, writer.writeByte('!'));
-    try t.expectEqual(error.SizeMismatch, v.failure(error.WriteFailed));
-
-    var split = Verifier.initWith(t.allocator, &out.writer, null);
-    defer split.deinit();
-    const parts = split.wholeWriter(6);
-    try parts.writeAll("ab");
-    try parts.writeAll("cdef");
-    try split.finish(id);
-    try t.expectEqual(12, out.count);
 }

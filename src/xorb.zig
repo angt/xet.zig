@@ -510,7 +510,12 @@ pub const Decoder = struct {
         return bytes;
     }
 
-    pub const Options = struct { expected: ?[]const ExpectedChunk = null, ends: ?[]u64 = null, bounded: bool = false };
+    pub const Options = struct {
+        expected: ?[]const ExpectedChunk = null,
+        ends: ?[]u64 = null,
+        bounded: bool = false,
+        verifier: ?*@import("verify.zig").Verifier = null,
+    };
     pub const Result = struct { bytes: u64, count: u32 };
 
     /// In bounded mode, stop before a new header if a full frame might not fit.
@@ -528,10 +533,10 @@ pub const Decoder = struct {
                 continue;
             }
             if (opts.expected) |chunks| if (chunks[index - start].size != h.size) return error.SizeMismatch;
-            if (sink.unusedCapacityLen() >= h.size) {
-                _ = try d.read(h, sink.unusedCapacitySlice()[0..h.size]);
-                sink.advance(h.size);
-            } else try sink.writeAll(try d.read(h, null));
+            const direct = sink.unusedCapacityLen() >= h.size;
+            const bytes = try d.read(h, if (direct) sink.unusedCapacitySlice()[0..h.size] else null);
+            if (opts.verifier) |v| try v.frame(bytes);
+            if (direct) sink.advance(h.size) else try sink.writeAll(bytes);
             total += h.size;
             if (opts.ends) |offsets| offsets[index - start] = total;
         }

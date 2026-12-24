@@ -705,15 +705,18 @@ pub fn borrowOpened(
     try e.allocate(c.allocator);
     try e.decode(decoder, base, null);
     const data = e.data();
-    // A nonempty file this short has exactly one canonical chunk.
-    if (data.len <= constants.min_chunk_size) {
+    if (term.range.end - term.range.start == 1) {
         const node = hashing.Node{ .hash = hashing.data(data), .size = data.len };
         if (!hashing.eql(try hashing.file(decoder.allocator, &.{node}), id)) return error.HashMismatch;
         if (chunks) |list| try list.append(decoder.allocator, node);
     } else {
         var verifier: verify.Verifier = .{ .allocator = decoder.allocator, .chunks = chunks };
         defer verifier.deinit();
-        try verifier.finishWith(data, id);
+        try e.verifyRange(&verifier, .{ .io = c.io, .lanes = 1 }, 0, e.ends().len);
+        verifier.finish(id) catch |err| switch (err) {
+            error.HashMismatch => try verifier.checkBytes(data, id),
+            else => return err,
+        };
     }
     b.publish(&.{term}, id, data.len);
     outcome = .transfer;
@@ -853,20 +856,18 @@ pub fn borrowPrepared(c: *Cache, read: *recon.Prepared, opener: stream.Opener, o
             const first = term.range.start - e.term.range.start;
             const last = term.range.end - e.term.range.start;
             if (e.pending != null and e.pending.?.nodes.len != 0) {
-                const frames = e.pending.?.nodes[first..last];
-                var n: usize = 0;
-                while (n < frames.len and frames[n].size != 0) n += 1;
-                try verifier.writeTerm(e.slice(term), frames[0..n], 1);
-            } else if (compute.width(term.unpacked_length) > 1) {
-                try e.verifyRange(verifier, compute, first, last);
-            } else try verifier.update(e.slice(term));
+                for (e.pending.?.nodes[first..last]) |node| try verifier.addNode(node);
+            } else try e.verifyRange(verifier, compute, first, last);
         };
         verifier.finish(root) catch |err| {
-            if (err == error.HashMismatch and batch.joined) {
+            if (err != error.HashMismatch) return err;
+            verifier.restart();
+            for (parts, terms) |part, term| try verifier.update(part.entry.slice(term));
+            verifier.finish(root) catch |retry| {
+                if (retry != error.HashMismatch or !batch.joined) return retry;
                 outcome = .invalidate;
                 return null;
-            }
-            return err;
+            };
         };
     }
     for (parts, terms, entries, result.buffers()) |part, term, *entry, *buffer| {

@@ -665,12 +665,12 @@ pub fn consumeRecording(
     progress: ?*metrics.Progress,
 ) !u64 {
     const plan = &read.plan;
-    const expected = plan.file_hash orelse return consumeUnverified(read, bounds, opener, sink, null, progress);
+    const expected = plan.file_hash orelse return consumeTerms(read, bounds, opener, sink, .{}, progress);
     var verifier = verify.Verifier.initWith(read.locator.allocator, sink, strategy);
     verifier.chunks = chunks;
     defer verifier.deinit();
-    const out = if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else &verifier.interface;
-    const written = consumeUnverified(read, bounds, opener.verified(), out, null, progress) catch |err|
+    const out = if (plan.terms.len == 1) verifier.wholeWriter(plan.terms[0].unpacked_length) else sink;
+    const written = consumeTerms(read, bounds, opener.verified(), out, .{ .verifier = &verifier }, progress) catch |err|
         return verifier.failure(err);
     try verifier.finish(expected);
     return written;
@@ -698,7 +698,7 @@ pub fn decodeOpenedTermVerified(
         plan.locations[0],
         source,
         &verifier.writer,
-        expected,
+        .{ .expected = expected },
     ) catch |err|
         return verifier.error_value orelse err;
     if (decoded != plan.terms[0].unpacked_length) return error.SizeMismatch;
@@ -750,7 +750,7 @@ pub fn decodeTerm(
     try validateTermRange(term);
     const location = findLocation(plan.locations, term) orelse
         return if (hasLocation(plan.locations, term)) error.InvalidRange else error.MissingLocation;
-    return decodeTermAt(allocator, term, location, source, sink, null);
+    return decodeTermAt(allocator, term, location, source, sink, .{});
 }
 
 /// Decodes a term through a location the caller picked
@@ -761,30 +761,21 @@ pub fn decodeLocatedTerm(
     source: *std.Io.Reader,
     sink: *std.Io.Writer,
 ) !u64 {
-    return decodeLocatedFrames(allocator, term, location, source, sink, null);
+    return decodeLocatedFrames(allocator, term, location, source, sink, .{});
 }
 
-/// Decodes a term and optionally records the cumulative decoded end of each frame
 pub fn decodeLocatedFrames(
     allocator: std.mem.Allocator,
     term: Term,
     location: Location,
     source: *std.Io.Reader,
     sink: *std.Io.Writer,
-    ends: ?[]u64,
+    opts: xorb.Decoder.Options,
 ) !u64 {
     try validateTermRange(term);
     if (!covers(location, term)) return error.MissingLocation;
     if (!hasUsableRange(location)) return error.InvalidRange;
-    const base = if (location.byte_range == null) 0 else location.range.start;
-    return (try xorb.decodeFrames(
-        allocator,
-        source,
-        term.range.start - base,
-        term.range.end - base,
-        sink,
-        .{ .ends = ends },
-    )).bytes;
+    return decodeTermAt(allocator, term, location, source, sink, opts);
 }
 
 fn decodeTermAt(
@@ -793,17 +784,10 @@ fn decodeTermAt(
     location: Location,
     source: *std.Io.Reader,
     sink: *std.Io.Writer,
-    expected: ?[]const ExpectedChunk,
+    opts: xorb.Decoder.Options,
 ) !u64 {
     const base = if (location.byte_range == null) 0 else location.range.start;
-    return xorb.decodeStreamSized(
-        allocator,
-        source,
-        term.range.start - base,
-        term.range.end - base,
-        expected,
-        sink,
-    );
+    return (try xorb.decodeFrames(allocator, source, term.range.start - base, term.range.end - base, sink, opts)).bytes;
 }
 
 fn takeTermChunks(
@@ -817,17 +801,17 @@ fn takeTermChunks(
     return taken;
 }
 
-fn consumeUnverified(
+fn consumeTerms(
     read: *Prepared,
     bounds: ?Prepared.Bounds,
     opener: Opener,
     sink: *std.Io.Writer,
-    chunks: ?[]const ExpectedChunk,
+    opts: xorb.Decoder.Options,
     progress: ?*metrics.Progress,
 ) !u64 {
     const plan = &read.plan;
     const wanted = read.length;
-    if (chunks) |expected| {
+    if (opts.expected) |expected| {
         try validatePlanChunks(plan, expected);
         if (plan.file_hash) |root| {
             if (!hashing.eql(root, try expectedFileHash(expected))) return error.HashMismatch;
@@ -857,14 +841,14 @@ fn consumeUnverified(
         defer opener.close(source);
 
         defer if (progress) |p| p.update(context.position());
-        const term_chunks = takeTermChunks(chunks, &next_chunk, term.range.end - term.range.start);
+        const term_chunks = takeTermChunks(opts.expected, &next_chunk, term.range.end - term.range.start);
         const decoded = decodeTermAt(
             read.locator.allocator,
             term.*,
             location.*,
             source,
             &context.writer,
-            term_chunks,
+            .{ .expected = term_chunks, .verifier = opts.verifier },
         ) catch |err| switch (err) {
             error.ReadFailed => return opener.readError(source, err),
             else => return err,
@@ -1122,7 +1106,7 @@ pub fn consumeVerified(
     defer verifier.pending.deinit(allocator);
     var read = try Prepared.init(allocator, plan);
     defer read.deinit();
-    const count = consumeUnverified(&read, null, opener.verified(), &verifier.writer, expected, null) catch |err|
+    const count = consumeTerms(&read, null, opener.verified(), &verifier.writer, .{ .expected = expected }, null) catch |err|
         return verifier.error_value orelse err;
     if (verifier.index != expected.len or verifier.pending.items.len != 0) return error.SizeMismatch;
     return count;
@@ -2800,7 +2784,7 @@ test "a complete file can decode and verify in the writer without allocation" {
     const plan = &view;
     const node: hashing.Node = .{ .hash = hashing.data("abcdef"), .size = 6 };
     plan.file_hash = try hashing.file(a, &.{node});
-    var storage: [1]hashing.Node = undefined;
+    var storage: [2]hashing.Node = undefined;
     var chunks: std.ArrayList(hashing.Node) = .initBuffer(&storage);
     var buf: [8]u8 = @splat('!');
     var sink: std.Io.Writer = .fixed(&buf);

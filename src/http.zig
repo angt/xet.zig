@@ -97,8 +97,8 @@ pub const Client = struct {
         /// Optional exclusive scratch for local reuse with a non-rewindable
         /// writer. Used only on a match and only if the whole result fits.
         reuse_buffer: []u8 = &.{},
-        /// Must match the upload boundaries. A custom strategy bypasses the decoded
-        /// cache.
+        /// Override stored Xorb boundaries for a source that splits chunks
+        /// differently from the upload. A custom strategy bypasses the decoded cache.
         strategy: ?chunker.Strategy = null,
         /// Appends whole-file chunks in order with the client allocator. Discard new
         /// entries on error. Incompatible with `range`.
@@ -1509,7 +1509,7 @@ pub const DownloadBatch = struct {
         verifier.chunks = output.chunks;
         defer verifier.deinit();
         const sink = verifier.wholeWriter(term.unpacked_length);
-        const result = decoder.decode(term.range.start - base, term.range.end - base, sink, .{}) catch |err| switch (err) {
+        const result = decoder.decode(term.range.start - base, term.range.end - base, sink, .{ .verifier = &verifier }) catch |err| switch (err) {
             error.ReadFailed => return ResponseStream.readError(response) orelse err,
             else => return verifier.failure(err),
         };

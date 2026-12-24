@@ -180,11 +180,12 @@ test "HTTP upload and download support fixed chunk boundaries" {
     ));
     var output: std.Io.Writer.Allocating = .init(allocator);
     defer output.deinit();
-    try std.testing.expectError(error.HashMismatch, client.download(
+    try std.testing.expectEqual(data.len, try client.download(
         published.file_hash,
         &output.writer,
         .{},
     ));
+    try std.testing.expectEqualSlices(u8, data, output.written());
     output.clearRetainingCapacity();
     try std.testing.expectError(error.InvalidOptions, client.download(published.file_hash, &output.writer, .{
         .range = .{ .start = 0, .end = 0 },

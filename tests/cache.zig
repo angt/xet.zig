@@ -84,6 +84,28 @@ fn waitFor(counter: anytype, expected: usize) !void {
     return error.TimedOut;
 }
 
+test "cold and cached verification capture the original short chunks" {
+    var s = try Source.init();
+    defer s.object.deinit(a);
+    const piece = try s.piece(0, 3, "stored");
+    var plan = piece.view();
+    plan.file_hash = try xet.hash.file(a, s.object.nodes);
+    var c = try Cache.init(a, io, .{});
+    defer c.deinit();
+    var nodes: std.ArrayList(xet.hash.Node) = .empty;
+    defer nodes.deinit(a);
+    for ([_]usize{ 1, 4 }) |window| {
+        nodes.clearRetainingCapacity();
+        var bytes: [9]u8 = undefined;
+        var writer: Io.Writer = .fixed(&bytes);
+        const n = try c.tryConsume(a, &plan, s.opener(), &writer, .{ .window = window, .chunks = &nodes });
+        try std.testing.expectEqual(bytes.len, n.?);
+        try std.testing.expectEqualStrings("aaaBBBBcc", &bytes);
+        try std.testing.expectEqualSlices(xet.hash.Node, s.object.nodes, nodes.items);
+    }
+    try std.testing.expectEqual(1, s.opens.load(.monotonic));
+}
+
 test "Xorb cache shares a verified fill with another file and a canceled reader without retaining data" {
     var source = try Source.init();
     defer source.object.deinit(a);

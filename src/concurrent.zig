@@ -464,7 +464,7 @@ const Shared = struct {
         if (ctx.hash_terms) {
             for (r.hashes, 0..) |*slot, i| {
                 const raw = xorb.rawFrame(r.data[r.offsets[i]..r.offsets[i + 1]]) orelse continue;
-                if (chunker.isCompleteChunk(raw)) slot.* = hashing.data(raw);
+                slot.* = hashing.data(raw);
             }
         }
     }
@@ -680,7 +680,13 @@ fn writeIndependent(
             part.ready = false;
         }
     }
-    try file_hash.verifier.finish(id);
+    file_hash.verifier.finish(id) catch |err| {
+        if (err != error.HashMismatch) return err;
+        file_hash.verifier.restart();
+        file_hash.pos = 0;
+        while (file_hash.pos < length) try file_hash.read(@min(constants.max_chunk_size, length - file_hash.pos));
+        try file_hash.verifier.finish(id);
+    };
     out.pos = dest.pos;
     return length;
 }
@@ -736,7 +742,7 @@ pub const Flights = struct {
     const Entry = struct {
         term: recon.Term,
         source: verify.File,
-        nodes: []const hashing.Node = &.{},
+        nodes: []hashing.Node,
         changed: std.Io.Condition = .init,
         users: usize = 1,
         written: u64 = 0,
@@ -758,19 +764,26 @@ pub const Flights = struct {
             base.* = e.source;
             return e;
         }
-        const e = if (f.len < f.entries.len) blk: {
-            f.len += 1;
-            break :blk &f.entries[f.len - 1];
-        } else for (&f.entries) |_| {
+        // A follower needs the exact stored boundaries even for a short run.
+        // Reserve them before allowing another worker to join.
+        const count = term.range.end - term.range.start;
+        const fresh = f.len < f.entries.len and count <= f.remaining;
+        const e = if (fresh) &f.entries[f.len] else for (0..f.len) |_| {
             const old = &f.entries[f.next];
-            f.next = (f.next + 1) % f.entries.len;
-            if (old.users != 0) continue;
-            f.remaining += old.nodes.len;
-            f.allocator.free(old.nodes);
-            break old;
+            f.next = (f.next + 1) % f.len;
+            if (old.users == 0 and count <= f.remaining + old.nodes.len) break old;
         } else return null;
+        const nodes = f.allocator.alloc(hashing.Node, count) catch return null;
+        if (fresh) {
+            f.len += 1;
+        } else {
+            f.remaining += e.nodes.len;
+            f.allocator.free(e.nodes);
+        }
+        f.remaining -= count;
         e.* = .{
             .term = term,
+            .nodes = nodes,
             .source = .{ .io = dest.out.io, .file = dest.out.file, .pos = dest.pos },
         };
         return e;
@@ -786,9 +799,8 @@ pub const Flights = struct {
         f.mutex.lockUncancelable(f.io);
         defer f.mutex.unlock(f.io);
         e.written = end - e.source.pos;
-        if (nodes.len != 0 and nodes.len <= f.remaining) {
-            e.nodes = f.allocator.dupe(hashing.Node, nodes) catch &.{};
-            f.remaining -= e.nodes.len;
+        if (result) |res| {
+            if (res) |_| @memcpy(e.nodes, nodes) else |_| {}
         }
         e.result = result;
         if (e.users > 1) e.changed.broadcast(f.io);
@@ -852,15 +864,18 @@ fn writeRange(
     last: bool,
     bytes: usize,
 ) !u8 {
-    try slot.nodes.ensureTotalCapacity(a, slot.size / constants.max_chunk_size);
-    var collector: verify.Collector = .{ .allocator = a, .chunks = &slot.nodes };
-    defer collector.deinit();
+    if (source == .remote) {
+        const range = source.remote.term.range;
+        try slot.nodes.ensureTotalCapacityPrecise(a, range.end - range.start);
+    }
     var sink = dest;
     var local: ?verify.File = if (source == .local) source.local else null;
     const entry = if (dest.flights) |f| try f.claim(source.remote.term, dest, &local) else null;
     defer if (entry) |e| dest.flights.?.release(e);
     slot.reused = local != null;
     if (local) |base| {
+        var collector: verify.Collector = .{ .allocator = a, .chunks = &slot.nodes };
+        defer collector.deinit();
         const size = @min(bytes, 2 * constants.max_chunk_size);
         const buf = try dest.buffer(a, size);
         defer if (dest.scratch.len == 0) a.free(buf);
@@ -873,44 +888,39 @@ fn writeRange(
             try sink.writeAll(block);
         }
         if (entry) |e| {
-            if (e.nodes.len != 0) {
-                try slot.nodes.appendSlice(a, e.nodes);
-            } else {
-                // Metadata is optional. Recheck from disk when it did not fit.
-                offset = 0;
-                while (offset < slot.size) : (offset += buf.len) {
-                    const block = buf[0..@min(buf.len, slot.size - offset)];
-                    try base.read(block, offset);
-                    try collector.update(null, block);
-                }
-            }
-        }
+            slot.nodes.appendSliceAssumeCapacity(e.nodes);
+        } else if (last) try collector.finish();
     } else {
         sink.owner = entry;
-        const result = writeRemote(compute, opener, source.remote.term, source.remote.loc.*, &sink, &collector, bytes);
+        const term = source.remote.term;
+        const nodes = slot.nodes.addManyAsSliceAssumeCapacity(term.range.end - term.range.start);
+        const result = writeRemote(a, compute, opener, term, source.remote.loc.*, &sink, nodes, bytes);
         if (entry) |e| dest.flights.?.publish(e, sink.pos, result, slot.nodes.items);
         try result;
     }
-    // Only EOF can turn a partial chunk into a complete node.
-    if (last) try collector.finish();
     return slot.index;
 }
 
 fn writeRemote(
+    a: std.mem.Allocator,
     compute: Compute,
     opener: stream.Opener,
     term: recon.Term,
     location: recon.Location,
     sink: *Destination,
-    collector: *verify.Collector,
+    nodes: []hashing.Node,
     bytes: usize,
 ) !void {
-    const a = collector.allocator;
-    const buf = try sink.buffer(a, bytes);
+    // A worker hashing in place knows its exact metadata cost.
+    const size = if (sink.inline_verify)
+        @min(term.unpacked_length, bytes -| std.mem.sliceAsBytes(nodes).len)
+    else
+        bytes;
+    const buf = try sink.buffer(a, @max(constants.max_chunk_size, size));
     defer if (sink.scratch.len == 0) a.free(buf);
     const source = try openRange(opener, location);
     defer opener.close(source);
-    try streamFrames(a, compute, opener, term, location, source, sink, collector, .{
+    try streamFrames(a, compute, opener, term, location, source, sink, nodes, .{
         .buffer = buf,
         .inline_verify = sink.inline_verify,
     });
@@ -946,7 +956,7 @@ pub fn streamFrames(
     const direct = ordered and sink.unusedCapacityLen() >= term.unpacked_length;
     // With several ranges verifying in parallel, a worker can hash one
     // group in place before reusing its buffer.
-    const inline_verify = @TypeOf(target) == *verify.Collector and opts.inline_verify;
+    const inline_verify = @TypeOf(target) == []hashing.Node and opts.inline_verify;
     const capacity = if (inline_verify) opts.buffer.len else opts.buffer.len / 2;
     if (!direct and capacity < constants.max_chunk_size) return error.BufferTooSmall;
     // Let file readers see the header before decoding a full group.
@@ -978,7 +988,7 @@ pub fn streamFrames(
             else => return err,
         };
         const count = decoded.count;
-        // Release codec scratch before the verifier buffers the final partial chunk.
+        // Release codec scratch as soon as the last frame is decoded.
         if (count == remaining) decoder.clearAndFree();
         total += decoded.bytes;
         if (total > term.unpacked_length) return error.SizeMismatch;
@@ -987,20 +997,19 @@ pub fn streamFrames(
             const base = total - out.end;
             for (offsets[start..][0..count], ends[slot][0..count]) |*dst, end| dst.* = base + end;
         }
-        if (inline_verify) {
-            try target.updateFrames(compute, out.buffered(), ends[slot][0..count]);
+        const offsets = ends[slot][0..count];
+        if (job) |*active| try active.await(io);
+        if (@TypeOf(target) == []hashing.Node) {
+            const nodes = target[target.len - remaining ..][0..count];
+            if (inline_verify) {
+                try verify.Verifier.prepareFrames(compute, out.buffered(), offsets, nodes);
+            } else {
+                job = io.async(verify.Verifier.prepareFrames, .{ compute, out.buffered(), offsets, nodes });
+            }
         } else {
-            if (job) |*active| try active.await(io);
-            job = if (@TypeOf(target) == []hashing.Node)
-                io.async(verify.Verifier.prepareFrames, .{
-                    compute, out.buffered(), ends[slot][0..count], target[target.len - remaining ..][0..count],
-                })
-            else
-                io.async(@TypeOf(target.*).updateFrames, .{
-                    target, compute, out.buffered(), ends[slot][0..count],
-                });
-            slot ^= 1;
+            job = io.async(verify.Verifier.updateFrames, .{ target, compute, out.buffered(), offsets });
         }
+        if (!inline_verify) slot ^= 1;
         if (direct) sink.end += out.end else try sink.writeAll(out.buffered());
         remaining -= count;
         skip = 0;
@@ -1035,7 +1044,7 @@ fn streamFile(
         if (term.unpacked_length >= verify.parallel_threshold) {
             try streamFrames(a, cpu, opener, term, loc, reader, sink, &check, .{ .buffer = buffer });
         } else {
-            const n = recon.decodeLocatedTerm(a, term, loc, reader, &check.interface) catch |err|
+            const n = recon.decodeLocatedFrames(a, term, loc, reader, sink, .{ .verifier = &check }) catch |err|
                 return if (err == error.ReadFailed) opener.readError(reader, err) else check.failure(err);
             if (n != term.unpacked_length) return error.SizeMismatch;
         }
@@ -1182,7 +1191,7 @@ fn consumeTerms(
     var context = Context{
         .allocator = allocator,
         .opener = opener,
-        .sink = if (verifier) |*value| &value.interface else sink,
+        .sink = sink,
         .wanted = wanted,
         .hash_terms = hash_terms,
         .compute = opts.rangeCompute(io, @max(window, 1)),
@@ -1298,11 +1307,7 @@ fn consumeTerms(
             const direct = task.base == null and sink.unusedCapacityLen() >= task.size;
             try task.resize(if (direct) 0 else @min(task.size, scratch));
             if (task.base) |src| {
-                var ends: [verify.local_frames]u64 = undefined;
-                try src.scan(&verifier.?, task.size, task.data, sink, .{
-                    .compute = cpu,
-                    .ends = task.localFrames(&ends),
-                });
+                try src.scan(&verifier.?, task.size, task.data, sink, .{ .compute = cpu });
             } else {
                 defer if (window > 1) task.releaseBuffer();
                 const loc = task.location.*;
@@ -1318,7 +1323,7 @@ fn consumeTerms(
         } else if (hash_terms) {
             try task.writeRun(&verifier.?);
         } else for (task.run) |part| {
-            const n = decode(task, &context) catch |err| return if (verifier) |*v| v.failure(err) else err;
+            const n = try decode(task, &context, if (verifier) |*v| v else null);
             if (n != part.unpacked_length) return error.SizeMismatch;
         }
         if (task.base != null) {
@@ -1326,7 +1331,7 @@ fn consumeTerms(
         }
     }
     if (context.skip != 0 or context.written != wanted) return error.SizeMismatch;
-    if (verifier) |*value| value.finish(plan.file_hash.?) catch |err| return value.failure(err);
+    if (verifier) |*value| try value.finish(plan.file_hash.?);
     return context.written;
 }
 
@@ -1376,30 +1381,6 @@ const TermTask = struct {
     /// Hashes and sizes of the fetched chunks
     nodes: std.ArrayList(hashing.Node) = .empty,
     ends: std.ArrayList(u64) = .empty,
-    aligned: bool = false,
-
-    fn isAligned(self: *const TermTask) bool {
-        const ends = self.ends.items;
-        if (self.nodes.items.len >= ends.len) return false;
-        for (self.nodes.items, 0..) |node, i| {
-            if (node.size != ends[i + 1] - ends[i]) return false;
-        }
-        return true;
-    }
-
-    // Keep repeated chunks on the batch scanner's reuse path.
-    fn localFrames(self: *const TermTask, ends: []u64) ?[]const u64 {
-        const run = self.run;
-        if (run.len < 2 or run.len > ends.len or self.context.compute.width(self.size) == 1 or
-            run[0].unpacked_length == run[1].unpacked_length) return null;
-        var end: u64 = 0;
-        for (run, 0..) |term, i| {
-            if (term.range.end - term.range.start != 1 or term.unpacked_length == 0) return null;
-            end += term.unpacked_length;
-            ends[i] = end;
-        }
-        return ends[0..run.len];
-    }
 
     fn writeRun(self: *TermTask, verifier: *verify.Verifier) !void {
         const base = self.run[0].range;
@@ -1416,7 +1397,7 @@ const TermTask = struct {
                 const last = term.range.end - base.start;
                 const ends = self.ends.items;
                 bytes = bytes[@intCast(ends[first])..@intCast(ends[last])];
-                nodes = if (self.aligned and first < nodes.len) nodes[first..@min(last, nodes.len)] else &.{};
+                nodes = nodes[first..last];
             }
             if (bytes.len != term.unpacked_length) return error.SizeMismatch;
             try verifier.writeTerm(bytes, nodes, count);
@@ -1458,7 +1439,9 @@ fn fetchInner(task: *TermTask) !void {
     const context = task.context;
     if (task.base) |src| {
         try src.read(task.data, 0);
-        return hashDecoded(task);
+        var collector: verify.Collector = .{ .allocator = context.allocator, .chunks = &task.nodes };
+        defer collector.deinit();
+        return collector.update(context.compute, task.data);
     }
     const location = task.location.*;
     const source = try openRange(context.opener, location);
@@ -1472,44 +1455,19 @@ fn fetchInner(task: *TermTask) !void {
         if (!task.direct) try task.resize(term.unpacked_length);
         var output: std.Io.Writer = .fixed(task.data);
         const ends = if (task.ends.items.len == 0) null else task.ends.items[1..];
-        if (term.unpacked_length >= verify.parallel_threshold) {
-            var collector: verify.Collector = .{ .allocator = context.allocator, .chunks = &task.nodes };
-            defer collector.deinit();
-            try streamFrames(
-                context.allocator,
-                context.compute,
-                context.opener,
-                term,
-                location,
-                source,
-                &output,
-                &collector,
-                .{ .ends = ends, .inline_verify = context.inline_verify },
-            );
-            task.aligned = task.isAligned();
-            return;
-        }
-        var buffer: [256 * 1024]u8 = undefined;
-        var limited = std.Io.Reader.Limited.init(source, .limited(size), &buffer);
-        const n = recon.decodeLocatedFrames(
+        const count = term.range.end - term.range.start;
+        try task.nodes.ensureTotalCapacityPrecise(context.allocator, count);
+        return streamFrames(
             context.allocator,
+            context.compute,
+            context.opener,
             term,
             location,
-            &limited.interface,
-            &output,
-            ends,
-        ) catch |err| switch (err) {
-            error.ReadFailed => return context.opener.readError(source, err),
-            error.WriteFailed => return error.SizeMismatch,
-            else => return err,
-        };
-        if (n != task.data.len) return error.SizeMismatch;
-        _ = limited.interface.discardRemaining() catch return context.opener.readError(
             source,
-            error.ReadFailed,
+            &output,
+            task.nodes.addManyAsSliceAssumeCapacity(count),
+            .{ .ends = ends, .inline_verify = context.inline_verify or term.unpacked_length < verify.parallel_threshold },
         );
-        if (limited.remaining != .nothing) return error.InvalidSize;
-        return hashDecoded(task);
     }
     try task.resize(size);
     source.readSliceAll(task.data) catch |err| switch (err) {
@@ -1518,25 +1476,18 @@ fn fetchInner(task: *TermTask) !void {
     };
 }
 
-fn hashDecoded(task: *TermTask) !void {
-    const context = task.context;
-    var collector: verify.Collector = .{ .allocator = context.allocator, .chunks = &task.nodes };
-    defer collector.deinit();
-    try collector.update(context.compute, task.data);
-    task.aligned = task.isAligned();
-}
-
-fn decode(task: *TermTask, context: *Context) !u64 {
+fn decode(task: *TermTask, context: *Context, verifier: ?*verify.Verifier) !u64 {
     var source: std.Io.Reader = .fixed(task.data);
     var output = context.rangeWriter();
     output.borrow();
     defer output.commit();
-    return recon.decodeLocatedTerm(
+    return recon.decodeLocatedFrames(
         context.allocator,
         task.run[0],
         task.location.*,
         &source,
         &output.writer,
+        .{ .verifier = verifier },
     );
 }
 
@@ -1952,12 +1903,7 @@ test "whole-file identity rejects corruption without changing the consume API" {
         .byte_range = .{ .start = 0, .end = @intCast(object.body_length - 1) },
     }};
     var plan = recon.Plan{ .terms = &terms, .locations = &locations };
-    const canonical = try @import("chunker.zig").chunkBuffer(allocator, "alphabeta!");
-    defer allocator.free(canonical);
-    const nodes = try allocator.alloc(hashing.Node, canonical.len);
-    defer allocator.free(nodes);
-    for (canonical, nodes) |chunk, *node| node.* = .{ .hash = chunk.hash, .size = chunk.data.len };
-    plan.file_hash = try hashing.file(allocator, nodes);
+    plan.file_hash = try hashing.file(allocator, object.nodes);
     var test_fetch = TestFetch{ .bytes = object.bytes };
     defer test_fetch.output.deinit(allocator);
     const count = try consume(allocator, std.testing.io, &plan, .{
@@ -2054,7 +2000,8 @@ test "concurrent fallbacks keep the caller chunk strategy for whole-file verific
 
         test_fetch.output.clearRetainingCapacity();
         var plain = case.opts;
-        plain.strategy = null;
+        var wrong = try chunker.Fixed.init(4);
+        plain.strategy = wrong.strategy();
         try std.testing.expectError(error.HashMismatch, consume(
             allocator,
             std.testing.io,
@@ -2799,7 +2746,7 @@ test "whole-file verification accepts alternative framing and reads its source o
     source.opens = 0;
     plan.file_hash = try hashing.file(gpa, framed[0].nodes);
     sink.end = 0;
-    try std.testing.expectError(error.HashMismatch, consumeFile(
+    try std.testing.expectEqual(data.len, try consumeFile(
         gpa,
         std.testing.io,
         &plan,
@@ -2969,7 +2916,22 @@ test "streamed and prefetched terms preserve canonical chunks across a frame spl
     const plan: recon.Plan = .{ .terms = &terms, .locations = &locations, .file_hash = try root.fileHash() };
     var nodes: std.ArrayList(hashing.Node) = .empty;
     defer nodes.deinit(a);
-    try std.testing.expectEqual(input.len, try consumeFile(a, std.testing.io, &plan, opener, &source.writer, .{ .chunks = &nodes }));
+    var stored = plan;
+    stored.file_hash = try hashing.file(a, object.nodes);
+    try std.testing.expectEqual(input.len, try consumeFile(a, std.testing.io, &stored, opener, &source.writer, .{ .chunks = &nodes }));
+    try std.testing.expectEqualSlices(hashing.Node, object.nodes, nodes.items);
+    try std.testing.expectEqualSlices(u8, input, source.output.items);
+    try std.testing.expectEqual(1, source.opens.swap(0, .monotonic));
+    nodes.clearRetainingCapacity();
+    source.output.clearRetainingCapacity();
+
+    // A streaming sink cannot replay a differently framed source.
+    // Ask for the original boundaries explicitly on this pass.
+    var original = try chunker.Fixed.init(constants.max_chunk_size);
+    try std.testing.expectEqual(input.len, try consumeFile(a, std.testing.io, &plan, opener, &source.writer, .{
+        .chunks = &nodes,
+        .strategy = original.strategy(),
+    }));
     try std.testing.expectEqualSlices(u8, input, source.output.items);
     try std.testing.expectEqual(@as(usize, 1), source.opens.load(.monotonic));
     try std.testing.expectEqual(canonical.len, nodes.items.len);
@@ -3012,7 +2974,7 @@ test "streamed and prefetched terms preserve canonical chunks across a frame spl
 test "one request shares frame buffers across terms and falls back before opening" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const frame = constants.max_chunk_size / 2;
+    const frame = constants.max_chunk_size;
     const n = verify.parallel_threshold / frame;
     const first = 2 * n + 1;
     const input = try a.alloc(u8, (first + n) * frame + 7);
@@ -3027,7 +2989,7 @@ test "one request shares frame buffers across terms and falls back before openin
     defer object.deinit(a);
     const frames = try xorb.Frames.init(object.bytes);
 
-    // The first term ends mid-chunk. The seven-byte tail must finish it.
+    // The seven-byte tail is a complete stored chunk.
     var terms: [3]recon.Term = undefined;
     var locations: [3]recon.Location = undefined;
     var start: u32 = 0;
@@ -3116,7 +3078,7 @@ test "one request shares frame buffers across terms and falls back before openin
         offsets[i] = pos;
         pos += len;
     }
-    split[sizes.len].range.start = 8;
+    split[sizes.len].range.start = 4;
     split[sizes.len].unpacked_length -= 4 * max;
     offsets[sizes.len] = pos;
     var fragmented = plan;
@@ -3665,6 +3627,16 @@ test "positional downloads verify split chunks across windows and keep the prefi
     try std.testing.expectError(error.HashMismatch, writeIndependent(&read, io, opener, &out, .{ .window = 1, .chunks = &captured }));
     try std.testing.expectEqualSlices(hashing.Node, &.{nodes[2]}, captured.items);
     try std.testing.expectEqual(6, out.pos);
+    const stored = [_]hashing.Node{ nodes[0], nodes[2], nodes[1] };
+    read.plan.file_hash = try hashing.file(a, &stored);
+    src.opens.store(0, .monotonic);
+    try std.testing.expectEqual(bytes.len, (try writeIndependent(&read, io, opener, &out, .{ .window = 2, .chunks = &captured })).?);
+    try std.testing.expectEqual(terms.len, src.opens.load(.monotonic));
+    try std.testing.expectEqualSlices(hashing.Node, &stored, captured.items[1..]);
+    captured.shrinkRetainingCapacity(1);
+    try out.seekTo(6);
+
+    // The same bytes can also come from a source that split a canonical chunk.
     read.plan.file_hash = try hashing.file(a, &nodes);
     src.opens.store(0, .monotonic);
     try std.testing.expectEqual(bytes.len, (try writeIndependent(&read, io, opener, &out, .{ .window = 1 })).?);
@@ -3791,7 +3763,7 @@ test "shared positional reads publish prefixes, propagate failures and pin live 
     try t.expect(first.result == null and first.written == 0);
 }
 
-test "late positional readers copy only the matching run with or without saved nodes" {
+test "late positional readers share only runs with room for their stored boundaries" {
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -3800,19 +3772,27 @@ test "late positional readers copy only the matching run with or without saved n
     defer file.close(io);
     var out = file.writer(io, &.{});
     const bytes = &@as([constants.max_chunk_size]u8, @splat(1));
-    const node = hashing.Node{ .hash = hashing.data(bytes), .size = bytes.len };
-    const term = recon.Term{ .hash = hashing.zero, .range = .{ .start = 2, .end = 3 }, .unpacked_length = bytes.len };
+    const nodes = [_]hashing.Node{
+        .{ .hash = hashing.data(bytes[0..7]), .size = 7 },
+        .{ .hash = hashing.data(bytes[7..]), .size = bytes.len - 7 },
+    };
+    const term = recon.Term{ .hash = hashing.zero, .range = .{ .start = 2, .end = 4 }, .unpacked_length = bytes.len };
     try file.writePositionalAll(io, bytes, 7);
     var remote = TestFetch{ .bytes = &.{}, .failure = .fetch };
     const opener = stream.Opener{ .context = &remote, .open_fn = TestFetch.open, .close_fn = TestFetch.close };
-    for (0..2) |limit| {
+    for (1..3) |limit| {
         var f = Flights{ .io = io, .allocator = t.allocator, .remaining = limit };
         defer f.deinit();
         var slot = Part{ .index = 0, .size = bytes.len };
         defer slot.nodes.deinit(t.allocator);
         var base: ?verify.File = null;
-        const first = (try f.claim(term, .{ .out = &out, .pos = 7 }, &base)).?;
-        f.publish(first, 7 + bytes.len, {}, &.{node});
+        const claimed = try f.claim(term, .{ .out = &out, .pos = 7 }, &base);
+        if (limit < nodes.len) {
+            try t.expect(claimed == null);
+            continue;
+        }
+        const first = claimed.?;
+        f.publish(first, 7 + bytes.len, {}, &nodes);
         f.release(first);
         try t.expectEqual(limit, first.nodes.len);
         const dest = Destination{ .out = &out, .pos = 7 + (limit + 1) * bytes.len, .flights = &f };
@@ -3820,7 +3800,7 @@ test "late positional readers copy only the matching run with or without saved n
         const source: RangeSource = .{ .remote = .{ .term = term, .loc = &loc } };
         _ = try writeRange(t.allocator, .{ .io = io }, opener, source, dest, &slot, false, 8192);
         try t.expect(slot.reused);
-        try t.expectEqualSlices(hashing.Node, &.{node}, slot.nodes.items);
+        try t.expectEqualSlices(hashing.Node, &nodes, slot.nodes.items);
         var copied: [8192]u8 = undefined;
         for (0..bytes.len / copied.len) |i| {
             try t.expectEqual(copied.len, try file.readPositionalAll(io, &copied, dest.pos + i * copied.len));
