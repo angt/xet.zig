@@ -483,25 +483,34 @@ pub const Decoder = struct {
         return .{ .encoded = encoded, .size = size, .codec = bytes[4] };
     }
 
-    fn payload(d: *Decoder, n: usize) ![]const u8 {
+    fn payload(d: *Decoder, n: usize, spare: []u8) ![]const u8 {
         if (n <= d.source.buffer.len) return d.source.take(n) catch |err| return readError(err);
-        const bytes = try d.scratch(&d.encoded, n);
+        const bytes = if (n <= spare.len) spare[0..n] else try d.scratch(&d.encoded, n);
         d.source.readSliceAll(bytes) catch |err| return readError(err);
         return bytes;
     }
 
-    // Fill dest when supplied. Otherwise borrow the reader or scratch until the next read.
-    fn read(d: *Decoder, h: Header, dest: ?[]u8) ![]const u8 {
+    // Fill the start of buffer when supplied. Otherwise borrow the reader or scratch.
+    fn read(d: *Decoder, h: Header, buffer: ?[]u8) ![]const u8 {
+        const dest = if (buffer) |buf| buf[0..h.size] else null;
         const codec = std.enums.fromInt(Compression, h.codec) orelse return error.UnsupportedCompression;
         if (codec == .none) {
             if (h.encoded != h.size) return error.SizeMismatch;
-            const bytes = dest orelse return d.payload(h.size);
+            const bytes = dest orelse return d.payload(h.size, &.{});
             d.source.readSliceAll(bytes) catch |err| return readError(err);
             return bytes;
         }
 
-        const input = try d.payload(h.encoded);
-        const raw = if (codec == .lz4 and dest != null) dest.? else try d.scratch(&d.decoded, h.size);
+        // The encoded and decoded slices must be disjoint. With BG4, the
+        // final output can hold the input until we unshuffle the raw bytes.
+        const tail: []u8 = if (buffer) |buf| buf[h.size..] else &.{};
+        const input = try d.payload(h.encoded, if (codec == .lz4) tail else dest orelse &.{});
+        const raw = if (codec == .lz4 and dest != null)
+            dest.?
+        else if (tail.len >= h.size)
+            tail[0..h.size]
+        else
+            try d.scratch(&d.decoded, h.size);
         lz4.decompressInto(input, raw) catch return error.InvalidXorb;
         if (codec == .lz4) return raw;
         // The compressed payload is dead. Its storage can hold the unshuffled bytes.
@@ -534,7 +543,7 @@ pub const Decoder = struct {
             }
             if (opts.expected) |chunks| if (chunks[index - start].size != h.size) return error.SizeMismatch;
             const direct = sink.unusedCapacityLen() >= h.size;
-            const bytes = try d.read(h, if (direct) sink.unusedCapacitySlice()[0..h.size] else null);
+            const bytes = try d.read(h, if (direct) sink.unusedCapacitySlice() else null);
             if (opts.verifier) |v| try v.frame(bytes);
             if (direct) sink.advance(h.size) else try sink.writeAll(bytes);
             total += h.size;
@@ -821,6 +830,31 @@ test "incremental decoding handles one-byte reads and skipped chunks" {
         try std.testing.expectEqual(@as(u64, 23), count);
         try std.testing.expectEqualStrings("second chunkthird chunk", output.written());
         try std.testing.expectEqual(context.bytes.len, context.position);
+    }
+}
+
+test "compressed frames can borrow the unused end of the output buffer" {
+    const t = std.testing;
+    const data: [8192]u8 = @splat(7);
+    const chunk: Chunk = .{ .data = &data, .hash = hashing.data(&data) };
+    for ([_]Compression{ .lz4, .bg4_lz4 }) |codec| {
+        var object = try serialize(t.allocator, &.{ chunk, chunk }, codec);
+        defer object.deinit(t.allocator);
+        try t.expectEqual(@backingInt(codec), object.bytes[4]);
+
+        var input: std.Io.Reader = .fixed(object.bytes[0..object.body_length]);
+        var header: [8]u8 = undefined;
+        var limited: std.Io.Reader.Limited = .init(&input, .limited(object.body_length), &header);
+        // Exactly one maximum frame remains after the first chunk.
+        // Borrowing scratch must not shorten a bounded group.
+        var storage: [data.len + constants.max_chunk_size]u8 = undefined;
+        var output: std.Io.Writer = .fixed(&storage);
+        var decoder: Decoder = .{ .source = &limited.interface, .allocator = t.failing_allocator };
+        const result = try decoder.decode(0, 2, &output, .{ .bounded = true });
+        try t.expectEqual(2, result.count);
+        try t.expectEqual(2 * data.len, output.end);
+        try t.expectEqualSlices(u8, &data, storage[0..data.len]);
+        try t.expectEqualSlices(u8, &data, storage[data.len..][0..data.len]);
     }
 }
 
