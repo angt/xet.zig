@@ -146,6 +146,23 @@ fn decodeBlock(
         if (separate_buffers and literal_code < 15 and match_code <= 12 and
             src.len - pos >= 16 and dst.len - out >= 32)
         {
+            // Three zero tokens encode consecutive four-byte matches.
+            if (token | src[pos + 2] | src[pos + 5] == 0) {
+                var offsets: [3]usize = undefined;
+                inline for (&offsets, 0..) |*v, i| v.* = std.mem.readInt(u16, src[pos + 3 * i ..][0..2], .little);
+                var valid = true;
+                inline for (offsets, 0..) |d, i| valid = valid and d >= 4 and d <= out - history + 4 * i;
+                if (valid) {
+                    inline for (offsets, 0..) |d, i| {
+                        const at = out + 4 * i;
+                        @memcpy(dst[at..][0..4], dst[at - d ..][0..4]);
+                    }
+                    pos += 8;
+                    out += 12;
+                    continue;
+                }
+            }
+
             const match_start = out + literal_code;
             const offset = std.mem.readInt(u16, src[pos + literal_code ..][0..2], .little);
             if (offset >= 16 and offset <= match_start - history) {
@@ -400,6 +417,26 @@ test "encoder catches a repeated byte immediately after a match" {
     var out: usize = 0;
     try decodeBlock(encoded[0..n], &decoded, &out, 0, true);
     try std.testing.expectEqualStrings(input, decoded[0..out]);
+}
+
+test "consecutive matches can use earlier copies but cannot cross the history limit" {
+    const t = std.testing;
+    const tail = "abcdefghijklmnopqrst";
+    var src = ("\x00\x04\x00\x00\x08\x00\x00\x04\x00\xf0\x05" ++ tail).*;
+    var dst: [40]u8 = undefined;
+    dst[0..8].* = "pastabcd".*;
+    var out: usize = 8;
+    try decodeBlock(&src, &dst, &out, 4, true);
+    try t.expectEqualStrings("pastabcdabcdabcdabcd" ++ tail, dst[0..out]);
+
+    // The second match reaches one byte before the allowed history.
+    src[4] = 9;
+    out = 8;
+    try t.expectError(error.InvalidFrame, decodeBlock(&src, &dst, &out, 4, true));
+    src[4] = 1;
+    out = 8;
+    try decodeBlock(&src, &dst, &out, 4, true);
+    try t.expectEqualStrings("pastabcdabcddddddddd" ++ tail, dst[0..out]);
 }
 
 test "short copies preserve unread tokens in shared decode storage" {
