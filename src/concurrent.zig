@@ -1285,19 +1285,21 @@ fn consumeTerms(
         }
         // Only the next slot matters. On error the group joins all workers
         // before any of their buffers are freed.
-        const task = &tasks[consumed % window];
+        const head = consumed;
+        const task = &tasks[head % window];
         consumed += 1;
         defer if (opts.progress) |p| p.update(context.written);
         if (task.prefetched) {
             try task.ready.wait(io);
             try task.result;
         }
-        defer {
+        defer for (head..consumed) |i| {
+            const done = &tasks[i % window];
             // Keep a large outlier from growing every slot in the ring.
-            if (window > 1 and task.buffer.len > limit / window) task.releaseBuffer();
-            staged -= task.bytes;
-            budgets.releaseBytes(opts.budget, io, task.bytes);
-        }
+            if (window > 1 and done.buffer.len > limit / window) done.releaseBuffer();
+            staged -= done.bytes;
+            budgets.releaseBytes(opts.budget, io, done.bytes);
+        };
         const term = task.run[0];
         if (task.shared) |r| {
             const check = if (verifier) |*v| v else null;
@@ -1321,6 +1323,13 @@ fn consumeTerms(
             sink.advance(task.size);
             context.written += task.size;
         } else if (hash_terms) {
+            if (window > default_window and local == null and sink.vtable.drain == std.Io.File.Writer.drain) {
+                const n = try TermTask.writeReady(tasks, head, submitted, &verifier.?);
+                if (n != 0) {
+                    consumed = head + n;
+                    continue;
+                }
+            }
             try task.writeRun(&verifier.?);
         } else for (task.run) |part| {
             const n = try decode(task, &context, if (verifier) |*v| v else null);
@@ -1381,6 +1390,32 @@ const TermTask = struct {
     /// Hashes and sizes of the fetched chunks
     nodes: std.ArrayList(hashing.Node) = .empty,
     ends: std.ArrayList(u64) = .empty,
+
+    // Join adjacent complete terms without waiting for a vector partner.
+    // Keep the slots and their staging credits until the write finishes.
+    fn writeReady(tasks: []TermTask, head: usize, submitted: usize, verifier: *verify.Verifier) !usize {
+        var slices: [4][]const u8 = undefined;
+        var n: usize = 0;
+        for (0..@min(submitted - head, slices.len)) |i| {
+            const task = &tasks[(head + i) % tasks.len];
+            if (!task.prefetched or task.direct or task.shared != null or
+                task.run.len != 1 or !task.ready.isSet()) break;
+            task.result catch break;
+            if (task.data.len != task.run[0].unpacked_length) return error.SizeMismatch;
+            slices[n] = task.data;
+            n += 1;
+        }
+        if (n < 2) return 0;
+        const ctx = tasks[head % tasks.len].context;
+        var size: u64 = 0;
+        for (slices[0..n], 0..) |data, i| {
+            try verifier.updateTerm(data, tasks[(head + i) % tasks.len].nodes.items);
+            size += data.len;
+        }
+        try ctx.sink.writeVecAll(slices[0..n]);
+        ctx.written += size;
+        return n;
+    }
 
     fn writeRun(self: *TermTask, verifier: *verify.Verifier) !void {
         const base = self.run[0].range;
@@ -3365,6 +3400,45 @@ test "shared compressed ranges clip partial replies, check custom chunks and reu
         sink.end = 0;
         try std.testing.expectError(error.SizeMismatch, consumeFile(a, std.testing.io, &plan, op, &sink, .{}));
     }
+}
+
+test "ready writes wrap the ring and stop at gaps and errors" {
+    const t = std.testing;
+    var bytes = "abcd".*;
+    var buf: [4]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    var context: Context = undefined;
+    context.sink = &out;
+    context.written = 0;
+    var check = verify.Verifier.initWith(t.allocator, &out, null);
+    defer check.deinit();
+    var nodes: std.ArrayList(hashing.Node) = .empty;
+    defer nodes.deinit(t.allocator);
+    check.chunks = &nodes;
+    const term: recon.Term = .{ .hash = @splat(0), .range = .{ .start = 0, .end = 1 }, .unpacked_length = 1 };
+    var tasks: [4]TermTask = @splat(.{ .context = &context });
+    defer for (&tasks) |*task| task.nodes.deinit(t.allocator);
+    for (0..tasks.len) |i| {
+        const task = &tasks[(3 + i) % tasks.len];
+        task.run = &.{term};
+        task.data = bytes[i..][0..1];
+        try task.nodes.append(t.allocator, .{ .hash = hashing.data(task.data), .size = 1 });
+        task.result = {};
+        task.prefetched = true;
+        if (i != 2) task.ready.set(t.io);
+    }
+    try t.expectEqual(2, try TermTask.writeReady(&tasks, 3, 7, &check));
+    try t.expectEqualStrings("ab", out.buffered());
+    tasks[1].ready.set(t.io);
+    tasks[2].result = error.InjectedFailure;
+    try t.expectEqual(0, try TermTask.writeReady(&tasks, 5, 7, &check));
+    try t.expectEqualStrings("ab", out.buffered());
+    tasks[2].result = {};
+    try t.expectEqual(2, try TermTask.writeReady(&tasks, 5, 7, &check));
+    try t.expectEqualStrings("abcd", out.buffered());
+    try t.expectEqual(4, context.written);
+    try t.expectEqual(4, nodes.items.len);
+    for (nodes.items, 0..) |node, i| try t.expectEqual(hashing.data(bytes[i..][0..1]), node.hash);
 }
 
 test "positional scheduling respects the request window and staging limit" {
