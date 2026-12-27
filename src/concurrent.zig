@@ -590,7 +590,7 @@ fn writeIndependent(
 
     // A split may need readback. Fall back before fetching any terms.
     var byte: [1]u8 = undefined;
-    _ = out.file.readPositionalAll(out.io, &byte, out.pos) catch |err| switch (err) {
+    const existing = out.file.readPositionalAll(out.io, &byte, out.pos) catch |err| switch (err) {
         error.Canceled, error.SystemResources => return err,
         else => return null,
     };
@@ -614,6 +614,7 @@ fn writeIndependent(
         // Local repairs may rewind the output and retry after a stale base.
         .flights = if (opts.local == null) opts.flights else null,
         .inline_verify = parallel and opts.compute == null,
+        .overwrite = existing != 0 and opts.flights == null and out.interface.vtable.drain != fill.drain,
     };
     const fragmented = opts.local != null and terms.len > width and length / terms.len < verify.parallel_threshold;
     const block: usize = if (fragmented or compact) constants.max_chunk_size else 2 * constants.max_chunk_size;
@@ -835,6 +836,7 @@ const Part = struct {
 
 // Each worker has its own cursor. The coordinator advances the writer once.
 const Destination = struct {
+    overwrite: bool = false,
     inline_verify: bool = false,
     scratch: []u8 = &.{},
     owner: ?*Flights.Entry = null,
@@ -968,6 +970,9 @@ pub fn streamFrames(
     var job: ?std.Io.Future(anyerror!void) = null;
     errdefer if (job) |*active| active.await(io) catch {};
     var slot: usize = 0;
+    // Only the inline verifier has finished with the buffer before each write.
+    const overwrite = @TypeOf(sink) == *Destination and inline_verify and sink.overwrite;
+    var pending: usize = 0;
     var remaining = term.range.end - term.range.start;
     var skip = term.range.start - loc.range.start;
     var total: u64 = 0;
@@ -978,10 +983,10 @@ pub fn streamFrames(
             sink.buffer[sink.end..][0..@intCast(term.unpacked_length - total)]
         else
             opts.buffer[slot * capacity ..][0..capacity];
-        var out: std.Io.Writer = .fixed(dest);
+        var out: std.Io.Writer = .fixed(dest[pending..]);
         const decoded = decoder.decode(skip, skip + limit, &out, .{
             .ends = ends[slot][0..limit],
-            .bounded = !direct and capacity < serial_buffer_size,
+            .bounded = !direct and out.buffer.len < serial_buffer_size,
         }) catch |err| switch (err) {
             error.ReadFailed => return opener.readError(source, err),
             error.WriteFailed => return error.SizeMismatch,
@@ -1010,7 +1015,21 @@ pub fn streamFrames(
             job = io.async(verify.Verifier.updateFrames, .{ target, compute, out.buffered(), offsets });
         }
         if (!inline_verify) slot ^= 1;
-        if (direct) sink.end += out.end else try sink.writeAll(out.buffered());
+        if (direct) {
+            sink.end += out.end;
+        } else if (overwrite) {
+            // Avoid reading old file pages at every group boundary. Carry only
+            // verified bytes and leave room for a maximum-sized frame.
+            const len = pending + out.end;
+            const page = std.heap.pageSize();
+            pending = if (count < remaining and capacity >= constants.max_chunk_size + page)
+                @intCast(@min(len, (sink.pos + len) % page))
+            else
+                0;
+            const end = len - pending;
+            if (end != 0) try sink.writeAll(dest[0..end]);
+            std.mem.copyForwards(u8, dest[0..pending], dest[end..len]);
+        } else try sink.writeAll(out.buffered());
         remaining -= count;
         skip = 0;
     }
@@ -3473,6 +3492,48 @@ test "positional scheduling respects the request window and staging limit" {
 
     for (&terms) |*part| part.unpacked_length = constants.max_xorb_size;
     try t.expectEqual(16, positionalWindow(&terms, terms.len * constants.max_xorb_size, wide, 1 << 30));
+}
+
+test "positional overwrites carry a short group before maximum-sized frames" {
+    const t = std.testing;
+    const a = t.allocator;
+    const n = verify.frame_group;
+    const data: [constants.max_chunk_size]u8 = @splat(1);
+    var chunks: [2 * n]xorb.Chunk = undefined;
+    @memset(chunks[0..n], .{ .data = "abc", .hash = hashing.data("abc") });
+    @memset(chunks[n..], .{ .data = &data, .hash = hashing.data(&data) });
+    var object = try xorb.serialize(a, &chunks, .lz4);
+    defer object.deinit(a);
+    var src: RangeFetch = .{ .bytes = object.bytes, .start = 0, .end = object.body_length - 1 };
+    const opener: stream.Opener = .{ .context = &src, .open_fn = RangeFetch.open, .close_fn = RangeFetch.close };
+    const term: recon.Term = .{
+        .hash = object.hash,
+        .range = .{ .start = 0, .end = chunks.len },
+        .unpacked_length = n * (3 + data.len),
+    };
+    const loc: recon.Location = .{ .hash = object.hash, .range = term.range, .url = "memory://better", .byte_range = .{ .start = 0, .end = src.end } };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "out", .{ .read = true });
+    defer file.close(t.io);
+    try file.writePositionalAll(t.io, "prefix?", 0);
+    var out = file.writer(t.io, &.{});
+    var dest = Destination{ .out = &out, .pos = 6, .inline_verify = true, .overwrite = true };
+    var nodes: [chunks.len]hashing.Node = undefined;
+    const bytes = serial_buffer_size + std.mem.sliceAsBytes(&nodes).len;
+    try writeRemote(a, .{ .io = t.io, .lanes = 1 }, opener, term, loc, &dest, &nodes, bytes);
+    try t.expectEqual(6 + term.unpacked_length, dest.pos);
+    var buf: [data.len]u8 = undefined;
+    try t.expectEqual(6, try file.readPositionalAll(t.io, buf[0..6], 0));
+    try t.expectEqualStrings("prefix", buf[0..6]);
+    var pos: u64 = 6;
+    for (chunks, nodes) |chunk, node| {
+        try t.expectEqual(chunk.node(), node);
+        const block = buf[0..chunk.data.len];
+        try t.expectEqual(block.len, try file.readPositionalAll(t.io, block, pos));
+        try t.expectEqualSlices(u8, chunk.data, block);
+        pos += block.len;
+    }
 }
 
 test "positional reads reuse slots across split chunks" {
