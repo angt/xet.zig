@@ -130,6 +130,54 @@ test "packing a nearly full Xorb bounds growth by its encoded size" {
     try std.testing.expect(capacity <= op.work.store.data.len);
 }
 
+test "synchronous uploads bound retained space by both packing limits" {
+    const a = std.testing.allocator;
+    var bytes: [128 * 1024]u8 = undefined;
+    var random = std.Random.DefaultPrng.init(0);
+    random.random().bytes(&bytes);
+    var fixed = try xet.chunker.Fixed.init(bytes.len);
+    for ([_]xet.Upload.FileOptions{
+        .{ .max_xorb_chunks = 1 },
+        .{ .max_xorb_size = bytes.len },
+    }) |limits| {
+        var dst = support.MemoryStore{ .allocator = a };
+        defer dst.deinit();
+        var upload = try xet.Upload.initConcurrent(a, std.testing.io, dst.store(), .{ .max_bytes = 0 });
+        defer upload.deinit();
+
+        var opts = limits;
+        opts.compression = .lz4;
+        opts.strategy = fixed.strategy();
+        _ = try upload.addBytes(0, &bytes, opts);
+        const capacity = upload.core.packing.writer.serializer.output.capacity;
+        // At most sixteen canonical chunks fit, with less than 1 KiB of metadata.
+        try std.testing.expect(capacity <= bytes.len + 1024);
+        try upload.finish();
+    }
+}
+
+test "a chunk can outgrow a small upload target without reallocating for each byte" {
+    const a = std.testing.allocator;
+    var dst = support.MemoryStore{ .allocator = a };
+    defer dst.deinit();
+    var upload = try xet.Upload.initConcurrent(a, std.testing.io, dst.store(), .{ .max_bytes = 0 });
+    defer upload.deinit();
+
+    const bytes: [8193]u8 = @splat('a');
+    var fixed = try xet.chunker.Fixed.init(bytes.len);
+    const opts: xet.Upload.FileOptions = .{
+        .compression = .none,
+        .max_xorb_size = 8192,
+        .strategy = fixed.strategy(),
+    };
+    const output = &upload.core.packing.writer.serializer.output;
+    _ = try upload.addBytes(0, bytes[0..8192], opts);
+    const first = output.capacity;
+    _ = try upload.addBytes(1, &bytes, opts);
+    try std.testing.expectEqual(first, output.capacity);
+    try upload.finish();
+}
+
 test "a single upload slot returns its completed buffer to the packer" {
     const a = std.testing.allocator;
     var dst = support.MemoryStore{ .allocator = a };

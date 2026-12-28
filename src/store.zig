@@ -304,11 +304,14 @@ pub const XorbWriter = struct {
         return self.flushActive();
     }
 
+    fn borrowsOutput(self: *const XorbWriter) bool {
+        return self.claimed and self.op_listener == null and self.destination.take_fn == null;
+    }
+
     /// The claiming publisher closes the Xorb it is filling
     fn flushActive(self: *XorbWriter) !hashing.Hash {
         const carries = self.marked.chunks != 0;
-        const borrow = self.claimed and self.op_listener == null and self.destination.take_fn == null;
-        var object = try self.serializer.finishForStore(self.allocator, borrow);
+        var object = try self.serializer.finishForStore(self.allocator, self.borrowsOutput());
         defer object.deinit(self.allocator);
         self.open.clearRetainingCapacity();
         self.carries_committed = carries;
@@ -1521,7 +1524,13 @@ pub const Publisher = struct {
         self.held_index = null;
         self.size = std.math.add(u64, self.size, chunk.data.len) catch return error.FileTooLarge;
         const start = writer.count();
-        try writer.serializer.reserveFrame(writer.allocator, chunk.data.len, self.opts.max_xorb_size, self.opts.max_xorb_chunks);
+        try writer.serializer.reserveFrame(
+            writer.allocator,
+            chunk.data.len,
+            self.opts.max_xorb_size,
+            self.opts.max_xorb_chunks,
+            writer.borrowsOutput(),
+        );
         try writer.addActive(chunk);
         if (self.open_index) |index| {
             self.segments.items[index].unpacked_segment_bytes += @intCast(chunk.data.len);

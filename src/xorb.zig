@@ -201,7 +201,14 @@ pub const Serializer = struct {
 
     /// Avoid growing a nearly full recycled buffer past the largest
     /// possible object. Every frame falls back to raw bytes if larger.
-    pub fn reserveFrame(self: *Serializer, allocator: std.mem.Allocator, size: usize, max_bytes: u64, max_chunks: u32) !void {
+    pub fn reserveFrame(
+        self: *Serializer,
+        allocator: std.mem.Allocator,
+        size: usize,
+        max_bytes: u64,
+        max_chunks: u32,
+        recycle: bool,
+    ) !void {
         const frame = if (self.compression == .none or size <= lz4.overhead) size else lz4.frameBound(size);
         const needed = self.output.items.len + 8 + frame;
         if (needed <= self.output.capacity) return;
@@ -209,8 +216,21 @@ pub const Serializer = struct {
         // next header and payload together, leaving room for further frames.
         const raw: usize = @intCast(self.raw_size + 8 * self.chunks.len);
         const saved = raw - self.output.items.len;
-        const limit = encodedBound(max_bytes, max_chunks) -| saved;
-        const grown = @max(std.ArrayList(u8).growCapacity(needed), needed + self.output.capacity);
+        var grown = @max(std.ArrayList(u8).growCapacity(needed), needed + self.output.capacity);
+        var limit = encodedBound(max_bytes, max_chunks) -| saved;
+        if (recycle and max_bytes >= constants.max_chunk_size) {
+            // Bound the payload by the remaining slots. For short chunks
+            // allow the frame count to grow beyond the canonical estimate.
+            const used: u32 = @intCast(self.chunks.len);
+            const bytes = @min(max_bytes, self.raw_size + (max_chunks - used) * constants.max_chunk_size);
+            const estimate = @max(2 * used, @divCeil(bytes, constants.min_chunk_size));
+            const count: u32 = @intCast(@min(max_chunks, estimate));
+            // The next Xorb may compress less. Only the original bound
+            // on this Xorb can assume the savings already seen.
+            limit = @min(limit, encodedBound(bytes, count));
+            // Include the footer when this could be the last doubling.
+            if (saved != 0 and grown >= limit / 2) grown += footerLength(count) + 4;
+        }
         try self.output.ensureTotalCapacityPrecise(allocator, @max(needed, @min(limit, grown)));
     }
 
@@ -328,7 +348,7 @@ pub fn serialize(
     if (compression == .none)
         try serializer.output.ensureTotalCapacityPrecise(allocator, encodedBound(total, count));
     for (chunks) |chunk| {
-        try serializer.reserveFrame(allocator, chunk.data.len, total, count);
+        try serializer.reserveFrame(allocator, chunk.data.len, total, count, false);
         try serializer.add(allocator, chunk);
     }
     return serializer.finish(allocator);
