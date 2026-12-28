@@ -34,7 +34,7 @@ pub fn keyed(key: Hash, message: []const u8) Hash {
 
 /// Hashes chunk data with the fixed data key
 pub fn data(bytes: []const u8) Hash {
-    return keyed(constants.data_key, bytes);
+    return @import("blake3.zig").hash(bytes) orelse keyed(constants.data_key, bytes);
 }
 
 /// Hashes the printed children of a Merkle node with the internal node key
@@ -459,6 +459,22 @@ pub const Subtree = struct {
         return null;
     }
 };
+
+test "data matches keyed BLAKE3 across block, chunk and subtree boundaries" {
+    const buf = try std.testing.allocator.alloc(u8, constants.max_chunk_size + 65);
+    defer std.testing.allocator.free(buf);
+    var rng = std.Random.DefaultPrng.init(1903);
+    rng.random().bytes(buf);
+
+    for ([_]usize{ 0, 7, 8, 9, 10, 11, 12, 15, 16, 17, 31, 32, 63, 64, 127, 128 }) |n| {
+        for ([_]usize{ 0, 1, 63, 64, 65, 1023 }) |extra| {
+            const len = n * 1024 + extra;
+            if (len > constants.max_chunk_size + 1) continue;
+            const bytes = buf[(n + extra) % 32 ..][0..len];
+            try std.testing.expectEqual(keyed(constants.data_key, bytes), data(bytes));
+        }
+    }
+}
 
 test "incremental aggregation matches every small tree" {
     const base = try fromHex("cfc5d07f6f03c29bbf424132963fe08d19a37d5757aaf520bf08119f05cd56d6");

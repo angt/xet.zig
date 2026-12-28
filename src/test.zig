@@ -12,6 +12,7 @@ pub const Manifest = @import("root.zig").Manifest;
 pub const Pack = @import("pack.zig");
 pub const Hash = hash.Hash;
 pub const hash = @import("hash.zig");
+pub const data_key = @import("constants.zig").data_key;
 pub const chunker = @import("chunker.zig");
 pub const xorb = @import("xorb.zig");
 pub const shard = @import("shard.zig");

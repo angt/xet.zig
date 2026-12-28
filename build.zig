@@ -65,6 +65,18 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("bench", "Measure offline directory snapshot ingestion").dependOn(&run.step);
 
+    const hash_bench = b.addExecutable(.{
+        .name = "hash-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/hash.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "xet", .module = xet }},
+        }),
+    });
+    const hash = b.addRunArtifact(hash_bench);
+    b.step("bench-hash", "Compare Xet data hashing with std.crypto.hash.Blake3").dependOn(&hash.step);
+
     const read_bench = b.addExecutable(.{
         .name = "read-bench",
         .root_module = b.createModule(.{

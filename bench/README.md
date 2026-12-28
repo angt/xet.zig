@@ -5,6 +5,23 @@ Run these commands from the repository root. Start with Zig 0.17.1 and
 when comparing runs. The read and snapshot benchmarks run offline. The
 checkpoint benchmarks use a loopback CAS or files on an existing mount.
 
+## Chunk hashing
+
+```sh
+zig build bench-hash -Doptimize=fast -Dcpu=native
+```
+
+Run this after Zig upgrades on the same machine. Each round hashes 1 GiB
+per implementation on one thread. The benchmark splits 16 MiB of seeded
+data with the Xet chunker, alternates which implementation runs first and
+compares every digest outside the timer. Negative changes favor Xet.
+
+Xet uses its own BLAKE3 for 8–128 KiB chunks on little-endian targets
+where Zig suggests at least four SIMD lanes of `u32`. Otherwise both
+columns use Zig's standard library. When Zig consistently matches or
+beats Xet, retest full downloads on the affected targets before removing
+the specialization from `hash.data`.
+
 ## Read buffers and Linux I/O
 
 ```sh
