@@ -1082,4 +1082,4 @@ zig fmt --check src tests bench build.zig
 zig build docs
 ```
 
-See the [benchmarks](bench/README.md) for snapshot, range and checkpoint tests.
+Run `zig build bench` for the [benchmark suite and regression checks](bench/README.md).

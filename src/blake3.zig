@@ -1,5 +1,5 @@
 //! One-shot keyed BLAKE3 for Xet data chunks. Compare with std using
-//! `zig build bench-hash -Doptimize=fast -Dcpu=native` after Zig upgrades.
+//! `zig build bench -- hash` after Zig upgrades.
 
 const std = @import("std");
 const builtin = @import("builtin");
