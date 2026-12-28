@@ -100,6 +100,10 @@ fn validSize(n: usize) !void {
 pub fn main(init: std.process.Init) !u8 {
     const a = init.arena.allocator();
     const args = (try init.minimal.args.toSlice(a))[1..];
+    if (args.len == 2 and eq(args[0], "--client")) {
+        try @import("client.zig").child(a, init.io, args[1]);
+        return 0;
+    }
     if (args.len == 2 and eq(args[0], "--serve")) {
         const n = try std.fmt.parseInt(usize, args[1], 10);
         try validSize(n);
@@ -137,7 +141,7 @@ fn run(a: std.mem.Allocator, base: Io, w: *Io.Writer, o: Options) !u8 {
         } else |err| if (err != error.FileNotFound) return err;
     }
     const before = if (o.compare) |path| blk: {
-        const bytes = try cwd.readFileAlloc(base, path, a, .limited(8 << 20));
+        const bytes = try cwd.readFileAlloc(base, path, a, .limited(16 << 20));
         const old = try std.json.parseFromSliceLeaky(report.Run, a, bytes, .{});
         if (o.fail and old.runs < report.min_runs) return error.TooFewBaselineSamples;
         break :blk old;
@@ -160,7 +164,7 @@ fn run(a: std.mem.Allocator, base: Io, w: *Io.Writer, o: Options) !u8 {
     const selected = if (subset) o.selected else std.EnumSet(Case).full;
     var data: report.Run = .{
         .config = .{
-            .schema = 1,
+            .schema = 2,
             .zig = builtin.zig_version_string,
             .os = @tagName(builtin.os.tag),
             .arch = @tagName(builtin.cpu.arch),
@@ -206,7 +210,7 @@ fn run(a: std.mem.Allocator, base: Io, w: *Io.Writer, o: Options) !u8 {
             if (round != 0) data.rows[idx].samples[round - 1] = sample;
         }
     }
-    data.summarize(before);
+    try data.summarize(before);
     data.next = try report.suggest(a, data);
     if (o.json or o.save != null) {
         const json = try std.json.Stringify.valueAlloc(a, data, .{ .whitespace = .indent_2 });

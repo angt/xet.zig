@@ -1,68 +1,85 @@
 # Benchmarking Xet
 
-Run from the repository root with Zig 0.17.1. The default build uses fast
-optimization, 64 MiB of seeded data, eight jobs and five measured rounds.
-Everything runs locally. No credentials or additional tools are needed.
+Run from the repository root with Zig 0.17.1. The default suite uses fast
+optimization, 64 MiB of seeded input, eight jobs and five measured rounds.
+All 73 cases run locally. No credentials or extra tools are needed.
 
 ```sh
-zig build bench
+zig build test
 zig build bench -- --list
-zig build bench -- --help
+zig build bench -- --runs 7 --save before.json
 ```
 
-## Iterate on one change
+## Catch a regression
 
-1. Run the tests and save the full suite on a quiet machine.
+`zig build test` exercises allocation and transfer limits on fixed inputs
+without a baseline. It checks raw and sparse encoding, buffer recycling,
+warm reads, shared and local ranges, staging and overwrite alignment.
+These checks run with the normal tests and have no speed requirement.
 
-   ```sh
-   zig build test
-   zig build bench -- --runs 7 --save before.json
-   ```
-
-2. Follow `Next` to a case and a control. Change one thing, then compare the
-   affected cases. Groups and individual names can be combined.
-
-   ```sh
-   zig build bench -- hash pull.memory http.fast --runs 7 --compare before.json
-   ```
-
-3. Recheck the whole suite before keeping a change. Save the candidate even
-   when a regression makes the command fail.
-
-   ```sh
-   zig build test
-   zig build bench -- --runs 7 --compare before.json --save after.json --fail
-   ```
-
-Record the commit, filesystem and power settings with the results. Keep the
-machine and workload fixed. Repeat close calls with both builds in reverse
-order. A busy host can shift every sample in the same direction.
-
-## Choose a control
-
-| Question | Cases to compare | Where to look |
-| --- | --- | --- |
-| Has Zig caught up on keyed BLAKE3? | `hash.std`, `hash.xet`, `hash.batch` | `src/blake3.zig`, `src/hash.zig` |
-| Does scanning scale from memory to a file? | `scan.serial`, `scan.parallel`, `scan.file` | `src/chunker.zig`, `src/scan.zig` |
-| Did Xorb encoding, decoding or size change? | `codec` | `src/xorb.zig`, `src/lz4.zig` |
-| Which match lengths got slower? | `lz4.token4` through `lz4.token32`, `lz4.varied`, `lz4.source` | `src/lz4.zig` |
-| Does deduplication pay for itself? | `push.unique`, `push.repeat`, `push.tiny` | `src/upload.zig`, `src/store.zig` |
-| Is the cost reconstruction, writing or extending a file? | `pull.memory`, `pull.write`, `pull.file`, `pull.overwrite` | `src/concurrent.zig`, `src/verify.zig` |
-| Is the cache slow to fill or serve? | `cache.fill`, `cache.linear`, `cache.scatter` | `src/cache.zig` |
-| Is the cost building the pack or reading by ID? | `pack.create`, `pack.scatter` | `src/pack.zig` |
-| Does a CPU saving survive network pacing? | `http.fast`, `http.paced`, `pull.file` | `src/transport.zig`, `src/http.zig` |
-
-For a larger transfer or a single-worker control, use a separate baseline
-for each configuration.
+For relative checks, save a new **schema 2** baseline on each machine.
+The earlier schema lacks cumulative allocation and I/O counts. After
+changing one thing, repeat the affected cases and then the whole suite.
 
 ```sh
-zig build bench -- http --mib 1024 --runs 3
-zig build bench -- hash scan --jobs 1
+zig build bench -- codec push.sync http.upload --runs 7 --compare before.json
+zig build bench -- --runs 7 --compare before.json --save after.json --fail
 ```
 
-The first command writes 8 GiB including warmups, reusing one output path.
-Allow several GiB of RAM for fixtures and readback at that size. The suite
-uses a temporary directory on the current volume and removes it on exit.
+`--fail` requires at least five measured samples on each side. The command
+writes the report before returning failure for a regression. Incorrect
+outputs, leaks and incompatible baselines fail on their own. `--save` always
+requires a new path. Use `--json` for JSON alone on stdout.
+
+- Read `regressions` and `next`, then the affected row's `change`, `summary`,
+  `mib_per_s` and `samples`. JSON times are in nanoseconds.
+- `!` flags a cost increase exceeding both `--threshold` (5% by default) and
+  three times the larger median absolute deviation (MAD). A decrease past
+  both limits is a gain. `~` marks a change past the percentage threshold
+  within the noise band. `new` means the old median was zero.
+- Wall, CPU, wall plus sync, live heap peak, cumulative allocation growth,
+  allocation count, HTTP client RSS, encoded size, positional reads and
+  writes, writes ending off page boundaries and payload fetches are checked
+  independently. A gain cannot cancel a regression. CPU deltas need nonzero
+  medians on both sides. Faults, socket reads and concurrency are diagnostic.
+- Compare on a quiet machine. Record the commit, filesystem and power mode.
+  If a result is noisy or surprising, reverse build order, repeat with 11
+  rounds and run the unchanged executable twice. Load can shift a whole run.
+- Keep the Zig version, target CPU and features, CPU count, page size, build
+  mode, jobs and dataset fixed. Input ID, chunk count, pacing, case names and
+  byte counts are checked. Only an explicit selection can use a subset of a
+  saved suite. Increase the schema in `main.zig` when case semantics change.
+
+## Find the affected path
+
+| Optimization | Cases to compare | What to watch |
+| --- | --- | --- |
+| Keyed BLAKE3 and duplicate chunks | `hash.std`, `hash.xet`, `hash.batch`, `hash.repeat` | Single-thread ratio and worker CPU |
+| Chunking, read-ahead and manifest reuse | `scan.serial`, `scan.parallel`, `scan.file`, `scan.reuse` | CPU, allocations and positional reads |
+| Xorb sizing and raw fallback | `codec.raw`, `codec.random`, `codec.head`, `codec.tail` | Peak, sum and allocation count |
+| LZ4 and byte grouping | `codec.encode`, `codec.decode`, `codec.short`, `codec.bg4`, `codec.unbg4` | CPU, encoded size and scratch space |
+| Match lengths and inputs | `lz4.token4` through `lz4.token32`, `lz4.varied`, `lz4.source` | Frame compression time and exact encoded bytes |
+| Upload ownership and queueing | `push.sync`, `push.queued`, `push.lz4`, `http.upload` | Sum versus peak, RSS and encoded bytes |
+| Deduplication and shard publication | `push.unique`, `push.prepared`, `push.repeat`, `push.relocated`, `push.tiny` | Reused and published bytes |
+| Staging, verification and write locality | `pull.memory`, `pull.write`, `pull.file`, `pull.overwrite`, `pull.tight` | Peak, write CPU, off-page ends and sync |
+| Range layout and local reuse | `pull.wide`, `pull.tiny`, `pull.local`, `pull.mixed`, `pull.shared` | Payload fetches, reads and writes |
+| Decoded cache and pinning | `cache.fill`, `cache.borrow`, `cache.linear`, `cache.scatter`, `cache.evict` | Extra allocations on hits and bounded eviction |
+| Indexed packs and batched reads | `pack.create`, `pack.scatter`, `pack.ranges` | CPU, syscall-facing I/O and allocations |
+| Small-file batching and cache views | `http.batch`, `http.views` | Payload GETs, reuse and allocations |
+| Large HTTP downloads | `http.fast`, `http.paced` | Client RSS, CPU split, concurrency and total time |
+
+Use a separate baseline for each size and worker setting. Exercise the
+larger window to include batching of consecutive ready terms.
+
+```sh
+zig build bench -- hash scan --jobs 1
+zig build bench -- pull.tiny pack.ranges --jobs 16
+zig build bench -- http.fast http.paced --mib 1024 --runs 5 --save gib.json
+```
+
+The last command writes 12 GiB including warmups, one output at a time.
+Allow several GiB of RAM for the server and verification data at that size.
+Temporary files use the current volume and are removed on exit.
 
 ## Change the codec
 
@@ -88,66 +105,61 @@ zig build bench -- codec lz4 --runs 9 --compare codec-before.json --fail
   `enc bytes` gives exact encoded lengths. Equal lengths alone do not prove
   byte-identical encodings.
 
-## Read the report
+## Read the numbers
 
-- Each case gets one unmeasured warmup. Successive rounds reverse case order.
-  Throughput uses logical bytes divided by median wall time. The table shows
-  nearest-rank p90 and median absolute deviation (MAD) as a percentage of
-  median wall time. Each column is summarized independently.
-- CPU is process time across client threads. The loopback server runs in a
-  separate process. Read and write CPU sum calling-thread time inside timed
-  socket waits and positional writes. Other CPU is the per-sample remainder,
-  including verification, decoding and scheduling. Use controls to isolate it.
-- Reads and writes count successful instrumented Zig I/O operations. Peak
-  counts simultaneous socket waits. `3+ %` counts the share of bytes written
-  by calls starting while at least two other writes were active.
-- Heap is peak live bytes requested through the trial allocator, in KiB.
-  It excludes fixtures, preallocated outputs, warm indexes and caches,
-  worker stacks and allocator retention. Use a process monitor for RSS.
-  Allocs includes successful resizes and remaps.
-- File downloads and `pull.write` time the final sync separately. Total adds
-  that sync to wall time per sample. Readback and fixture preparation are
-  outside timing. Pack creation includes publication without a separate sync.
-  Encoded size counts frame bodies for reads and all published objects for pushes.
+Each case gets an excluded warmup. Successive rounds reverse case order.
+Throughput uses logical bytes divided by median wall time. The table shows
+nearest-rank p90 and MAD as a percentage of median wall time. Each column
+is summarized independently. File downloads and the write-only control time
+the final sync separately. Total adds that sync to wall time per sample.
+Readback is outside timing. Pack creation includes publication without a
+separate sync.
 
-## Check regressions
+**Heap** measures bytes requested through the trial allocator. Peak is the
+highest live amount above the initial level. Sum adds each new allocation
+and positive resize or remap delta. Allocating and freeing the same 1 MiB
+eight times can therefore show a 1 MiB peak and an 8 MiB sum. Allocs counts
+successful allocations, resizes and remaps. Primed caches and scanner
+capacity are excluded from warm measurements. Setup buffers, worker stacks
+and allocator retention are outside these counters.
 
-`--compare` recomputes medians from the baseline samples. A change must exceed
-both `--threshold` (5% by default) and three times the larger absolute MAD.
-`!` marks regressions and `~` marks changes above the percentage threshold
-within that noise band. Negative values favor the candidate. A new cost with
-a zero baseline is marked `new`. CPU deltas need a nonzero median on each side.
+**RSS** is the high-water mark of a fresh HTTP client process on Linux
+(with procfs) and macOS. A dash means unavailable. It includes runtime,
+stacks, initialization and any warm cache. Large fixtures, readback and
+the server live in separate processes. Small-file cases include their
+local output buffers. Faults count minor page faults during the timed call.
 
-Wall time, CPU, total time, heap peak, allocations and encoded bytes are checked separately.
-A regression in any one flags the case. `--fail` requires at least five samples
-on both sides and returns a failing exit status for regressions. Shorter runs
-are exploratory. Incorrect outputs, malformed baselines and incompatible
-configurations fail independently of `--fail`.
+**Work** counts payload GETs or in-memory source opens, successful positional
+I/O operations, writes ending between OS page boundaries and reused bytes.
+Encoded bytes cover frame bodies for reads and submitted objects for pushes.
+Client CPU includes all its threads. Read and write CPU sum calling-thread
+time in socket waits and positional writes. Other CPU includes verification,
+decoding and scheduling. Peak network depth counts simultaneous socket waits.
+`3+ %` is the share of bytes starting a write with two or more writes active.
 
-Use `--json` for JSON alone on stdout. `--save` writes the same report to a new
-file and refuses to replace an existing one. Read `next` and `regressions`,
-then inspect each row's `change`, `summary`, `mib_per_s` and `samples`.
-Times in JSON are nanoseconds. Baselines must match the schema, Zig version,
-target, CPU features and count, page size, build mode, jobs, seed, pacing,
-input ID, chunk count and byte counts. Only an explicit selection can compare
-a subset. Bump the schema in `main.zig` when changing the meaning of a case.
+## Fixtures
 
-## Workload details
-
-- `--mib` accepts multiples of eight from 8 to 1024. The random input uses
-  seed 1903. Chunk digests are checked against Zig's keyed BLAKE3. On targets
-  where the local path falls back to Zig, the single-thread cases can tie.
-  After a compiler upgrade compare both within the new build, then recheck HTTP.
-- `--jobs` requests 1–16 workers where supported. Xet may use fewer for small
-  inputs. `scan.file` uses an 8 MiB buffer and a warm file.
-- Push uses a checked in-memory sink with SHA-256 and compression disabled.
-  Repeat submits the same file twice in one session, counts both logical
-  copies and checks deduplication. Tiny files and packs use 1,024 distinct
-  4 KiB files. Pack reads permute IDs after opening the index.
-- Pull uses roughly 8 MiB uncompressed Xorbs. The write-only control issues
-  sequential 1 MiB positional writes. Overwrite starts with a synced file of
-  zeros. Warm decoded cache reads use sequential 1 MiB or permuted 4 KiB ranges.
-- HTTP uses the normal client, v2 reconstruction, read-ahead and timeouts over
-  plain loopback HTTP. The paced server shares a 400 MiB/s budget across
-  connections in 64 KiB steps. Each download checks transfer counters and
-  compares every output byte with the input.
+- `--mib` accepts multiples of eight from 8 to 1024. The seed is 1903.
+  `--jobs` requests 1–16 workers. Individual algorithms may use fewer.
+  Chunk digests are checked against Zig's keyed BLAKE3. After Zig upgrades,
+  compare the two hashes within the new build and recheck full downloads.
+- Additional codec cases use 8 MiB of random bytes, repeated halves of 4 KiB or
+  32-byte blocks, or zeros with 128 KiB of random data at one end. The
+  repeated hash input is all zeros. File scans use an 8 MiB buffer.
+- Synchronous and queued uploads use a 1 MiB Xorb target with zero and
+  4 MiB of staging respectively. The compressed case uses 8 MiB. Relocation
+  republishes two reordered runs after flushing the first 8 MiB batch.
+  The checked sink validates object metadata. Uploads disable SHA-256.
+- Ordinary pulls use roughly 8 MiB uncompressed Xorbs. Wide uses one Xorb
+  up to 64 MiB. Tight shares a 16 MiB staging budget. Tiny, local and
+  mixed use one term per canonical chunk in 8 MiB. Mixed fetches every
+  eighth term. Shared reads A, B, A, C from one compressed grant.
+- Warm cache reads use 1 MiB sequential or permuted 4 KiB ranges. Eviction
+  cycles through one-chunk files with eight slots and a 1 MiB byte limit.
+  Tiny uploads and packs use 1,024 distinct 4 KiB files. Batched pack reads
+  submit four interleaved adjacent slices per file.
+- HTTP uses the normal client and a Zig loopback server. Pacing shares
+  400 MiB/s across connections in 64 KiB steps. Serial upload streams an
+  8 MiB file and checks each raw Xorb body against expected bytes. Batch
+  and views read 32 distinct 4 KiB files eight times. The warm case checks
+  every borrowed view and requires zero additional socket reads.

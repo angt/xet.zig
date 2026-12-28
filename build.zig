@@ -54,7 +54,8 @@ pub fn build(b: *std.Build) void {
 
     const bench_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/report.zig"),
+            .root_source_file = b.path("bench/tests.zig"),
+            .imports = &.{.{ .name = "xet", .module = xet }},
             .target = target,
             .optimize = optimize,
         }),

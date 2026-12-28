@@ -60,7 +60,8 @@ pub const Run = struct {
             if (row.samples.len != before.runs or row.bytes == 0) return error.InvalidBaseline;
             if (before.find(row.name).? != &before.rows[i]) return error.DuplicateCase;
             for (row.samples) |s| {
-                if (s.wall_ns == 0 or s.overlap_bytes > s.written_bytes)
+                if (s.wall_ns == 0 or s.overlap_bytes > s.written_bytes or
+                    s.peak_bytes > s.allocated_bytes or s.unaligned_writes > s.write_calls)
                     return error.InvalidBaseline;
             }
         }
@@ -74,13 +75,16 @@ pub const Run = struct {
         }
     }
 
-    pub fn summarize(r: *Run, before: ?Run) void {
+    pub fn summarize(r: *Run, before: ?Run) !void {
         r.regressions = 0;
         for (r.rows) |*row| {
             row.summary = summarizeRow(row.samples);
             row.mib_per_s = number(row.bytes) / mib * 1e9 / row.summary.?.wall_ns.median;
             if (before) |old| {
                 const prev = old.find(row.name).?;
+                const old_rss = stats(prev.samples, "rss_bytes");
+                if ((old_rss.median > 0) != (row.summary.?.rss_bytes.median > 0))
+                    return error.RssAvailabilityChanged;
                 row.change = compare(prev.samples, row.samples, r.threshold_pct);
                 if (row.change.?.status == .regress) r.regressions += 1;
             }
@@ -115,6 +119,13 @@ const Summary = struct {
     sync_ns: Stat,
     peak_bytes: Stat,
     allocations: Stat,
+    allocated_bytes: Stat,
+    rss_bytes: Stat,
+    minor_faults: Stat,
+    file_reads: Stat,
+    unaligned_writes: Stat,
+    fetches: Stat,
+    reused_bytes: Stat,
     encoded_bytes: Stat,
     read_calls: Stat,
     read_cpu_ns: Stat,
@@ -175,12 +186,21 @@ const Comparison = struct {
     cpu_ns: Change,
     total_ns: Change,
     peak_bytes: Change,
-    allocations: Change = .{ .pct = null, .status = .steady },
+    allocations: Change,
+    allocated_bytes: Change,
+    rss_bytes: Change,
+    file_reads: Change,
+    write_calls: Change,
+    unaligned_writes: Change,
+    fetches: Change,
     encoded_bytes: Change,
     status: Status,
 };
 
-const metrics = .{ "wall_ns", "cpu_ns", "total_ns", "peak_bytes", "allocations", "encoded_bytes" };
+const io_metrics = .{ "file_reads", "write_calls", "unaligned_writes", "fetches" };
+const metrics = .{
+    "wall_ns", "cpu_ns", "total_ns", "peak_bytes", "allocations", "allocated_bytes", "rss_bytes", "encoded_bytes",
+} ++ io_metrics;
 
 fn classify(old: Stat, new: Stat, threshold: f64, enough: bool) Change {
     const pct = if (old.median > 0) 100 * (new.median - old.median) / old.median else null;
@@ -284,7 +304,7 @@ test "a source win cannot mask short-match regressions" {
     var after = before;
     after.rows = &rows[1];
     try after.validate(before, false);
-    after.summarize(before);
+    try after.summarize(before);
     for (after.rows, cases) |row, c| try std.testing.expectEqual(c.status, row.change.?.status);
     try std.testing.expectEqual(6, after.regressions);
     after.rows[0].source_hash = 1;
@@ -342,18 +362,28 @@ pub fn render(a: Allocator, w: *std.Io.Writer, run: Run) !void {
     try w.print("xet bench   Zig {s}   {s} {s}   {s}   {s}   SIMD {d}   {d} B pages\n", .{
         cfg.zig, cfg.os, cfg.arch, cfg.cpu, cfg.mode, cfg.lanes, cfg.page,
     });
-    try w.print("{d} MiB   {d} chunks   {d} jobs   runs {d} + 1 warmup   all outputs checked\n", .{
+    try w.print("{d} MiB   {d} chunks   jobs {d}   runs {d} + 1 warmup   all outputs checked\n", .{
         cfg.size_mib, cfg.chunks, cfg.jobs, run.runs,
     });
-    var speed: Table(10) = .{};
+    var speed: Table(11) = .{};
+    var counts: Table(8) = .{};
     var io: Table(10) = .{};
-    var diff: Table(9) = .{};
-    try speed.add(a, .{ "case", "MiB", "MiB/s", "wall ms", "p90 ms", "MAD %", "CPU ms", "heap KiB", "allocs", "enc bytes" });
-    try io.add(a, .{
-        "case",     "reads",     "peak",      "writes", "3+ %",
-        "read CPU", "write CPU", "other CPU", "sync",   "total",
+    var diff: Table(11) = .{};
+    var ops: Table(5) = .{};
+    try speed.add(a, .{
+        "case",     "MiB",     "MiB/s",  "wall ms", "p90 ms", "MAD %", "CPU ms",
+        "peak KiB", "sum KiB", "allocs", "RSS MiB",
     });
-    try diff.add(a, .{ "case", "base ms", "wall", "CPU", "total", "heap", "allocs", "encoded", "signal" });
+    try counts.add(a, .{
+        "case", "enc bytes", "reuse MiB", "fetches", "pread", "pwrite", "off page", "faults",
+    });
+    try io.add(a, .{
+        "case", "net reads", "peak", "writes", "3+ %", "read CPU", "write CPU", "other CPU", "sync", "total",
+    });
+    try diff.add(a, .{
+        "case", "base ms", "wall", "CPU", "total", "peak", "sum", "allocs", "RSS", "encoded", "signal",
+    });
+    try ops.add(a, .{ "case", "pread", "pwrite", "off page", "fetches" });
     for (run.rows) |row| {
         const m = row.summary.?;
         const size = number(row.bytes) / mib;
@@ -366,9 +396,24 @@ pub fn render(a: Allocator, w: *std.Io.Writer, run: Run) !void {
             try fixed(a, m.wall_ns.noise()),
             if (m.cpu_ns.median == 0) "-" else try fixed(a, m.cpu_ns.median / 1e6),
             try fixed(a, m.peak_bytes.median / 1024),
+            try fixed(a, m.allocated_bytes.median / 1024),
             try integer(a, m.allocations.median),
-            if (m.encoded_bytes.median == 0) "-" else try integer(a, m.encoded_bytes.median),
+            if (m.rss_bytes.median == 0) "-" else try fixed(a, m.rss_bytes.median / mib),
         });
+        if (m.fetches.median != 0 or m.file_reads.median != 0 or m.write_calls.median != 0 or
+            m.encoded_bytes.median != 0 or m.reused_bytes.median != 0)
+        {
+            try counts.add(a, .{
+                row.name,
+                if (m.encoded_bytes.median == 0) "-" else try integer(a, m.encoded_bytes.median),
+                if (m.reused_bytes.median == 0) "-" else try fixed(a, m.reused_bytes.median / mib),
+                try integer(a, m.fetches.median),
+                try integer(a, m.file_reads.median),
+                try integer(a, m.write_calls.median),
+                if (m.write_calls.median == 0) "-" else try integer(a, m.unaligned_writes.median),
+                if (m.rss_bytes.median == 0) "-" else try integer(a, m.minor_faults.median),
+            });
+        }
         if (m.write_calls.median != 0 or m.read_calls.median != 0) {
             const reads = m.read_calls.median > 0;
             const writes = m.write_calls.median > 0;
@@ -393,14 +438,35 @@ pub fn render(a: Allocator, w: *std.Io.Writer, run: Run) !void {
                 if (d.cpu_ns.pct == null) "-" else try delta(a, d.cpu_ns, m.cpu_ns.median),
                 if (m.sync_ns.median == 0) "-" else try delta(a, d.total_ns, m.total_ns.median),
                 try delta(a, d.peak_bytes, m.peak_bytes.median),
+                try delta(a, d.allocated_bytes, m.allocated_bytes.median),
                 try delta(a, d.allocations, m.allocations.median),
+                try delta(a, d.rss_bytes, m.rss_bytes.median),
                 try delta(a, d.encoded_bytes, m.encoded_bytes.median),
                 @tagName(d.status),
             });
+            var changed = false;
+            inline for (io_metrics) |field| {
+                const metric = @field(d, field);
+                if (metric.pct) |pct| {
+                    if (pct != 0) changed = true;
+                } else if (@field(m, field).median != 0) changed = true;
+            }
+            if (changed) try ops.add(a, .{
+                row.name,
+                try delta(a, d.file_reads, m.file_reads.median),
+                try delta(a, d.write_calls, m.write_calls.median),
+                try delta(a, d.unaligned_writes, m.unaligned_writes.median),
+                try delta(a, d.fetches, m.fetches.median),
+            });
         }
     }
-    try w.writeAll("\nMedians   Wall excludes sync. Heap counts live requested bytes at peak.\n");
+    try w.writeAll("\nMedians   Wall excludes sync. Heap shows peak and cumulative growth." ++
+        " RSS covers the HTTP client.\n");
     try speed.print(w);
+    if (counts.rows.items.len > 1) {
+        try w.writeAll("\nWork   Fetches count source opens. Off page counts writes ending between page boundaries.\n");
+        try counts.print(w);
+    }
     if (io.rows.items.len > 1) {
         try w.writeAll("\nI/O in ms   Peak concurrent socket reads. 3+ measures bytes at write depth 3+.\n");
         try io.print(w);
@@ -411,6 +477,10 @@ pub fn render(a: Allocator, w: *std.Io.Writer, run: Run) !void {
             .{run.threshold_pct},
         );
         try diff.print(w);
+        if (ops.rows.items.len > 1) {
+            try w.writeAll("\nChanges in I/O counts\n");
+            try ops.print(w);
+        }
         if (run.rows[0].change.?.status == .short)
             try w.writeAll("Too few samples for a verdict.\n")
         else
@@ -443,7 +513,12 @@ pub fn suggest(a: Allocator, run: Run) !Text {
             }
         }
         if (target.len != 0) {
-            const action = if (status == .noisy) "Repeat both builds with --runs 11" else "Investigate";
+            const action = if (status == .regress)
+                "Investigate"
+            else if (run.runs < 11)
+                "Repeat both builds with --runs 11"
+            else
+                "Isolate this case on an idle host";
             return fmt(a, "{s}   {s} / {s}   {s}", .{ action, target, metric, location(target) });
         }
     }
@@ -481,6 +556,13 @@ pub fn suggest(a: Allocator, run: Run) !Text {
 
 fn location(name: Text) Text {
     const hints = .{
+        .{ "http.upload", "src/http.zig and src/store.zig" },
+        .{ "http.batch", "src/http.zig and src/download.zig" },
+        .{ "http.views", "src/http.zig and src/cache.zig" },
+        .{ "push.sync", "src/store.zig and src/xorb.zig" },
+        .{ "push.queued", "src/concurrent.zig and src/upload.zig" },
+        .{ "push.relocated", "src/dedup.zig and src/upload.zig" },
+        .{ "pack.ranges", "src/download.zig and src/pack.zig" },
         .{ "lz4", "src/lz4.zig" },
         .{ "hash", "src/blake3.zig and src/hash.zig" },
         .{ "scan", "src/scan.zig and src/chunker.zig" },
@@ -529,4 +611,26 @@ test "baseline checks every sample and allows only explicit subsets" {
     rows[1].name = "b";
     samples[0].wall_ns = 0;
     try std.testing.expectError(error.InvalidBaseline, r.validate(before, true));
+}
+
+test "memory churn, process RSS and I/O counts catch regressions despite faster wall time" {
+    const old: [5]Sample = @splat(.{
+        .wall_ns = 100,
+        .cpu_ns = 80,
+        .peak_bytes = 12,
+        .allocated_bytes = 24,
+        .allocations = 2,
+        .rss_bytes = 64,
+    });
+    inline for (.{ "allocations", "allocated_bytes", "rss_bytes" } ++ io_metrics) |field| {
+        var new = old;
+        for (&new) |*sample| {
+            sample.wall_ns = 50;
+            @field(sample, field) += 64;
+        }
+        const changes = compare(&old, &new, 5);
+        try std.testing.expectEqual(Status.gain, changes.wall_ns.status);
+        try std.testing.expectEqual(Status.regress, @field(changes, field).status);
+        try std.testing.expectEqual(Status.regress, changes.status);
+    }
 }
