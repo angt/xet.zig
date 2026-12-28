@@ -160,6 +160,16 @@ fn footerLength(chunk_count: usize) u32 {
     return @intCast(92 + 40 * chunk_count);
 }
 
+fn encodedBound(bytes: u64, count: u32) usize {
+    return @intCast(bytes + 8 * count + footerLength(count) + 4);
+}
+
+fn checkSize(total: u64, size: usize) !u64 {
+    if (size == 0 or size > constants.max_chunk_size or total > constants.max_xorb_size - size)
+        return error.InvalidChunkSize;
+    return total + size;
+}
+
 /// Builds one Xorb incrementally. Each `add` borrows the input only for that call.
 pub const Serializer = struct {
     /// Compression applied to every chunk
@@ -195,9 +205,13 @@ pub const Serializer = struct {
         const frame = if (self.compression == .none or size <= lz4.overhead) size else lz4.frameBound(size);
         const needed = self.output.items.len + 8 + frame;
         if (needed <= self.output.capacity) return;
-        const limit: usize = @intCast(max_bytes + 8 * max_chunks + footerLength(max_chunks) + 4);
-        if (std.ArrayList(u8).growCapacity(needed) > limit)
-            try self.output.ensureTotalCapacityPrecise(allocator, @max(needed, limit));
+        // A compressed frame permanently reduces the upper bound. Reserve the
+        // next header and payload together, leaving room for further frames.
+        const raw: usize = @intCast(self.raw_size + 8 * self.chunks.len);
+        const saved = raw - self.output.items.len;
+        const limit = encodedBound(max_bytes, max_chunks) -| saved;
+        const grown = @max(std.ArrayList(u8).growCapacity(needed), needed + self.output.capacity);
+        try self.output.ensureTotalCapacityPrecise(allocator, @max(needed, @min(limit, grown)));
     }
 
     /// Encodes one nonempty chunk using the supplied hash. Returns
@@ -205,12 +219,7 @@ pub const Serializer = struct {
     /// many chunks.
     pub fn add(self: *Serializer, allocator: std.mem.Allocator, chunk: Chunk) !void {
         if (self.chunks.len == constants.max_xorb_chunks) return error.InvalidRange;
-        if (chunk.data.len == 0 or chunk.data.len > constants.max_chunk_size)
-            return error.InvalidChunkSize;
-        const raw_size = std.math.add(u64, self.raw_size, chunk.data.len) catch
-            return error.InvalidChunkSize;
-        if (raw_size > constants.max_xorb_size) return error.InvalidChunkSize;
-
+        const raw_size = try checkSize(self.raw_size, chunk.data.len);
         try self.chunks.ensureUnusedCapacity(allocator, 1);
         const codec = if (chunk.data.len <= lz4.overhead) .none else self.compression;
         if (codec != .none and self.scratch == null) {
@@ -301,9 +310,27 @@ pub fn serialize(
     chunks: []const Chunk,
     compression: Compression,
 ) !Serialized {
+    var total: u64 = 0;
+    var largest: usize = 0;
+    for (chunks, 0..) |chunk, i| {
+        if (i == constants.max_xorb_chunks) return error.InvalidRange;
+        total = try checkSize(total, chunk.data.len);
+        largest = @max(largest, chunk.data.len);
+    }
+    const count: u32 = @intCast(chunks.len);
+    if (count == 0) return error.InvalidRange;
+
     var serializer: Serializer = .init(compression);
     defer serializer.deinit(allocator);
-    for (chunks) |chunk| try serializer.add(allocator, chunk);
+    try serializer.chunks.setCapacity(allocator, count);
+    if (compression == .bg4_lz4 and largest > lz4.overhead)
+        try serializer.transformed.ensureTotalCapacityPrecise(allocator, largest);
+    if (compression == .none)
+        try serializer.output.ensureTotalCapacityPrecise(allocator, encodedBound(total, count));
+    for (chunks) |chunk| {
+        try serializer.reserveFrame(allocator, chunk.data.len, total, count);
+        try serializer.add(allocator, chunk);
+    }
     return serializer.finish(allocator);
 }
 
@@ -666,6 +693,29 @@ test "footer ranges select encoded frames after compression" {
         defer decoded.deinit(a);
         try std.testing.expectEqualStrings("tail", decoded.bytes);
     }
+}
+
+test "raw serialization reserves the complete Xorb once" {
+    const t = std.testing;
+    const data: [4096]u8 = @splat(1);
+    const chunks: [32]Chunk = @splat(.{ .data = &data, .hash = hashing.data(&data) });
+    var tracked = t.FailingAllocator.init(t.allocator, .{});
+    const a = tracked.allocator();
+    var object = try serialize(a, &chunks, .none);
+    defer object.deinit(a);
+    // Chunk metadata, output and the returned nodes.
+    try t.expect(tracked.allocations <= 3);
+    try t.expectEqual(0, tracked.resize_index);
+    try t.expectEqual(encodedBound(data.len * chunks.len, chunks.len), object.bytes.len);
+    try verify(a, object.bytes);
+}
+
+test "serialization validates the entire input before reserving storage" {
+    const t = std.testing;
+    const full: [constants.max_chunk_size]u8 = @splat(0);
+    const chunks: [constants.max_xorb_size / full.len + 1]Chunk = @splat(.{ .data = &full, .hash = hashing.zero });
+    try t.expectError(error.InvalidChunkSize, serialize(t.failing_allocator, &chunks, .lz4));
+    try t.expectError(error.InvalidRange, serialize(t.failing_allocator, &.{}, .none));
 }
 
 test "serialize releases direct compression scratch after allocation failures" {
