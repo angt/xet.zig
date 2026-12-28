@@ -81,23 +81,21 @@ pub const Scratch = struct {
 fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
     std.debug.assert(input.len <= block_size);
     std.debug.assert(dst.len == input.len);
-    @memset(&scratch.table, std.math.maxInt(u16));
+    // Every empty slot can point at the first word. Start at byte one so
+    // every candidate precedes pos and a single word comparison suffices.
+    @memset(&scratch.table, 0);
 
     var out_pos: usize = 0;
     var anchor: usize = 0;
-    var pos: usize = 0;
+    var pos: usize = 1;
     while (pos + match_end_padding <= input.len) {
         const word = std.mem.readInt(u32, input[pos..][0..4], .little);
         const slot: usize = @intCast((word *% 2654435761) >> 19);
         var prev: usize = scratch.table[slot];
         scratch.table[slot] = @intCast(pos);
-        if (pos != 0 and word == std.math.rotl(u32, word, 8) and input[pos - 1] == input[pos])
+        if (word == std.math.rotl(u32, word, 8) and input[pos - 1] == input[pos])
             prev = pos - 1;
-        if (prev == std.math.maxInt(u16) or std.mem.readInt(
-            u32,
-            input[prev..][0..4],
-            .little,
-        ) != word) {
+        if (std.mem.readInt(u32, input[prev..][0..4], .little) != word) {
             pos += 1 + ((pos - anchor) >> 6);
             continue;
         }

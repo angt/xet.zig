@@ -98,7 +98,13 @@ fn shuffle4(comptime pack: bool, input: []const u8, output: []u8) void {
         } else {
             var v: [4]V = undefined;
             inline for (0..4) |k| v[k] = input[starts[k] + i ..][0..16].*;
-            output[4 * i ..][0..64].* = std.simd.interlace(v);
+            const lanes: @Vector(64, u8) = @bitCast(v);
+            const mask = comptime blk: {
+                var idx: [64]i32 = undefined;
+                for (&idx, 0..) |*m, j| m.* = @intCast((j % 4) * 16 + j / 4);
+                break :blk idx;
+            };
+            output[4 * i ..][0..64].* = @shuffle(u8, lanes, undefined, mask);
         }
     }
     for (i..n) |j| {
