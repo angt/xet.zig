@@ -29,6 +29,8 @@ pub const ExpectedChunk = hashing.Node;
 pub const Serialized = struct {
     /// The encoded object, including its footer
     bytes: []u8,
+    /// Borrowed from a serializer until its next use.
+    borrowed: bool = false,
     /// Length of the chunk stream before the footer
     body_length: usize,
     /// Object hash, also stored in the footer
@@ -40,7 +42,7 @@ pub const Serialized = struct {
 
     /// Releases the object and its metadata
     pub fn deinit(self: *Serialized, allocator: std.mem.Allocator) void {
-        allocator.free(self.bytes);
+        if (!self.borrowed) allocator.free(self.bytes);
         allocator.free(self.nodes);
         self.* = undefined;
     }
@@ -232,6 +234,12 @@ pub const Serializer = struct {
     /// Appends the footer and transfers the serialized object to the caller. The
     /// serializer can be reused.
     pub fn finish(self: *Serializer, allocator: std.mem.Allocator) !Serialized {
+        return self.finishForStore(allocator, false);
+    }
+
+    /// Synchronous stores can borrow the bytes until the next call to add.
+    /// The caller always owns the nodes.
+    pub fn finishForStore(self: *Serializer, allocator: std.mem.Allocator, borrow: bool) !Serialized {
         const chunks = self.chunks.slice();
         if (chunks.len == 0) return error.InvalidRange;
         const nodes = chunks.items(.node);
@@ -265,12 +273,20 @@ pub const Serializer = struct {
 
         const owned = try allocator.dupe(hashing.Node, nodes);
         errdefer allocator.free(owned);
-        const bytes = if (out.capacity == out.items.len) out.toOwnedSliceAssert() else try out.toOwnedSlice(allocator);
+        const bytes = if (borrow)
+            out.items
+        else if (out.capacity == out.items.len)
+            out.toOwnedSliceAssert()
+        else
+            try out.toOwnedSlice(allocator);
+        // clearRetainingCapacity would invalidate the store's borrowed bytes.
+        if (borrow) out.items.len = 0;
         const raw_size = self.raw_size;
         self.chunks.clearRetainingCapacity();
         self.raw_size = 0;
         return .{
             .bytes = bytes,
+            .borrowed = borrow,
             .body_length = body_length,
             .hash = object_hash,
             .raw_size = raw_size,

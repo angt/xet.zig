@@ -1702,7 +1702,11 @@ pub const UploadSession = struct {
         var opts = storage.PublisherOptions.fromPack(self.opts);
         opts.compute = self.client.compute() orelse .{ .io = self.client.http_client.io };
         opts.dedup_source = .{ .context = self, .query_fn = GlobalDedup.query, .may_contain_fn = GlobalDedup.mayContain };
-        self.core.packing.writer.destination = .{ .context = self, .put_fn = putData, .take_fn = takeData };
+        self.core.packing.writer.destination = .{
+            .context = self,
+            .put_fn = putData,
+            .take_fn = if (self.limits.max_requests == 1 or self.limits.max_bytes == 0) null else takeData,
+        };
         try self.core.begin(file, opts, self.client.stats, .{ .direct = if (self.retain_results) &self.results_list else null });
         const global = &self.global;
         if (!self.probes.canPrefetch()) global.cancelProbes();
@@ -2698,6 +2702,34 @@ test "upload check can stop both direct and queued Xorbs" {
         }, null));
         try std.testing.expect(session.core.writes == null);
     }
+}
+
+test "serial uploads reuse a completed Xorb and propagate write errors" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try support.Loopback.init(a, io, &.{ .{}, .{}, .{ .status = .forbidden } });
+    defer server.deinit();
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    var session = try client.uploadSession(a, .{
+        .limits = .{ .max_requests = 1 },
+        .pack = .{ .max_xorb_chunks = 1 },
+        .probes = .none,
+    });
+    defer session.deinit();
+
+    const output = &session.core.packing.writer.serializer.output;
+    _ = try session.addBytes("a");
+    try std.testing.expect(output.capacity != 0);
+    const ptr = output.items.ptr;
+    _ = try session.addBytes("b");
+    try std.testing.expectEqual(ptr, output.items.ptr);
+    try std.testing.expectEqual(0, output.items.len);
+    try std.testing.expectError(error.Forbidden, session.addBytes("c"));
+    try std.testing.expectEqual(0, output.items.len);
+    try server.finish();
 }
 
 test "the HTTP queue charges compressed bytes and honors both limits" {

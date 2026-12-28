@@ -147,6 +147,33 @@ test "a single upload slot returns its completed buffer to the packer" {
     try std.testing.expectEqual(dst.objects.items[0].data.len, output.capacity);
 }
 
+test "zero staging keeps the buffer across smaller Xorbs and stores the tail once" {
+    const a = std.testing.allocator;
+    var dst = support.MemoryStore{ .allocator = a };
+    defer dst.deinit();
+    var upload = try xet.Upload.initConcurrent(a, std.testing.io, dst.store(), .{ .max_bytes = 0 });
+    defer upload.deinit();
+
+    const output = &upload.core.packing.writer.serializer.output;
+    const opts: xet.Upload.FileOptions = .{ .max_xorb_chunks = 1, .compression = .none };
+    const bytes: [8192]u8 = @splat('a');
+    _ = try upload.addBytes(0, &bytes, opts);
+    const capacity = output.capacity;
+    try std.testing.expect(capacity >= bytes.len);
+    _ = try upload.addBytes(1, "b", opts);
+    try std.testing.expectEqual(capacity, output.capacity);
+    _ = try upload.addBytes(2, "tail", .{ .compression = .none });
+    try upload.finish();
+
+    const objects = dst.objects.items;
+    try std.testing.expectEqual(4, objects.len);
+    for (objects[0..3], [_][]const u8{ &bytes, "b", "tail" }) |object, data| {
+        try std.testing.expectEqual(.xorb, object.kind);
+        try std.testing.expectEqualSlices(u8, data, object.data[8..][0..data.len]);
+    }
+    try std.testing.expectEqual(.shard, objects[3].kind);
+}
+
 test "a failed concurrent Xorb prevents shard publication" {
     const a = std.testing.allocator;
     var destination = support.MemoryStore{ .allocator = a, .fail_on_put = 0 };

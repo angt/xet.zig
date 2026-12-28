@@ -307,7 +307,8 @@ pub const XorbWriter = struct {
     /// The claiming publisher closes the Xorb it is filling
     fn flushActive(self: *XorbWriter) !hashing.Hash {
         const carries = self.marked.chunks != 0;
-        var object = try self.serializer.finish(self.allocator);
+        const borrow = self.claimed and self.op_listener == null and self.destination.take_fn == null;
+        var object = try self.serializer.finishForStore(self.allocator, borrow);
         defer object.deinit(self.allocator);
         self.open.clearRetainingCapacity();
         self.carries_committed = carries;

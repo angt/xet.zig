@@ -292,6 +292,20 @@ pub const Session = struct {
         self.* = undefined;
     }
 
+    // With no staging space, every write completes before packing resumes.
+    // Send it through put so the serializer can keep its output allocation.
+    fn route(self: *Session, final: bool) ?storage.OperationListener {
+        const writer = &self.core.packing.writer;
+        if (self.core.writes) |*writes| {
+            if (writes.max_bytes == 0 and !self.report_references) {
+                writer.destination = writes.store();
+                return null;
+            }
+        }
+        writer.destination = storage.noStore();
+        return .{ .context = self, .callback = if (final) enqueueFinal else enqueue };
+    }
+
     /// Initializes `file` in place. Only one file can be active. Always call
     /// `file.deinit()` before releasing the session.
     pub fn beginFile(
@@ -304,7 +318,7 @@ pub const Session = struct {
         var options = storage.PublisherOptions.fromPack(opts);
         options.dedup_source = self.source();
         options.compute = self.compute;
-        options.operation_listener = .{ .context = self, .callback = enqueue };
+        options.operation_listener = self.route(false);
         try self.core.begin(file, options, self.stats, .{ .queued = self });
         self.file_id = file_id;
     }
@@ -423,7 +437,7 @@ pub const Session = struct {
         try self.core.checkOpen();
         if (self.failure()) |err| return err;
         if (self.core.packing.writer.count() != 0) {
-            self.core.packing.writer.op_listener = .{ .context = self, .callback = enqueueFinal };
+            self.core.packing.writer.op_listener = self.route(true);
             try self.core.packing.seal();
         }
         self.core.state = .closed;
