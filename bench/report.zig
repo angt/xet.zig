@@ -70,6 +70,7 @@ pub const Run = struct {
                 return error.CaseMismatch;
             };
             if (row.bytes != old.bytes) return error.CaseMismatch;
+            if (row.source_hash != old.source_hash) return error.SourceMismatch;
         }
     }
 
@@ -91,6 +92,7 @@ pub const Row = struct {
     name: Text,
     bytes: usize,
     samples: []Sample,
+    source_hash: u64 = 0,
     mib_per_s: f64 = 0,
     summary: ?Summary = null,
     change: ?Comparison = null,
@@ -173,11 +175,12 @@ const Comparison = struct {
     cpu_ns: Change,
     total_ns: Change,
     peak_bytes: Change,
+    allocations: Change = .{ .pct = null, .status = .steady },
     encoded_bytes: Change,
     status: Status,
 };
 
-const metrics = .{ "wall_ns", "cpu_ns", "total_ns", "peak_bytes", "encoded_bytes" };
+const metrics = .{ "wall_ns", "cpu_ns", "total_ns", "peak_bytes", "allocations", "encoded_bytes" };
 
 fn classify(old: Stat, new: Stat, threshold: f64, enough: bool) Change {
     const pct = if (old.median > 0) 100 * (new.median - old.median) / old.median else null;
@@ -241,13 +244,51 @@ test "short runs, exact threshold, noise and new allocations" {
     try std.testing.expectEqual(null, result.peak_bytes.pct);
 }
 
-test "CPU, durability and payload size can independently regress" {
+test "CPU, durability, allocation count and payload size can independently regress" {
     const old: [5]Sample = @splat(.{ .wall_ns = 100, .cpu_ns = 80, .encoded_bytes = 10 });
-    inline for (.{ "cpu_ns", "sync_ns", "encoded_bytes" }) |field| {
+    inline for (.{ "cpu_ns", "sync_ns", "allocations", "encoded_bytes" }) |field| {
         var new = old;
         for (&new) |*sample| @field(sample, field) += 25;
         try std.testing.expectEqual(Status.regress, compare(&old, &new, 5).status);
     }
+}
+
+test "a source win cannot mask short-match regressions" {
+    const cases = [_]struct { name: Text, old: u64, new: u64, status: Status }{
+        .{ .name = "codec.source", .old = 18568, .new = 14496, .status = .gain },
+        .{ .name = "codec.token4", .old = 11706, .new = 15467, .status = .regress },
+        .{ .name = "codec.token5", .old = 11322, .new = 13910, .status = .regress },
+        .{ .name = "lz4.token4", .old = 2623, .new = 3542, .status = .regress },
+        .{ .name = "lz4.token5", .old = 2535, .new = 3153, .status = .regress },
+        .{ .name = "lz4.token6", .old = 2369, .new = 2824, .status = .regress },
+        .{ .name = "lz4.token8", .old = 2127, .new = 2401, .status = .regress },
+        .{ .name = "lz4.token12", .old = 1839, .new = 1819, .status = .steady },
+        .{ .name = "lz4.token32", .old = 1455, .new = 1102, .status = .gain },
+    };
+    // Replay the observed medians as synthetic samples, independent of host speed.
+    var samples: [2][cases.len][min_runs]Sample = undefined;
+    var rows: [2][cases.len]Row = undefined;
+    for (&rows, &samples, 0..) |*side, *values, i| {
+        for (side, values, cases) |*row, *series, c| {
+            const us = if (i == 0) c.old else c.new;
+            series.* = @splat(.{ .wall_ns = us * 1000 });
+            row.* = .{ .name = c.name, .bytes = 1, .samples = series };
+        }
+    }
+    const before: Run = .{
+        .config = std.mem.zeroes(Config),
+        .rows = &rows[0],
+        .threshold_pct = 5,
+        .runs = min_runs,
+    };
+    var after = before;
+    after.rows = &rows[1];
+    try after.validate(before, false);
+    after.summarize(before);
+    for (after.rows, cases) |row, c| try std.testing.expectEqual(c.status, row.change.?.status);
+    try std.testing.expectEqual(6, after.regressions);
+    after.rows[0].source_hash = 1;
+    try std.testing.expectError(error.SourceMismatch, after.validate(before, false));
 }
 
 // Format first, then measure every cell. Wide counters cannot move one row
@@ -304,15 +345,15 @@ pub fn render(a: Allocator, w: *std.Io.Writer, run: Run) !void {
     try w.print("{d} MiB   {d} chunks   {d} jobs   runs {d} + 1 warmup   all outputs checked\n", .{
         cfg.size_mib, cfg.chunks, cfg.jobs, run.runs,
     });
-    var speed: Table(9) = .{};
-    var io: Table(11) = .{};
-    var diff: Table(8) = .{};
-    try speed.add(a, .{ "case", "MiB", "MiB/s", "wall ms", "p90 ms", "MAD %", "CPU ms", "heap KiB", "allocs" });
+    var speed: Table(10) = .{};
+    var io: Table(10) = .{};
+    var diff: Table(9) = .{};
+    try speed.add(a, .{ "case", "MiB", "MiB/s", "wall ms", "p90 ms", "MAD %", "CPU ms", "heap KiB", "allocs", "enc bytes" });
     try io.add(a, .{
-        "case",     "enc MiB",   "reads",     "peak", "writes", "3+ %",
-        "read CPU", "write CPU", "other CPU", "sync", "total",
+        "case",     "reads",     "peak",      "writes", "3+ %",
+        "read CPU", "write CPU", "other CPU", "sync",   "total",
     });
-    try diff.add(a, .{ "case", "base ms", "wall", "CPU", "total", "heap", "encoded", "signal" });
+    try diff.add(a, .{ "case", "base ms", "wall", "CPU", "total", "heap", "allocs", "encoded", "signal" });
     for (run.rows) |row| {
         const m = row.summary.?;
         const size = number(row.bytes) / mib;
@@ -326,13 +367,13 @@ pub fn render(a: Allocator, w: *std.Io.Writer, run: Run) !void {
             if (m.cpu_ns.median == 0) "-" else try fixed(a, m.cpu_ns.median / 1e6),
             try fixed(a, m.peak_bytes.median / 1024),
             try integer(a, m.allocations.median),
+            if (m.encoded_bytes.median == 0) "-" else try integer(a, m.encoded_bytes.median),
         });
-        if (m.write_calls.median != 0 or m.read_calls.median != 0 or m.encoded_bytes.median != 0) {
+        if (m.write_calls.median != 0 or m.read_calls.median != 0) {
             const reads = m.read_calls.median > 0;
             const writes = m.write_calls.median > 0;
             try io.add(a, .{
                 row.name,
-                if (m.encoded_bytes.median == 0) "-" else try fixed(a, m.encoded_bytes.median / mib),
                 if (reads) try integer(a, m.read_calls.median) else "-",
                 if (reads) try integer(a, m.concurrent_reads.median) else "-",
                 if (writes) try integer(a, m.write_calls.median) else "-",
@@ -352,6 +393,7 @@ pub fn render(a: Allocator, w: *std.Io.Writer, run: Run) !void {
                 if (d.cpu_ns.pct == null) "-" else try delta(a, d.cpu_ns, m.cpu_ns.median),
                 if (m.sync_ns.median == 0) "-" else try delta(a, d.total_ns, m.total_ns.median),
                 try delta(a, d.peak_bytes, m.peak_bytes.median),
+                try delta(a, d.allocations, m.allocations.median),
                 try delta(a, d.encoded_bytes, m.encoded_bytes.median),
                 @tagName(d.status),
             });
@@ -439,10 +481,15 @@ pub fn suggest(a: Allocator, run: Run) !Text {
 
 fn location(name: Text) Text {
     const hints = .{
-        .{ "hash", "src/blake3.zig and src/hash.zig" },       .{ "scan", "src/scan.zig and src/chunker.zig" },
-        .{ "codec", "src/lz4.zig and src/xorb.zig" },         .{ "push", "src/upload.zig and src/store.zig" },
-        .{ "pull", "src/concurrent.zig and src/verify.zig" }, .{ "pack", "src/pack.zig" },
-        .{ "cache", "src/cache.zig" },                        .{ "http", "src/transport.zig and src/concurrent.zig" },
+        .{ "lz4", "src/lz4.zig" },
+        .{ "hash", "src/blake3.zig and src/hash.zig" },
+        .{ "scan", "src/scan.zig and src/chunker.zig" },
+        .{ "codec", "src/lz4.zig and src/xorb.zig" },
+        .{ "push", "src/upload.zig and src/store.zig" },
+        .{ "pull", "src/concurrent.zig and src/verify.zig" },
+        .{ "pack", "src/pack.zig" },
+        .{ "cache", "src/cache.zig" },
+        .{ "http", "src/transport.zig and src/concurrent.zig" },
     };
     inline for (hints) |hint| if (std.mem.startsWith(u8, name, hint[0])) return hint[1];
     return "bench/suite.zig";

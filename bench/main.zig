@@ -14,7 +14,7 @@ const cases = std.enums.values(Case);
 const help =
     \\zig build bench -- [groups or cases] [options]
     \\
-    \\  hash  scan  codec  push  pull  cache  pack  http     default all
+    \\  hash  scan  codec  lz4  push  pull  cache  pack  http     default all
     \\  --list                 Show individual cases
     \\  --mib N                Random input MiB, 8..1024 in steps of 8 (64)
     \\  --jobs N               Requested concurrency, 1..16 (8)
@@ -75,7 +75,7 @@ const Options = struct {
                 var found = false;
                 for (cases) |c| {
                     const name = @tagName(c);
-                    if (eq(name, arg) or eq(name[0..std.mem.indexOfScalar(u8, name, '.').?], arg)) {
+                    if (eq(name, arg) or eq(c.group(), arg)) {
                         o.selected.insert(c);
                         found = true;
                     }
@@ -188,6 +188,7 @@ fn run(a: std.mem.Allocator, base: Io, w: *Io.Writer, o: Options) !u8 {
         row.* = .{
             .name = @tagName(c.*),
             .bytes = c.bytes(suite.input.bytes.len),
+            .source_hash = @import("codec.zig").sourceHash(c.*),
             .samples = try a.alloc(measure.Sample, o.runs),
         };
     }

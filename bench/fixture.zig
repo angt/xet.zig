@@ -24,6 +24,10 @@ pub const Input = struct {
                 @memcpy(block[2048..], block[0..2048]);
             }
         }
+        return fromBytes(a, bytes);
+    }
+
+    pub fn fromBytes(a: Allocator, bytes: []const u8) !Input {
         const chunks = try xet.chunker.chunkBuffer(heap, bytes);
         defer heap.free(chunks);
         var root: xet.hash.Aggregator = .{};

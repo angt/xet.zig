@@ -4,6 +4,7 @@ const std = @import("std");
 const Io = std.Io;
 const xet = @import("xet");
 const fixture = @import("fixture.zig");
+const compression = @import("codec.zig");
 const Server = @import("server.zig");
 const measure = @import("measure.zig");
 const Trial = measure.Trial;
@@ -20,6 +21,33 @@ pub const Case = enum {
     @"scan.file",
     @"codec.encode",
     @"codec.decode",
+    @"codec.random",
+    @"codec.bg4",
+    @"codec.floats",
+    @"codec.source",
+    @"codec.token4",
+    @"codec.token5",
+    @"codec.mixed",
+    @"codec.zero",
+    @"lz4.random",
+    @"lz4.dense",
+    @"lz4.bg4",
+    @"lz4.floats",
+    @"lz4.source",
+    @"lz4.token",
+    @"lz4.token4",
+    @"lz4.token5",
+    @"lz4.token6",
+    @"lz4.token8",
+    @"lz4.token12",
+    @"lz4.token16",
+    @"lz4.token20",
+    @"lz4.token28",
+    @"lz4.token32",
+    @"lz4.varied",
+    @"lz4.periodic",
+    @"lz4.zero",
+    @"lz4.tiny",
     @"push.unique",
     @"push.repeat",
     @"push.tiny",
@@ -35,9 +63,15 @@ pub const Case = enum {
     @"http.fast",
     @"http.paced",
 
+    pub fn group(c: Case) []const u8 {
+        const name = @tagName(c);
+        return name[0..std.mem.indexOfScalar(u8, name, '.').?];
+    }
+
     pub fn bytes(c: Case, n: usize) usize {
+        if (std.mem.eql(u8, c.group(), "codec")) return fixture.size;
+        if (std.mem.eql(u8, c.group(), "lz4")) return compression.size;
         return switch (c) {
-            .@"codec.encode", .@"codec.decode" => fixture.size,
             .@"push.tiny", .@"pack.create", .@"pack.scatter" => Small.count * Small.page,
             .@"push.repeat" => 2 * n,
             else => n,
@@ -54,6 +88,33 @@ pub const Case = enum {
             .@"scan.file" => "Scan a warm file with an 8 MiB buffer",
             .@"codec.encode" => "Xorb serialization with LZ4",
             .@"codec.decode" => "LZ4 frame decode into a fixed buffer",
+            .@"codec.random" => "Encode Xorb with random bytes",
+            .@"codec.bg4" => "Encode Xorb with byte-grouped repeated halves",
+            .@"codec.floats" => "Encode Xorb with byte-grouped float-like data",
+            .@"codec.source" => "Encode Xorb with Zig source",
+            .@"codec.token4" => "Encode Xorb with 4-byte tokens",
+            .@"codec.token5" => "Encode Xorb with 5-byte tokens",
+            .@"codec.mixed" => "Encode Xorb with variable-length runs",
+            .@"codec.zero" => "Encode Xorb with zeros",
+            .@"lz4.random" => "Encode LZ4 with random bytes",
+            .@"lz4.dense" => "Encode LZ4 with repeated halves",
+            .@"lz4.bg4" => "Encode LZ4 with byte-shuffled repeated halves",
+            .@"lz4.floats" => "Encode LZ4 with float-like data",
+            .@"lz4.source" => "Encode LZ4 with Zig source",
+            .@"lz4.token" => "Encode LZ4 with repeated word token",
+            .@"lz4.token4" => "Encode LZ4 with 4-byte tokens",
+            .@"lz4.token5" => "Encode LZ4 with 5-byte tokens",
+            .@"lz4.token6" => "Encode LZ4 with 6-byte tokens",
+            .@"lz4.token8" => "Encode LZ4 with 8-byte tokens",
+            .@"lz4.token12" => "Encode LZ4 with 12-byte tokens",
+            .@"lz4.token16" => "Encode LZ4 with 16-byte tokens",
+            .@"lz4.token20" => "Encode LZ4 with 20-byte tokens",
+            .@"lz4.token28" => "Encode LZ4 with 28-byte tokens",
+            .@"lz4.token32" => "Encode LZ4 with 32-byte tokens",
+            .@"lz4.varied" => "Encode LZ4 with variable-length runs",
+            .@"lz4.periodic" => "Encode LZ4 with 49-byte period",
+            .@"lz4.zero" => "Encode LZ4 with zeros",
+            .@"lz4.tiny" => "Encode LZ4 with 4 KiB random frames",
             .@"push.unique" => "Pack and publish a random file",
             .@"push.repeat" => "Publish the same file twice in one session",
             .@"push.tiny" => "Publish 1,024 distinct 4 KiB files",
@@ -114,7 +175,37 @@ pub fn run(s: *Suite, c: Case) !measure.Sample {
         .@"scan.serial", .@"scan.parallel" => try s.scan(c, &t),
         .@"scan.file" => try s.scanFile(&t),
         .@"pull.write" => try s.writeOnly(&t),
-        .@"codec.encode", .@"codec.decode" => try s.code(c, &t),
+        .@"codec.encode",
+        .@"codec.decode",
+        .@"codec.random",
+        .@"codec.bg4",
+        .@"codec.floats",
+        .@"codec.source",
+        .@"codec.token4",
+        .@"codec.token5",
+        .@"codec.mixed",
+        .@"codec.zero",
+        => try s.code(c, &t),
+        .@"lz4.random",
+        .@"lz4.dense",
+        .@"lz4.bg4",
+        .@"lz4.floats",
+        .@"lz4.source",
+        .@"lz4.token",
+        .@"lz4.token4",
+        .@"lz4.token5",
+        .@"lz4.token6",
+        .@"lz4.token8",
+        .@"lz4.token12",
+        .@"lz4.token16",
+        .@"lz4.token20",
+        .@"lz4.token28",
+        .@"lz4.token32",
+        .@"lz4.varied",
+        .@"lz4.periodic",
+        .@"lz4.zero",
+        .@"lz4.tiny",
+        => try compression.frames(c, s.output, &t),
         .@"push.unique", .@"push.repeat", .@"push.tiny" => try s.push(c, &t),
         .@"pull.memory", .@"pull.file", .@"pull.overwrite" => try s.pull(c, &t),
         .@"cache.fill", .@"cache.linear", .@"cache.scatter" => try s.cached(c, &t),
@@ -193,12 +284,24 @@ fn checkChunks(s: *Suite, chunks: []const xet.chunker.Chunk) !void {
 }
 
 fn code(s: *Suite, c: Case, t: *Trial) !void {
-    if (s.codec == null) s.codec = try fixture.Input.init(s.arena, fixture.size, true);
-    const input = s.codec.?;
+    var tmp = std.heap.ArenaAllocator.init(heap);
+    defer tmp.deinit();
+    const input = if (c == .@"codec.encode" or c == .@"codec.decode") dense: {
+        if (s.codec == null) s.codec = try fixture.Input.init(s.arena, fixture.size, true);
+        break :dense s.codec.?;
+    } else generated: {
+        const bytes = try tmp.allocator().alloc(u8, fixture.size);
+        compression.fill(c, bytes, s.output);
+        break :generated try fixture.Input.fromBytes(tmp.allocator(), bytes);
+    };
     const a = t.allocator();
-    if (c == .@"codec.encode") {
+    if (c != .@"codec.decode") {
+        const mode: xet.xorb.Compression = switch (c) {
+            .@"codec.bg4", .@"codec.floats" => .bg4_lz4,
+            else => .lz4,
+        };
         t.start();
-        var object = try xet.xorb.serialize(a, input.chunks, .lz4);
+        var object = try xet.xorb.serialize(a, input.chunks, mode);
         t.stop();
         defer object.deinit(a);
         t.result.encoded_bytes = object.body_length;
