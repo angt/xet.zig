@@ -573,6 +573,17 @@ fn positionalWindow(terms: []const recon.Term, length: u64, opts: ConsumeOptions
     return width;
 }
 
+// At the default width, avoid competing writes to a growing file.
+// Keep the whole window within one Xorb of decoded data, even when
+// the plan mixes large and small ranges or ends with a short tail.
+fn prefetchFile(terms: []const recon.Term, opts: ConsumeOptions) bool {
+    if (opts.local != null or opts.flights != null or opts.window != default_window or terms.len <= default_window)
+        return false;
+    const slot = @min(opts.prefetch_bytes, constants.max_xorb_size) / default_window;
+    for (terms) |term| if (term.unpacked_length > slot) return false;
+    return true;
+}
+
 fn writeIndependent(
     read: *recon.Prepared,
     io: std.Io,
@@ -594,6 +605,8 @@ fn writeIndependent(
         error.Canceled, error.SystemResources => return err,
         else => return null,
     };
+    if (existing == 0 and out.interface.vtable.drain == std.Io.File.Writer.drain and prefetchFile(terms, opts))
+        return null;
     const saved = if (opts.chunks) |list| list.items.len else 0;
     errdefer if (opts.chunks) |list| list.shrinkRetainingCapacity(saved);
     var file_hash: FileHash = .{
@@ -1342,7 +1355,7 @@ fn consumeTerms(
             sink.advance(task.size);
             context.written += task.size;
         } else if (hash_terms) {
-            if (window > default_window and local == null and sink.vtable.drain == std.Io.File.Writer.drain) {
+            if (window >= default_window and local == null and sink.vtable.drain == std.Io.File.Writer.drain) {
                 const n = try TermTask.writeReady(tasks, head, submitted, &verifier.?);
                 if (n != 0) {
                     consumed = head + n;
@@ -3458,6 +3471,27 @@ test "ready writes wrap the ring and stop at gaps and errors" {
     try t.expectEqual(4, context.written);
     try t.expectEqual(4, nodes.items.len);
     for (nodes.items, 0..) |node, i| try t.expectEqual(hashing.data(bytes[i..][0..1]), node.hash);
+}
+
+test "default file prefetch needs a full window and bounds each slot" {
+    const size = constants.max_xorb_size / default_window;
+    var terms: [default_window + 1]recon.Term = @splat(.{
+        .hash = hashing.zero,
+        .unpacked_length = size,
+        .range = .{ .start = 0, .end = 128 },
+    });
+    const opts: ConsumeOptions = .{ .window = default_window, .prefetch_bytes = constants.max_xorb_size };
+    try std.testing.expect(prefetchFile(&terms, opts));
+    try std.testing.expect(!prefetchFile(terms[0..default_window], opts));
+    try std.testing.expect(!prefetchFile(&terms, .{ .window = 7 }));
+    try std.testing.expect(!prefetchFile(&terms, .{ .window = 16 }));
+    var flights: Flights = .{ .io = std.testing.io, .allocator = std.testing.allocator };
+    defer flights.deinit();
+    try std.testing.expect(!prefetchFile(&terms, .{ .window = default_window, .flights = &flights }));
+    terms[default_window].unpacked_length = 1;
+    try std.testing.expect(!prefetchFile(&terms, .{ .window = default_window, .prefetch_bytes = opts.prefetch_bytes - 1 }));
+    terms[2].unpacked_length += 1;
+    try std.testing.expect(!prefetchFile(&terms, .{ .window = default_window }));
 }
 
 test "positional scheduling respects the request window and staging limit" {

@@ -71,3 +71,23 @@ test "eight positional readers use bounded staging and align overwrite groups" {
     try expect(tight.fetches == 8 and tight.peak_bytes < 9 * MiB);
     try expect(overwrite.unaligned_writes <= overwrite.fetches);
 }
+
+test "eight readers batch sustained downloads when a window fits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const a = arena.allocator();
+    var s = try suite.init(a, measure.instrument(std.testing.io), tmp.dir, 8, 40);
+    defer s.deinit();
+    s.image = try fixture.Image.build(a, s.input, 4 * MiB, .none);
+    const file = try s.run(.@"pull.file");
+    const tight = try s.run(.@"pull.tight");
+    const overwrite = try s.run(.@"pull.overwrite");
+    try expect(overwrite.fetches == 10 and overwrite.peak_bytes < 17 * MiB);
+    // The fixture rounds each 4 MiB target up to the next chunk boundary.
+    try expect(file.peak_bytes < 34 * MiB);
+    try expect(file.fetches == 10 and file.overlap_bytes == 0);
+    try expect(file.write_calls < tight.write_calls);
+    try expect(tight.fetches == file.fetches and tight.peak_bytes < 9 * MiB);
+}

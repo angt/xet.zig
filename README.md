@@ -371,6 +371,13 @@ An explicit `budget.compute` keeps its runtime and lanes. It overlaps
 decoding and verification with two 2 MiB buffers per worker, or two
 1 MiB buffers in the smaller configuration.
 
+At eight workers, a fresh file can use ordered prefetch when the plan
+spans more than one window and each term fits in one eighth of the
+staging limit, up to 8 MiB per term. This lets a single writer batch
+verified ranges while requests run in parallel. This optimization
+leaves positional overwrites, fills, local repairs and shared batch
+reads unchanged.
+
 For sustained reads above eight workers, Xet prefers ordered prefetch
 when the staging limit can hold a window of average-sized terms. Plans
 made of large ranges (32 MiB or more before the final term) still use
