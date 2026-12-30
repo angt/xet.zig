@@ -466,7 +466,12 @@ test "data matches keyed BLAKE3 across block, chunk and subtree boundaries" {
     var rng = std.Random.DefaultPrng.init(1903);
     rng.random().bytes(buf);
 
-    for ([_]usize{ 0, 7, 8, 9, 10, 11, 12, 15, 16, 17, 31, 32, 63, 64, 127, 128 }) |n| {
+    // Include both sides of the 4-, 8- and 16-lane batch cutoffs.
+    for ([_]usize{
+        0,   7,  8,  9,  10, 11, 12, 13, 14, 15, 16, 17,
+        20,  21, 22, 23, 24, 25, 28, 31, 32, 63, 64, 127,
+        128,
+    }) |n| {
         for ([_]usize{ 0, 1, 63, 64, 65, 1023 }) |extra| {
             const len = n * 1024 + extra;
             if (len > constants.max_chunk_size + 1) continue;
