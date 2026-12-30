@@ -5,6 +5,8 @@ const std = @import("std");
 const chunker = @import("chunker.zig");
 const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
+const Compute = @import("compute.zig");
+const parallel = @import("parallel.zig");
 const lz4 = @import("lz4.zig");
 const shard = @import("shard.zig");
 const stream = @import("stream.zig");
@@ -183,6 +185,74 @@ fn checkSize(total: u64, size: usize) !u64 {
     return total + size;
 }
 
+/// A batch borrows data for one publisher write, only after deduplication.
+/// Reserve worst-case slots in the Xorb itself. Positions survive reallocation.
+pub const FrameBatch = struct {
+    const Slot = struct { input: []const u8, start: usize, size: usize };
+    slots: [4 * Compute.max_lanes]Slot = undefined,
+    len: usize = 0,
+    largest: usize = 0,
+    compute: Compute,
+
+    fn reserve(b: *FrameBatch, s: *Serializer, input: []const u8) void {
+        const size = 8 + lz4.frameBound(input.len);
+        b.slots[b.len] = .{ .input = input, .start = s.output.items.len, .size = size };
+        b.len += 1;
+        b.largest = @max(b.largest, input.len);
+        _ = s.output.addManyAsSliceAssumeCapacity(size);
+    }
+
+    fn encode(slots: []Slot, output: []u8, groups: []u8, stride: usize, lane: usize, index: usize) void {
+        const slot = &slots[index];
+        var scratch: lz4.Scratch = undefined;
+        var local: Serializer = .{
+            .compression = .bg4_lz4,
+            .output = .initBuffer(output[slot.start..][0..slot.size]),
+            .scratch = &scratch,
+            .transformed = .initBuffer(groups[lane * stride ..][0..stride]),
+        };
+        // Both buffers have the codec's full upper bound. Only the caller allocates.
+        @call(.always_inline, Serializer.writeFrame, .{ &local, std.mem.Allocator.failing, slot.input, true }) catch unreachable;
+        slot.size = local.output.items.len;
+    }
+
+    pub fn flush(b: *FrameBatch, s: *Serializer, a: std.mem.Allocator) !void {
+        if (b.len == 0) return;
+        const slots = b.slots[0..b.len];
+        const ends = s.chunks.items(.end)[s.chunks.len - b.len ..];
+        var pos = slots[0].start;
+        const lanes = @min(b.len, b.compute.width(s.output.items.len - pos));
+        const stride = std.mem.alignForward(usize, b.largest, 64);
+        const spare = s.output.unusedCapacitySlice();
+        defer {
+            b.len = 0;
+            b.largest = 0;
+        }
+        if (lanes > 1 and spare.len < lanes * stride and s.transformed.capacity < lanes * stride) {
+            // Extra scratch is optional. A constrained allocator can still run
+            // the normal encoder with a single reusable transform buffer.
+            s.transformed.ensureTotalCapacityPrecise(a, lanes * constants.max_chunk_size) catch {};
+        }
+        const groups = if (spare.len >= lanes * stride) spare else s.transformed.allocatedSlice();
+        if (lanes == 1 or groups.len < lanes * stride) {
+            s.output.items.len = pos;
+            for (slots, ends) |slot, *end| {
+                try s.writeFrame(a, slot.input, true);
+                end.* = @intCast(s.output.items.len);
+            }
+            return;
+        }
+        parallel.forEachLane(b.compute.io, lanes, b.len, encode, .{ slots, s.output.items, groups, stride });
+        // Completed frames never extend past the beginning of the next slot.
+        for (slots, ends) |slot, *end| {
+            if (pos != slot.start) @memmove(s.output.items[pos..][0..slot.size], s.output.items[slot.start..][0..slot.size]);
+            pos += slot.size;
+            end.* = @intCast(pos);
+        }
+        s.output.items.len = pos;
+    }
+};
+
 /// Builds one Xorb incrementally. Each `add` borrows the input only for that call.
 pub const Serializer = struct {
     /// Per-chunk compression policy
@@ -228,7 +298,8 @@ pub const Serializer = struct {
         // A compressed frame permanently reduces the upper bound. Reserve the
         // next header and payload together, leaving room for further frames.
         const raw: usize = @intCast(self.raw_size + 8 * self.chunks.len);
-        const saved = raw - self.output.items.len;
+        // Reserved parallel slots include LZ4 framing until compaction.
+        const saved = raw -| self.output.items.len;
         var grown = @max(std.ArrayList(u8).growCapacity(needed), needed + self.output.capacity);
         var limit = encodedBound(max_bytes, max_chunks) -| saved;
         if (recycle and max_bytes >= constants.max_chunk_size) {
@@ -262,13 +333,12 @@ pub const Serializer = struct {
         return dst;
     }
 
-    fn compress(self: *Serializer, allocator: std.mem.Allocator, input: []const u8) !Compression {
+    inline fn compress(self: *Serializer, allocator: std.mem.Allocator, input: []const u8, dense: bool) !Compression {
         if (self.compression == .none or input.len <= lz4.overhead) return .none;
         if (self.scratch == null) self.scratch = try allocator.create(lz4.Scratch);
 
         // Only use the sparse search on weight-like planes. Forced BG4
         // still groups other data, then uses the ordinary LZ4 search.
-        const dense = self.compression != .lz4 and preferGroups(input);
         const grouped = dense or self.compression == .bg4_lz4;
         const source = if (grouped) try self.group(allocator, input) else input;
         const smaller = if (dense)
@@ -279,24 +349,40 @@ pub const Serializer = struct {
         return if (grouped) .bg4_lz4 else .lz4;
     }
 
-    /// Encodes one nonempty chunk using the supplied hash. Returns
-    /// `error.InvalidChunkSize` for a size violation or `error.InvalidRange` for too
-    /// many chunks.
-    pub fn add(self: *Serializer, allocator: std.mem.Allocator, chunk: Chunk) !void {
-        if (self.chunks.len == constants.max_xorb_chunks) return error.InvalidRange;
-        const raw_size = try checkSize(self.raw_size, chunk.data.len);
-        try self.chunks.ensureUnusedCapacity(allocator, 1);
+    fn writeFrame(self: *Serializer, allocator: std.mem.Allocator, input: []const u8, dense: bool) !void {
         const start = self.output.items.len;
         errdefer self.output.shrinkRetainingCapacity(start);
         _ = try self.output.addManyAsSlice(allocator, 8);
-        const codec = try self.compress(allocator, chunk.data);
-        if (codec == .none) try self.output.appendSlice(allocator, chunk.data);
+        const codec = try self.compress(allocator, input, dense);
+        if (codec == .none) try self.output.appendSlice(allocator, input);
 
         const header = self.output.items[start..][0..8];
         header[0] = 0;
         std.mem.writeInt(u24, header[1..4], @intCast(self.output.items.len - start - 8), .little);
         header[4] = @backingInt(codec);
-        std.mem.writeInt(u24, header[5..8], @intCast(chunk.data.len), .little);
+        std.mem.writeInt(u24, header[5..8], @intCast(input.len), .little);
+    }
+
+    /// Encodes one nonempty chunk using the supplied hash. Returns
+    /// `error.InvalidChunkSize` for a size violation or `error.InvalidRange` for too
+    /// many chunks.
+    pub fn add(self: *Serializer, allocator: std.mem.Allocator, chunk: Chunk) !void {
+        return self.addFrame(allocator, chunk, null);
+    }
+
+    /// The publisher has already reserved the largest possible frame. Only
+    /// chunks selected for grouped search are expensive enough to schedule.
+    pub fn addFrame(self: *Serializer, allocator: std.mem.Allocator, chunk: Chunk, batch: ?*FrameBatch) !void {
+        if (self.chunks.len == constants.max_xorb_chunks) return error.InvalidRange;
+        const raw_size = try checkSize(self.raw_size, chunk.data.len);
+        try self.chunks.ensureUnusedCapacity(allocator, 1);
+        const dense = (self.compression == .auto or self.compression == .bg4_lz4) and preferGroups(chunk.data);
+        if (batch) |b| {
+            if (b.len == b.slots.len or !dense) try b.flush(self, allocator);
+        }
+        if (dense and batch != null) {
+            batch.?.reserve(self, chunk.data);
+        } else try self.writeFrame(allocator, chunk.data, dense);
         self.chunks.appendAssumeCapacity(.{
             .node = chunk.node(),
             .end = @intCast(self.output.items.len),
@@ -1449,4 +1535,33 @@ test "Xorb verification detects a changed literal in a minimal frame" {
         obj.bytes[literal] ^= 1;
         try t.expectError(error.HashMismatch, verifyHash(t.allocator, obj.bytes, obj.hash));
     }
+}
+
+test "frame batch falls back to one transform when extra scratch cannot be allocated" {
+    const t = std.testing;
+    var storage: [96 << 10]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const a = fixed.allocator();
+    var rng = std.Random.DefaultPrng.init(9001);
+    var data: [16385]u8 = undefined;
+    rng.random().bytes(&data);
+    for (&data, 0..) |*v, i| if (i % 2 == 1) {
+        v.* = 0x40;
+    };
+    const chunk: Chunk = .{ .data = &data, .hash = hashing.data(&data) };
+    var s = Serializer.init(.auto);
+    defer s.deinit(a);
+    try s.output.ensureTotalCapacityPrecise(a, 2 * (8 + lz4.frameBound(data.len)));
+    try s.transformed.ensureTotalCapacityPrecise(a, data.len);
+    s.scratch = try a.create(lz4.Scratch);
+    var batch: FrameBatch = .{ .compute = .{ .io = t.io, .lanes = 2, .min_bytes = 1 } };
+    for (0..2) |_| try s.addFrame(a, chunk, &batch);
+    try t.expectEqual(2, batch.len);
+    try batch.flush(&s, a);
+    try t.expectEqual(data.len, s.transformed.capacity);
+    var serial = Serializer.init(.auto);
+    defer serial.deinit(t.allocator);
+    for (0..2) |_| try serial.add(t.allocator, chunk);
+    try t.expectEqualSlices(u8, serial.output.items, s.output.items);
+    try t.expectEqualSlices(u32, serial.chunks.items(.end), s.chunks.items(.end));
 }

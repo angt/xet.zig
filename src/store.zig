@@ -285,15 +285,15 @@ pub const XorbWriter = struct {
     /// Returns `error.ActivePublisher` while a file owns the Xorb.
     pub fn add(self: *XorbWriter, chunk: chunker.Chunk) !void {
         try self.requireIdle();
-        return self.addActive(chunk);
+        return self.addActive(chunk, null);
     }
 
     /// The claiming publisher adds chunks its own segment covers
-    fn addActive(self: *XorbWriter, chunk: chunker.Chunk) !void {
+    fn addActive(self: *XorbWriter, chunk: chunker.Chunk, frames: ?*xorb.FrameBatch) !void {
         const index = self.count();
         const entry = try self.open.getOrPut(self.allocator, chunk.hash);
         errdefer if (!entry.found_existing) self.open.removeByPtr(entry.key_ptr);
-        try self.serializer.add(self.allocator, chunk);
+        try self.serializer.addFrame(self.allocator, chunk, frames);
         entry.value_ptr.* = index;
     }
 
@@ -1017,6 +1017,10 @@ pub const Publisher = struct {
     chunker: chunker.Chunker,
     /// Accepted and aborted files must never release a later file's claim.
     state: enum { open, finishing, ready, accepted, failed, aborted } = .open,
+    // Borrows only the active write. Never retain a caller slice across writes.
+    frames: ?*xorb.FrameBatch = null,
+    // Set by file read-ahead when the runtime ran the next read inline.
+    inline_frames: bool = false,
     /// Nesting depth of calls that may run callbacks
     depth: u32 = 0,
     /// Keep stored Xorbs when rolling back a direct upload
@@ -1160,14 +1164,35 @@ pub const Publisher = struct {
             self.file_sha256 = next_sha;
         };
 
-        if (!prepared) return self.writeChunks(input, compute, mode == .last and self.opts.strategy == null);
-        if (misses) std.debug.assert(self.pending_len == 0);
-        for (input) |chunk| {
-            if (misses) try self.addNew(chunk) else try self.queueChunk(chunk, true);
+        var batch: xorb.FrameBatch = undefined;
+        const previous = self.frames;
+        if (previous != null) {
+            try self.encodeFrames();
+            self.frames = null;
+        }
+        if (!self.inline_frames and compute != null and compute.?.width(size) > 1 and
+            (self.opts.compression == .auto or self.opts.compression == .bg4_lz4))
+        {
+            batch = .{ .compute = compute.? };
+            self.frames = &batch;
+        }
+        defer self.frames = previous;
+        if (!prepared) {
+            try self.writeChunks(input, compute, mode == .last and self.opts.strategy == null);
+        } else {
+            if (misses) std.debug.assert(self.pending_len == 0);
+            for (input) |chunk| {
+                if (misses) try self.addNew(chunk, true) else try self.queueChunk(chunk, true);
+                try self.requireLive();
+            }
+            if (!misses) try self.processPending();
             try self.requireLive();
         }
-        if (!misses) try self.processPending();
-        try self.requireLive();
+        try self.encodeFrames();
+    }
+
+    fn encodeFrames(self: *Publisher) !void {
+        if (self.frames) |batch| try batch.flush(&self.writer.serializer, self.writer.allocator);
     }
 
     /// Drops this file's buffered chunks.
@@ -1443,13 +1468,13 @@ pub const Publisher = struct {
     }
 
     fn queueChunk(self: *Publisher, chunk: chunker.Chunk, borrow: bool) !void {
-        const source = self.opts.dedup_source orelse return self.addNew(chunk);
+        const source = self.opts.dedup_source orelse return self.addNew(chunk, borrow);
         while (self.pending_len == dedup_window or
             (!borrow and self.pending_bytes + chunk.data.len > dedup_buffer_size))
         {
             try self.processOne(source);
         }
-        if (self.pending_len == 0 and !try self.mayContain(source, chunk.hash)) return self.addNew(chunk);
+        if (self.pending_len == 0 and !try self.mayContain(source, chunk.hash)) return self.addNew(chunk, borrow);
         const index = (self.pending_head + self.pending_len) % dedup_window;
         const data = if (borrow) chunk.data else try self.allocator.dupe(u8, chunk.data);
         self.pending_data[index] = data.ptr;
@@ -1504,12 +1529,12 @@ pub const Publisher = struct {
         while (count < self.pending_len) : (count += 1) {
             const chunk = self.pendingChunk(count);
             if (count != 0 and try self.mayContain(source, chunk.hash)) break;
-            try self.addNew(chunk);
+            try self.addNew(chunk, self.pending_borrowed[(self.pending_head + count) % dedup_window]);
         }
         self.dropPending(count);
     }
 
-    fn addNew(self: *Publisher, chunk: chunker.Chunk) !void {
+    fn addNew(self: *Publisher, chunk: chunker.Chunk, borrow: bool) !void {
         const writer = self.writer;
         if (self.opts.dedup_source != null) {
             if (writer.find(chunk.hash)) |position| return self.referenceOpen(chunk, position);
@@ -1524,6 +1549,8 @@ pub const Publisher = struct {
         self.held_index = null;
         self.size = std.math.add(u64, self.size, chunk.data.len) catch return error.FileTooLarge;
         const start = writer.count();
+        // A chunker tail or owned pending copy may expire before the next chunk.
+        if (!borrow) try self.encodeFrames();
         try writer.serializer.reserveFrame(
             writer.allocator,
             chunk.data.len,
@@ -1531,7 +1558,7 @@ pub const Publisher = struct {
             self.opts.max_xorb_chunks,
             writer.borrowsOutput(),
         );
-        try writer.addActive(chunk);
+        try writer.addActive(chunk, if (borrow) self.frames else null);
         if (self.open_index) |index| {
             self.segments.items[index].unpacked_segment_bytes += @intCast(chunk.data.len);
             self.segments.items[index].chunk_index_end += 1;
@@ -1610,6 +1637,7 @@ pub const Publisher = struct {
         const writer = self.writer;
         if (writer.count() == 0) return;
         self.progress.update(self.size);
+        try self.encodeFrames();
         const hash = try writer.flushActive();
         try self.requireLive();
         const first = self.first_unresolved orelse return;
@@ -2700,4 +2728,80 @@ test "late shard reuse compacts encoded frames and preserves pending references"
     try packing.publish();
     try std.testing.expectEqual(1, store.count(.xorb));
     try std.testing.expectEqual(2, store.count(.shard));
+}
+
+test "parallel grouping preserves mixed frames, open references and shard bytes" {
+    const t = std.testing;
+    const support = @import("test_support");
+    const a = t.allocator;
+    var stores: [4]support.MemoryStore = @splat(.{ .allocator = a });
+    defer for (&stores) |*s| s.deinit();
+    var chunks: [46]chunker.Chunk = undefined;
+    const input = try a.alloc(u8, chunks.len * (16384 + chunks.len));
+    defer a.free(input);
+    for (&stores, 0..) |*s, run| {
+        var rng = std.Random.DefaultPrng.init(4356);
+        for (&chunks, 0..) |*chunk, i| {
+            const bytes = input[i * (16384 + chunks.len) ..][0 .. 16384 + i];
+            rng.random().bytes(bytes);
+            if (i != 35) {
+                for (bytes, 0..) |*v, j| if (j % 2 == 1) {
+                    v.* = 0x40;
+                };
+            }
+            chunk.* = .{ .data = bytes, .hash = hashing.data(bytes) };
+        }
+        chunks[4] = chunks[0];
+        var index = dedup.SessionIndex.init(a);
+        defer index.deinit();
+        var packing = s.packing(a);
+        defer packing.deinit();
+        var p = try packing.begin(.{
+            .compression = .auto,
+            .compute = if (run == 0) null else .{ .io = if (run == 2) .failing else t.io, .lanes = 4, .min_bytes = 1 },
+            .dedup_source = index.source(),
+            .max_xorb_chunks = 37,
+        });
+        defer p.deinit();
+        if (run == 3) {
+            // Inline with a probed prefix, then resume batching across a duplicate.
+            p.inline_frames = true;
+            try p.writeMisses(chunks[0..2]);
+            try p.writePrepared(chunks[2..4]);
+            try t.expect(p.writer.serializer.scratch != null);
+            p.inline_frames = false;
+            try p.writePrepared(chunks[4..]);
+        } else try p.writePrepared(&chunks);
+        @memset(input, 0);
+        _ = try support.publishFile(&packing, &p);
+        try t.expectEqual(3, s.objects.items.len);
+        for (stores[0].objects.items, s.objects.items) |expected, actual| {
+            try t.expectEqual(expected.kind, actual.kind);
+            try t.expectEqual(expected.hash, actual.hash);
+            try t.expectEqualSlices(u8, expected.data, actual.data);
+        }
+    }
+}
+
+test "parallel grouping rolls back the writer when a full Xorb fails" {
+    const t = std.testing;
+    var s = @import("test_support").MemoryStore{ .allocator = t.allocator, .fail_on_put = 0 };
+    defer s.deinit();
+    var packing = s.packing(t.allocator);
+    defer packing.deinit();
+    var p = try packing.begin(.{
+        .compression = .auto,
+        .max_xorb_chunks = 2,
+        .compute = .{ .io = t.io, .lanes = 2, .min_bytes = 1 },
+    });
+    defer p.deinit();
+    var bytes: [8192]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(17);
+    rng.random().bytes(&bytes);
+    for (&bytes, 0..) |*v, i| if (i % 2 == 1) {
+        v.* = 0x40;
+    };
+    const chunk = chunker.Chunk{ .data = &bytes, .hash = hashing.data(&bytes) };
+    try t.expectError(error.InjectedStoreFailure, p.writeMisses(&.{ chunk, chunk }));
+    try t.expectEqual(0, p.writer.count());
 }

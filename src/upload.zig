@@ -24,7 +24,7 @@ pub const Options = struct {
     report_references: bool = true,
     /// Caller-owned index consulted after the session index. Keep it alive during use.
     dedup_source: ?dedup.Source = null,
-    /// Optional runtime for parallel chunking and hashing of large writes.
+    /// Optional runtime for parallel chunking, hashing and frame encoding of large writes.
     compute: ?Compute = null,
 };
 
@@ -235,7 +235,7 @@ pub const Session = struct {
     external_source: ?dedup.Source,
     /// Whether dedup hits are queued as reference operations
     report_references: bool,
-    /// Optional runtime for parallel chunking and hashing. Storage writes keep their
+    /// Optional runtime for parallel chunking, hashing and frame encoding. Storage writes keep their
     /// own runtime.
     compute: ?Compute,
     /// Work waiting for `next`
@@ -877,11 +877,16 @@ pub fn finishFile(file: *File, reader: *std.Io.File.Reader, prefix: []const u8, 
         try file.publisher.writePrepared(blocks[0].chunks);
         return finishReader(file, reader, blocks[0].tail);
     } else 0;
+    const shared_runtime = io.vtable == compute.io.vtable and io.userdata == compute.io.userdata;
+    defer file.publisher.inline_frames = false;
     while (blocks[slot].chunks.len != 0) {
         const cur = &blocks[slot];
         slot ^= 1;
         var next = io.async(Block.read, .{ &blocks[slot], reader, cur.tail, compute });
         errdefer _ = next.cancel(io) catch {};
+        // An inline read needed no future. Skip frame slots on that runtime
+        // for this block and its tail. Each read makes a fresh decision.
+        file.publisher.inline_frames = shared_runtime and next.any_future == null;
         if (misses != 0) try file.publisher.writeMisses(cur.chunks[0..misses]);
         try file.publisher.writePrepared(cur.chunks[misses..]);
         misses = 0;

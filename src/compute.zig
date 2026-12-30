@@ -3,7 +3,7 @@
 const std = @import("std");
 const Compute = @This();
 
-/// Runtime for chunking, hashing and verification.
+/// Runtime for chunking, hashing, frame encoding and verification.
 io: std.Io,
 /// Maximum parallelism including the calling task. Zero or one runs the
 /// batch inline. Fixed scratch bounds a batch to eight lanes.
