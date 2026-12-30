@@ -59,8 +59,8 @@ pub const PackOptions = struct {
     /// entries if the file fails. Keep any nodes passed to `reuse` separate from this
     /// list.
     chunks: ?*std.ArrayList(hashing.Node) = null,
-    /// Compression applied to every chunk
-    compression: xorb.Compression = .lz4,
+    /// Per-chunk compression policy
+    compression: xorb.Compression = .auto,
     /// Target decoded bytes per Xorb. A single chunk can exceed this target.
     max_xorb_size: u64 = constants.target_xorb_size,
     /// Maximum chunks per Xorb.
@@ -388,8 +388,8 @@ pub const PublisherOptions = struct {
     /// entries if the file fails. Keep any nodes passed to `reuse` separate from this
     /// list.
     chunks: ?*std.ArrayList(hashing.Node) = null,
-    /// Compression applied to every chunk
-    compression: xorb.Compression = .lz4,
+    /// Per-chunk compression policy
+    compression: xorb.Compression = .auto,
     /// Target decoded bytes per Xorb. A single chunk can exceed this target.
     max_xorb_size: u64 = constants.target_xorb_size,
     /// Maximum chunks per Xorb.

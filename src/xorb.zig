@@ -9,7 +9,7 @@ const lz4 = @import("lz4.zig");
 const shard = @import("shard.zig");
 const stream = @import("stream.zig");
 
-/// Encoding of an individual chunk.
+/// Encoding policy for Xorb chunks. Only the three fixed codecs have wire tags.
 pub const Compression = enum(u8) {
     /// Stored as is
     none = 0,
@@ -17,6 +17,8 @@ pub const Compression = enum(u8) {
     lz4 = 1,
     /// An LZ4 frame over four interleaved byte groups
     bg4_lz4 = 2,
+    /// Select LZ4 or BG4 per chunk. Encoder only.
+    auto = 255,
 };
 
 /// One chunk of a file and its hash
@@ -82,7 +84,22 @@ fn putU32(output: *std.ArrayList(u8), value: u32) void {
     std.mem.writeInt(u32, output.addManyAsSliceAssumeCapacity(4)[0..4], value, .little);
 }
 
-fn shuffle4(comptime pack: bool, input: []const u8, output: []u8) void {
+// Interleave two 128-bit lanes, one half at a time. Avoid building a
+// 512-bit permutation across four sources just to store four vectors.
+inline fn zip(comptime T: type, comptime high: bool, a: @Vector(16, u8), b: @Vector(16, u8)) @Vector(16, u8) {
+    const n = 16 / @sizeOf(T);
+    const mask = comptime blk: {
+        var indices: [n]i32 = undefined;
+        for (&indices, 0..) |*m, k| {
+            const j: i32 = @intCast(k / 2 + if (high) n / 2 else 0);
+            m.* = if (k % 2 == 0) j else ~j;
+        }
+        break :blk @as(@Vector(n, i32), indices);
+    };
+    return @bitCast(@shuffle(T, @as(@Vector(n, T), @bitCast(a)), @as(@Vector(n, T), @bitCast(b)), mask));
+}
+
+fn shuffle4(comptime pack: bool, noalias input: []const u8, noalias output: []u8) void {
     std.debug.assert(input.len == output.len);
     const n = input.len / 4;
     const extra = input.len % 4;
@@ -100,13 +117,13 @@ fn shuffle4(comptime pack: bool, input: []const u8, output: []u8) void {
         } else {
             var v: [4]V = undefined;
             inline for (0..4) |k| v[k] = input[starts[k] + i ..][0..16].*;
-            const lanes: @Vector(64, u8) = @bitCast(v);
-            const mask = comptime blk: {
-                var idx: [64]i32 = undefined;
-                for (&idx, 0..) |*m, j| m.* = @intCast((j % 4) * 16 + j / 4);
-                break :blk idx;
-            };
-            output[4 * i ..][0..64].* = @shuffle(u8, lanes, undefined, mask);
+            inline for (0..2) |half| {
+                const ab = zip(u8, half != 0, v[0], v[1]);
+                const cd = zip(u8, half != 0, v[2], v[3]);
+                const dest = output[4 * i + half * 32 ..][0..32];
+                dest[0..16].* = zip(u16, false, ab, cd);
+                dest[16..32].* = zip(u16, true, ab, cd);
+            }
         }
     }
     for (i..n) |j| {
@@ -119,41 +136,37 @@ fn shuffle4(comptime pack: bool, input: []const u8, output: []u8) void {
     }
 }
 
-fn compressChunk(
-    allocator: std.mem.Allocator,
-    input: []const u8,
-    compression: Compression,
-    output: *std.ArrayList(u8),
-    scratch: ?*lz4.Scratch,
-    transformed: *std.ArrayList(u8),
-) !void {
-    const frame_start = output.items.len;
-    errdefer output.shrinkRetainingCapacity(frame_start);
-    try output.appendNTimes(allocator, 0, 8);
-    const payload_start = output.items.len;
-    const compressed = if (compression != .none) compressed: {
-        const source = if (compression == .bg4_lz4) source: {
-            try transformed.resize(allocator, input.len);
-            shuffle4(true, input, transformed.items);
-            break :source transformed.items;
-        } else input;
-        break :compressed try lz4.compressIfSmaller(
-            allocator,
-            source,
-            output,
-            scratch orelse unreachable,
-        );
-    } else false;
-    const actual = if (compressed) compression else Compression.none;
-    if (!compressed) {
-        try output.appendSlice(allocator, input);
+// Count equal neighbors in four virtual byte groups before packing anything.
+// Each sum is at most 64, so the four bytes cannot carry into each other.
+inline fn neighbors(data: *const [260]u8) @Vector(4, u8) {
+    const V = @Vector(64, u8);
+    var counts: V = @splat(0);
+    inline for (0..4) |j| {
+        const a: V = data[j * 64 ..][0..64].*;
+        const b: V = data[j * 64 + 4 ..][0..64].*;
+        counts -%= @select(u8, a == b, @as(V, @splat(255)), @as(V, @splat(0)));
     }
-    const payload_length = output.items.len - payload_start;
-    const header = output.items[payload_start - 8 .. payload_start];
-    header[0] = 0;
-    std.mem.writeInt(u24, header[1..4], @intCast(payload_length), .little);
-    header[4] = @backingInt(actual);
-    std.mem.writeInt(u24, header[5..8], @intCast(input.len), .little);
+    const words: @Vector(16, u32) = @bitCast(counts);
+    return @bitCast(@reduce(.Add, words));
+}
+
+// A plane of random bytes averages 0.25 equal neighbors per window.
+// Require contrast across the chunk. A change of alignment may rotate
+// the four groups between windows, so compare the counts locally.
+fn preferGroups(data: []const u8) bool {
+    if (data.len < 1024) return false;
+    const end = data.len - 260;
+    var low: u8 = 0;
+    var high: u8 = 0;
+    for ([_]usize{ 0, end / 2, end }) |at| {
+        const hits = neighbors(data[at..][0..260]);
+        const most = @reduce(.Max, hits);
+        low += @reduce(.Min, hits);
+        if (most < 3 or low > 2) return false;
+        high += most;
+    }
+    // Require at least one match per eight comparisons on average.
+    return high >= 24;
 }
 
 fn footerLength(chunk_count: usize) u32 {
@@ -172,7 +185,7 @@ fn checkSize(total: u64, size: usize) !u64 {
 
 /// Builds one Xorb incrementally. Each `add` borrows the input only for that call.
 pub const Serializer = struct {
-    /// Compression applied to every chunk
+    /// Per-chunk compression policy
     compression: Compression,
     /// The encoded chunk stream
     output: std.ArrayList(u8) = .empty,
@@ -234,6 +247,38 @@ pub const Serializer = struct {
         try self.output.ensureTotalCapacityPrecise(allocator, @max(needed, @min(limit, grown)));
     }
 
+    // Borrow unused output beyond the largest possible frame. When that
+    // fits, appending the frame cannot move the buffer or overwrite the groups.
+    fn group(self: *Serializer, allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
+        const spare = self.output.unusedCapacitySlice();
+        const bound = lz4.frameBound(input.len);
+        const dst = if (spare.len >= bound + input.len)
+            spare[bound..][0..input.len]
+        else buf: {
+            try self.transformed.resize(allocator, input.len);
+            break :buf self.transformed.items;
+        };
+        shuffle4(true, input, dst);
+        return dst;
+    }
+
+    fn compress(self: *Serializer, allocator: std.mem.Allocator, input: []const u8) !Compression {
+        if (self.compression == .none or input.len <= lz4.overhead) return .none;
+        if (self.scratch == null) self.scratch = try allocator.create(lz4.Scratch);
+
+        // Only use the sparse search on weight-like planes. Forced BG4
+        // still groups other data, then uses the ordinary LZ4 search.
+        const dense = self.compression != .lz4 and preferGroups(input);
+        const grouped = dense or self.compression == .bg4_lz4;
+        const source = if (grouped) try self.group(allocator, input) else input;
+        const smaller = if (dense)
+            try lz4.appendFrame(allocator, source, &self.output, self.scratch.?, .grouped)
+        else
+            try lz4.appendFrame(allocator, source, &self.output, self.scratch.?, .smaller);
+        if (!smaller) return .none;
+        return if (grouped) .bg4_lz4 else .lz4;
+    }
+
     /// Encodes one nonempty chunk using the supplied hash. Returns
     /// `error.InvalidChunkSize` for a size violation or `error.InvalidRange` for too
     /// many chunks.
@@ -241,18 +286,17 @@ pub const Serializer = struct {
         if (self.chunks.len == constants.max_xorb_chunks) return error.InvalidRange;
         const raw_size = try checkSize(self.raw_size, chunk.data.len);
         try self.chunks.ensureUnusedCapacity(allocator, 1);
-        const codec = if (chunk.data.len <= lz4.overhead) .none else self.compression;
-        if (codec != .none and self.scratch == null) {
-            self.scratch = try allocator.create(lz4.Scratch);
-        }
-        try compressChunk(
-            allocator,
-            chunk.data,
-            codec,
-            &self.output,
-            self.scratch,
-            &self.transformed,
-        );
+        const start = self.output.items.len;
+        errdefer self.output.shrinkRetainingCapacity(start);
+        _ = try self.output.addManyAsSlice(allocator, 8);
+        const codec = try self.compress(allocator, chunk.data);
+        if (codec == .none) try self.output.appendSlice(allocator, chunk.data);
+
+        const header = self.output.items[start..][0..8];
+        header[0] = 0;
+        std.mem.writeInt(u24, header[1..4], @intCast(self.output.items.len - start - 8), .little);
+        header[4] = @backingInt(codec);
+        std.mem.writeInt(u24, header[5..8], @intCast(chunk.data.len), .little);
         self.chunks.appendAssumeCapacity(.{
             .node = chunk.node(),
             .end = @intCast(self.output.items.len),
@@ -331,11 +375,9 @@ pub fn serialize(
     compression: Compression,
 ) !Serialized {
     var total: u64 = 0;
-    var largest: usize = 0;
     for (chunks, 0..) |chunk, i| {
         if (i == constants.max_xorb_chunks) return error.InvalidRange;
         total = try checkSize(total, chunk.data.len);
-        largest = @max(largest, chunk.data.len);
     }
     const count: u32 = @intCast(chunks.len);
     if (count == 0) return error.InvalidRange;
@@ -343,8 +385,6 @@ pub fn serialize(
     var serializer: Serializer = .init(compression);
     defer serializer.deinit(allocator);
     try serializer.chunks.setCapacity(allocator, count);
-    if (compression == .bg4_lz4 and largest > lz4.overhead)
-        try serializer.transformed.ensureTotalCapacityPrecise(allocator, largest);
     if (compression == .none)
         try serializer.output.ensureTotalCapacityPrecise(allocator, encodedBound(total, count));
     for (chunks) |chunk| {
@@ -563,6 +603,7 @@ pub const Decoder = struct {
     fn read(d: *Decoder, h: Header, buffer: ?[]u8) ![]const u8 {
         const dest = if (buffer) |buf| buf[0..h.size] else null;
         const codec = std.enums.fromInt(Compression, h.codec) orelse return error.UnsupportedCompression;
+        if (codec == .auto) return error.UnsupportedCompression;
         if (codec == .none) {
             if (h.encoded != h.size) return error.SizeMismatch;
             const bytes = dest orelse return d.payload(h.size, &.{});
@@ -749,7 +790,7 @@ test "serialize releases direct compression scratch after allocation failures" {
         .{ .data = &second, .hash = hashing.data(&second) },
     };
 
-    for ([_]Compression{ .lz4, .bg4_lz4 }) |compression| {
+    for ([_]Compression{ .lz4, .bg4_lz4, .auto }) |compression| {
         var baseline = support.TrackingAllocator{ .backing = std.testing.allocator };
         defer baseline.deinit();
         var object = try serialize(baseline.allocator(), &chunks, compression);
@@ -782,7 +823,7 @@ test "incremental serialization is identical and retryable after allocation fail
     var input: [128 * 1024]u8 = undefined;
     prng.random().bytes(&input);
     const chunk = Chunk{ .data = &input, .hash = hashing.data(&input) };
-    for ([_]Compression{ .lz4, .bg4_lz4 }) |compression| {
+    for ([_]Compression{ .lz4, .bg4_lz4, .auto }) |compression| {
         var expected = try serialize(allocator, &.{chunk}, compression);
         defer expected.deinit(allocator);
 
@@ -959,7 +1000,7 @@ test "compressed decoders reuse scratch across every chunk" {
         .{ .data = "three", .hash = hashing.data("three") },
         .{ .data = "fifth", .hash = hashing.data("fifth") },
     };
-    for ([_]Compression{ .lz4, .bg4_lz4 }) |compression| {
+    for ([_]Compression{ .lz4, .bg4_lz4, .auto }) |compression| {
         var object = try serialize(allocator, &chunks, compression);
         defer object.deinit(allocator);
         var pair = try serialize(allocator, chunks[0..2], compression);
@@ -1285,11 +1326,127 @@ test "BG4 groups match byte-stride order across vector and tail lengths" {
 test "tiny chunks in either compressed format need no codec scratch" {
     const a = std.testing.allocator;
     const data: [lz4.overhead]u8 = @splat(1);
-    for ([_]Compression{ .lz4, .bg4_lz4 }) |codec| {
+    for ([_]Compression{ .lz4, .bg4_lz4, .auto }) |codec| {
         var s = Serializer.init(codec);
         defer s.deinit(a);
         try s.add(a, .{ .data = &data, .hash = hashing.data(&data) });
         try std.testing.expect(s.scratch == null and s.transformed.capacity == 0);
         try std.testing.expectEqualSlices(u8, &data, rawFrame(s.output.items).?);
+    }
+}
+
+test "BG4 borrows only spare output beyond the frame" {
+    const t = std.testing;
+    const a = t.allocator;
+    var random = std.Random.DefaultPrng.init(5871);
+    var data: [70_037]u8 = undefined;
+    random.random().bytes(&data);
+    for (&data, 0..) |*b, i| {
+        if (i % 2 == 1) b.* &= 3;
+    }
+    const chunk: Chunk = .{ .data = &data, .hash = hashing.data(&data) };
+    var normal = Serializer.init(.bg4_lz4);
+    defer normal.deinit(a);
+    try normal.add(a, chunk);
+    try t.expect(normal.transformed.capacity >= data.len);
+    const need = 8 + lz4.frameBound(data.len) + data.len;
+    for ([_]usize{ need - 1, need }) |cap| {
+        var s = Serializer.init(.bg4_lz4);
+        defer s.deinit(a);
+        try s.output.ensureTotalCapacityPrecise(a, cap);
+        try s.add(a, chunk);
+        try t.expectEqual(cap == need, s.transformed.capacity == 0);
+        const body = s.output.items;
+        try t.expectEqual(@as(u8, 2), body[4]);
+        try t.expectEqualSlices(u8, normal.output.items, body);
+        var buf: [data.len * 2]u8 = undefined;
+        var source = std.Io.Reader.fixed(body);
+        var sink = std.Io.Writer.fixed(&buf);
+        try t.expectEqual(data.len, try decodeStream(t.failing_allocator, &source, 0, 1, &sink));
+        try t.expectEqualSlices(u8, &data, buf[0..data.len]);
+        body[8 + 6] ^= 1;
+        source = .fixed(body);
+        sink = .fixed(&buf);
+        try t.expectError(error.InvalidXorb, decodeStream(t.failing_allocator, &source, 0, 1, &sink));
+        try t.expectEqual(@as(usize, 0), sink.end);
+    }
+}
+
+test "group estimates agree with deinterleaving at every byte alignment" {
+    var rng = std.Random.DefaultPrng.init(43);
+    var raw: [260 + 64]u8 = undefined;
+    rng.random().bytes(&raw);
+    for (&raw, 0..) |*x, i| if (i % 2 == 1) {
+        x.* &= 7;
+    };
+    for (0..64) |j| {
+        var want: [4]u8 = @splat(0);
+        const part = raw[j..][0..260];
+        for (0..256) |i| want[i % 4] += @intFromBool(part[i] == part[i + 4]);
+        try std.testing.expectEqual(@as(@Vector(4, u8), want), neighbors(part));
+    }
+}
+
+test "automatic chunk encoding uses existing tags and leaves fixed modes alone" {
+    const t = std.testing;
+    var rng = std.Random.DefaultPrng.init(4356);
+    var data: [16384]u8 = undefined;
+    @memset(&data, 0);
+    try t.expect(!preferGroups(&data));
+    rng.random().bytes(&data);
+    try t.expect(!preferGroups(&data));
+    for (&data, 0..) |*v, i| if (i % 2 == 1) {
+        v.* = 0x40;
+    };
+    try t.expect(!preferGroups(data[0..1023]));
+    try t.expect(preferGroups(&data));
+    var encoder = Serializer.init(.auto);
+    defer encoder.deinit(t.allocator);
+    const chunk = Chunk{ .data = &data, .hash = hashing.data(&data) };
+    try encoder.add(t.allocator, chunk);
+    try t.expectEqual(@as(u8, 2), encoder.output.items[4]);
+    const start = encoder.output.items.len;
+    encoder.compression = .lz4;
+    try encoder.add(t.allocator, chunk);
+    try t.expect(encoder.output.items[start + 4] != 2);
+    try t.expectEqual(Compression.lz4, encoder.compression);
+}
+
+test "BG4 reads legacy size and checksum fields before advancing the writer" {
+    const t = std.testing;
+    // Serialized by 82aadb9. The content checksum covers the grouped bytes.
+    var body = [_]u8{
+        0,  53, 0,  0,  2,  64, 0,  0, 4, 34, 77, 24,  108, 64, 64,  0,  0,  0, 0, 0,  0,  0,  218,
+        26, 0,  0,  0,  42, 65, 69, 2, 0, 42, 66, 70,  2,   0,  42,  67, 71, 2, 0, 37, 68, 72, 2,
+        0,  80, 72, 68, 72, 68, 72, 0, 0, 0,  0,  187, 122, 5,  198,
+    };
+    var buf: [128]u8 = undefined;
+    var source = std.Io.Reader.fixed(&body);
+    var sink = std.Io.Writer.fixed(&buf);
+    try t.expectEqual(64, try decodeStream(t.failing_allocator, &source, 0, 1, &sink));
+    try t.expectEqualStrings("ABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGHABCDEFGH", sink.buffered());
+    body[body.len - 1] ^= 1;
+    source = .fixed(&body);
+    sink = .fixed(&buf);
+    try t.expectError(error.InvalidXorb, decodeStream(t.failing_allocator, &source, 0, 1, &sink));
+    try t.expectEqual(0, sink.end);
+    body[4] = @backingInt(Compression.auto);
+    source = .fixed(&body);
+    try t.expectError(error.UnsupportedCompression, decodeStream(t.failing_allocator, &source, 0, 1, &sink));
+}
+
+test "Xorb verification detects a changed literal in a minimal frame" {
+    const t = std.testing;
+    const data: [4096]u8 = @splat('z');
+    const chunk: Chunk = .{ .data = &data, .hash = hashing.data(&data) };
+    for ([_]Compression{ .lz4, .bg4_lz4, .auto }) |mode| {
+        var obj = try serialize(t.allocator, &.{chunk}, mode);
+        defer obj.deinit(t.allocator);
+        try verifyHash(t.allocator, obj.bytes, obj.hash);
+        try t.expectEqual(@as(u8, 0x60), obj.bytes[8 + 4]);
+        const literal = 8 + 7 + 4 + 1;
+        try t.expectEqual(@as(u8, 'z'), obj.bytes[literal]);
+        obj.bytes[literal] ^= 1;
+        try t.expectError(error.HashMismatch, verifyHash(t.allocator, obj.bytes, obj.hash));
     }
 }

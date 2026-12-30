@@ -7,8 +7,13 @@ const block_size = 64 * 1024;
 const last_literals = 5;
 const match_end_padding = 12;
 
-/// Size of the frame header, block header and trailer before compressed data.
-pub const overhead = 15 + 4 + 8;
+// Xorb headers already carry the decoded size. Emit independent 64 KiB
+// blocks, with the mandatory descriptor checksum and no optional fields.
+const frame_header = "\x04\x22\x4d\x18\x60\x40\x82";
+const end_mark = "\x00\x00\x00\x00";
+
+/// Fixed overhead of a single-block frame.
+pub const overhead = frame_header.len + 4 + end_mark.len;
 
 /// Errors a frame can report
 pub const Error = error{
@@ -63,6 +68,12 @@ fn readLen(src: []const u8, pos: *usize, initial: usize) !usize {
     if (initial != 15) return initial;
     var len = initial;
     while (true) {
+        // Long runs and long literal strings use one 0xff per 255 bytes.
+        if (src.len - pos.* >= 8 and std.mem.readInt(u64, src[pos.*..][0..8], .little) == std.math.maxInt(u64)) {
+            len = std.math.add(usize, len, 8 * 255) catch return error.InvalidFrame;
+            pos.* += 8;
+            continue;
+        }
         if (pos.* >= src.len) return error.InvalidFrame;
         const byte = src[pos.*];
         pos.* += 1;
@@ -77,6 +88,163 @@ pub const Scratch = struct {
     table: [1 << 13]u16 = undefined,
 };
 
+// Update in order. Never insert the second position if the first matches.
+inline fn probe(scratch: *Scratch, input: []const u8, pos: usize) ?usize {
+    const word = std.mem.readInt(u32, input[pos..][0..4], .little);
+    const slot = (word *% 2654435761) >> 19;
+    var prev: usize = scratch.table[slot];
+    scratch.table[slot] = @intCast(pos);
+    if (word == std.math.rotl(u32, word, 8) and input[pos - 1] == @as(u8, @truncate(word)))
+        prev = pos - 1;
+    return if (std.mem.readInt(u32, input[prev..][0..4], .little) == word) prev else null;
+}
+
+inline fn equalPrefix8(input: []const u8, a: usize, b: usize) usize {
+    const x = std.mem.readInt(u64, input[a..][0..8], .little);
+    const y = std.mem.readInt(u64, input[b..][0..8], .little);
+    return @ctz(x ^ y) / 8;
+}
+
+fn extendMatch(input: []const u8, pos: usize, prev: usize) usize {
+    const limit = input.len - last_literals - pos;
+    var len: usize = 4;
+    // The first four bytes already matched. Most matches end in these two words.
+    if (limit >= 20) {
+        inline for (0..2) |_| {
+            const n = equalPrefix8(input, pos + len, prev + len);
+            len += n;
+            if (n != 8) return len;
+        }
+    }
+    const V = @Vector(16, u8);
+    while (len + 64 <= limit) : (len += 64) {
+        var changed: V = @splat(0);
+        inline for (0..4) |j| {
+            const at = len + j * 16;
+            const x: V = input[pos + at ..][0..16].*;
+            const y: V = input[prev + at ..][0..16].*;
+            changed |= x ^ y;
+        }
+        if (@reduce(.Max, changed) != 0) break;
+    }
+    while (len + 8 <= limit) : (len += 8) {
+        const n = equalPrefix8(input, pos + len, prev + len);
+        if (n != 8) return len + n;
+    }
+    while (len < limit and input[pos + len] == input[prev + len]) : (len += 1) {}
+    return len;
+}
+
+// Only the count is needed. NEON can sum equality lanes directly,
+// whereas x86 has efficient comparison masks and a scalar population count.
+inline fn clustered(sample: *const [65]u8) bool {
+    const V = @Vector(64, u8);
+    const x: V = sample[0..64].*;
+    const y: V = sample[1..65].*;
+    if (@import("builtin").cpu.arch.isX86())
+        return @popCount(@as(u64, @bitCast(x == y))) >= 3;
+    const Lane = @Vector(16, u8);
+    var counts: Lane = @splat(0);
+    inline for (0..4) |j| {
+        const a: Lane = sample[j * 16 ..][0..16].*;
+        const b: Lane = sample[j * 16 + 1 ..][0..16].*;
+        counts -%= @select(u8, a == b, @as(Lane, @splat(255)), @as(Lane, @splat(0)));
+    }
+    return @reduce(.Add, counts) >= 3;
+}
+
+// Build a bit set of matching positions before emitting any sequences.
+// A hit can span other candidates. Save each reference before updating
+// the table so every selected offset points strictly into the past.
+fn candidates(scratch: *Scratch, input: []const u8, start: usize, refs: *[64]u64) u64 {
+    var hits: u64 = 0;
+    var i: usize = 0;
+    while (i < 64) : (i += 4) {
+        var bits: u64 = 0;
+        // Probe three positions per word. Hash five bytes to favor longer
+        // matches in the low-entropy planes, then check the legal minimum.
+        inline for (0..3) |j| {
+            const pos = start + i + j;
+            const word = std.mem.readInt(u64, input[pos..][0..8], .little);
+            const slot: usize = @intCast(((word << 24) *% 0x9e3779b185ebca87) >> 51);
+            const prev = scratch.table[slot];
+            scratch.table[slot] = @intCast(pos);
+            // For a hit the low four bytes of diff are zero. Put the
+            // reference there and retain the next four comparison bytes.
+            // Misses are never read, so they need no mask or branch.
+            const diff = word ^ std.mem.readInt(u64, input[prev..][0..8], .little);
+            refs[i + j] = diff | prev;
+            const match = @as(u32, @truncate(diff)) == 0;
+            bits |= @as(u64, @intFromBool(match)) << j;
+        }
+        hits |= bits << @intCast(i);
+    }
+    return hits;
+}
+
+// Keep the literal and match extensions out of the short sequence loop.
+noinline fn writeExtended(
+    input: []const u8,
+    dst: []u8,
+    anchor: usize,
+    pos: usize,
+    prev: usize,
+    out: usize,
+    prefix: usize,
+) ?struct { len: usize, end: usize } {
+    // extendMatch skips four already matched bytes. We know eight.
+    const len = if (prefix == 8) 4 + extendMatch(input, pos + 4, prev + 4) else prefix;
+    var end = out;
+    if (!writeSeq(dst, &end, input[anchor..pos], .{ .offset = pos - prev, .len = len })) return null;
+    return .{ .len = len, .end = end };
+}
+
+noinline fn encodeGrouped(noalias scratch: *Scratch, noalias input: []const u8, noalias dst: []u8) ?usize {
+    @memset(&scratch.table, 0);
+    var out: usize = 0;
+    var anchor: usize = 0;
+    var i: usize = 0;
+    // Keep enough input for the speculative literal copy, one word
+    // after a four-byte match and the five required last literals.
+    while (i + 64 + 17 <= input.len) : (i += 64) {
+        const start = i + 1;
+        if (start + 64 <= anchor) continue;
+        // A sparse run of equal neighbors usually marks a noisy plane.
+        if (start >= anchor + 48 and !clustered(input[start..][0..65])) continue;
+
+        var refs: [64]u64 = undefined;
+        const hits = candidates(scratch, input, start, &refs);
+        var cursor = anchor -| start;
+        while (cursor < 64) {
+            const remaining = hits >> @intCast(cursor);
+            if (remaining == 0) break;
+            const at = cursor + @as(usize, @ctz(remaining));
+            const pos = start + at;
+            const prev: usize = @as(u32, @truncate(refs[at]));
+            const tail: u32 = @intCast(refs[at] >> 32);
+            const prefix = 4 + @as(usize, @ctz(tail)) / 8;
+            const n = pos - anchor;
+            var len: usize = undefined;
+            if (n < 15 and prefix < 8 and out + 19 <= dst.len) {
+                @branchHint(.likely);
+                dst[out] = @intCast((n << 4) | (prefix - 4));
+                @memcpy(dst[out + 1 ..][0..16], input[anchor..][0..16]);
+                std.mem.writeInt(u16, dst[out + 1 + n ..][0..2], @intCast(pos - prev), .little);
+                out += n + 3;
+                len = prefix;
+            } else {
+                const seq = writeExtended(input, dst, anchor, pos, prev, out, prefix) orelse return null;
+                out = seq.end;
+                len = seq.len;
+            }
+            cursor = at + len;
+            anchor = start + cursor;
+        }
+    }
+    if (!writeSeq(dst, &out, input[anchor..], null)) return null;
+    return out;
+}
+
 /// Expects `dst.len == input.len`. Returns null unless the block shrinks.
 fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
     std.debug.assert(input.len <= block_size);
@@ -88,35 +256,40 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
     var out_pos: usize = 0;
     var anchor: usize = 0;
     var pos: usize = 1;
-    while (pos + match_end_padding <= input.len) {
-        const word = std.mem.readInt(u32, input[pos..][0..4], .little);
-        const slot: usize = @intCast((word *% 2654435761) >> 19);
-        var prev: usize = scratch.table[slot];
-        scratch.table[slot] = @intCast(pos);
-        if (word == std.math.rotl(u32, word, 8) and input[pos - 1] == input[pos])
-            prev = pos - 1;
-        if (std.mem.readInt(u32, input[prev..][0..4], .little) != word) {
-            pos += 1 + ((pos - anchor) >> 6);
-            continue;
-        }
+    search: while (pos + match_end_padding <= input.len) {
+        // Until 64 literals, the next probe is exactly one byte away.
+        // A pair can skip the step calculation when both probes fit.
+        var prev: usize = found: {
+            if (pos - anchor < 63 and pos + match_end_padding < input.len) {
+                if (probe(scratch, input, pos)) |hit| break :found hit;
+                pos += 1;
+                if (probe(scratch, input, pos)) |hit| break :found hit;
+                pos += 1;
+                continue;
+            }
+            // Once skipping starts, stay here until a match or the block tail.
+            while (true) {
+                if (probe(scratch, input, pos)) |hit| break :found hit;
+                pos += 1 + ((pos - anchor) >> 6);
+                if (pos + match_end_padding > input.len) break :search;
+            }
+        };
+        var len = extendMatch(input, pos, prev);
         while (pos > anchor and prev != 0 and input[prev - 1] == input[pos - 1]) {
             pos -= 1;
             prev -= 1;
+            len += 1;
         }
 
-        const limit = input.len - last_literals;
-        var len: usize = 4;
-        const Block = @Vector(32, u8);
-        while (pos + len + 32 <= limit) : (len += 32) {
-            const a: Block = input[pos + len ..][0..32].*;
-            const b: Block = input[prev + len ..][0..32].*;
-            if (@reduce(.Or, a != b)) break;
-        }
-        while (pos + len < limit and input[prev + len] == input[pos + len]) : (len += 1) {}
-        if (!writeSeq(dst, &out_pos, input[anchor..pos], .{
-            .offset = pos - prev,
-            .len = len,
-        })) return null;
+        // A search always has at least 12 input bytes left. Copy one word
+        // inside the reserved output, then overwrite any surplus literals.
+        const literals = pos - anchor;
+        if (literals <= 8 and len <= 18 and out_pos + 11 <= dst.len) {
+            dst[out_pos] = @intCast((literals << 4) | (len - 4));
+            @memcpy(dst[out_pos + 1 ..][0..8], input[anchor..][0..8]);
+            std.mem.writeInt(u16, dst[out_pos + 1 + literals ..][0..2], @intCast(pos - prev), .little);
+            out_pos += literals + 3;
+        } else if (!writeSeq(dst, &out_pos, input[anchor..pos], .{ .offset = pos - prev, .len = len })) return null;
         pos += len;
         anchor = pos;
     }
@@ -124,7 +297,8 @@ fn encodeBlock(scratch: *Scratch, input: []const u8, dst: []u8) ?usize {
     return out_pos;
 }
 
-fn decodeBlock(
+// Keep frame parsing and checksum state out of the token loop.
+noinline fn decodeBlock(
     src: []const u8,
     dst: []u8,
     dst_pos: *usize,
@@ -136,49 +310,89 @@ fn decodeBlock(
     defer dst_pos.* = out;
 
     while (pos < src.len) {
-        const token = src[pos];
-        pos += 1;
-
-        const literal_code: usize = token >> 4;
-        const match_code: usize = token & 0x0f;
-        if (separate_buffers and literal_code < 15 and match_code <= 12 and
-            src.len - pos >= 16 and dst.len - out >= 32)
-        {
-            // Three zero tokens encode consecutive four-byte matches.
-            if (token | src[pos + 2] | src[pos + 5] == 0) {
-                var offsets: [3]usize = undefined;
-                inline for (&offsets, 0..) |*v, i| v.* = std.mem.readInt(u16, src[pos + 3 * i ..][0..2], .little);
-                var valid = true;
-                inline for (offsets, 0..) |d, i| valid = valid and d >= 4 and d <= out - history + 4 * i;
-                if (valid) {
-                    inline for (offsets, 0..) |d, i| {
-                        const at = out + 4 * i;
-                        @memcpy(dst[at..][0..4], dst[at - d ..][0..4]);
-                    }
-                    pos += 8;
-                    out += 12;
+        // Fixed-width copies may run past the logical end of a sequence,
+        // never past either buffer. Only commit the cursors for a complete
+        // sequence. The exact path below handles tails and overlapping buffers.
+        // We allow either a literal extension or a match extension here.
+        const literal_limit = 32;
+        const max_match = 3 * 16;
+        // Token, one length byte, literals, offset, and the next token.
+        const read_limit = literal_limit + 5;
+        const write_limit = @max(14 + max_match, literal_limit + 16);
+        if (separate_buffers and src.len - pos >= read_limit and dst.len - out >= write_limit) {
+            const input_last = @intFromPtr(src.ptr + (src.len - read_limit));
+            const output_last = @intFromPtr(dst.ptr + (dst.len - write_limit));
+            const base = @intFromPtr(dst.ptr + history);
+            var ip = src.ptr + pos;
+            var op = dst.ptr + out;
+            var code: usize = ip[0];
+            while (@intFromPtr(ip) <= input_last and @intFromPtr(op) <= output_last) {
+                const lit: usize = code >> 4;
+                const m: usize = code & 15;
+                if (code >= 0xf0) {
+                    @branchHint(.unlikely);
+                    if (ip[1] > literal_limit - 15 or m > 12) break;
+                    const len = 15 + @as(usize, ip[1]);
+                    const d = std.mem.readInt(u16, (ip + len + 2)[0..2], .little);
+                    const at = op + len;
+                    if (d < 16 or d > @intFromPtr(at) - base) break;
+                    @memcpy(op[0..literal_limit], ip[2 .. 2 + literal_limit]);
+                    @memcpy(at[0..16], (at - d)[0..16]);
+                    op = at + m + 4;
+                    ip += len + 4;
+                    code = ip[0];
                     continue;
                 }
+                @memcpy(op[0..16], ip[1..17]);
+                const at = op + lit;
+                const next = ip + lit + 3;
+                // This is the next token unless the match has an extension.
+                // Load it before the dependent match copy.
+                code = next[0];
+                const d = std.mem.readInt(u16, (ip + lit + 1)[0..2], .little);
+                if (d > @intFromPtr(at) - base) break;
+                const ref = at - d;
+                if (m <= 12) {
+                    @branchHint(.likely);
+                    if (d < m + 4) break;
+                    // Only the unused end of the move may overlap. The
+                    // bytes we keep must already exist in history.
+                    @memmove(at[0..16], ref[0..16]);
+                    ip = next;
+                    op = at + m + 4;
+                } else {
+                    if (d < 16) break;
+                    // Keep the copies ordered so distance 16 can repeat.
+                    @memcpy(at[0..16], ref[0..16]);
+                    @memcpy(at[16..32], ref[16..32]);
+                    if (m == 15) {
+                        const extra = code;
+                        if (extra > max_match - 19) break;
+                        code = next[1];
+                        if (extra > 32 - 19) @memcpy(at[32..48], ref[32..48]);
+                        op = at + 19 + extra;
+                        ip = next + 1;
+                    } else {
+                        op = at + m + 4;
+                        ip = next;
+                    }
+                }
             }
-
-            const match_start = out + literal_code;
-            const offset = std.mem.readInt(u16, src[pos + literal_code ..][0..2], .little);
-            if (offset >= 16 and offset <= match_start - history) {
-                @memcpy(dst[out..][0..16], src[pos..][0..16]);
-                @memcpy(dst[match_start..][0..16], dst[match_start - offset ..][0..16]);
-                pos += literal_code + 2;
-                out = match_start + match_code + 4;
-                continue;
-            }
+            pos = ip - src.ptr;
+            out = op - dst.ptr;
         }
-
+        if (pos == src.len) return;
+        const token = src[pos];
+        pos += 1;
+        const literal_code: usize = token >> 4;
+        const match_code: usize = token & 0x0f;
         const lit_len = try readLen(src, &pos, literal_code);
         const too_long = lit_len > src.len - pos or
             lit_len > dst.len - out;
         if (too_long) {
             return error.InvalidFrame;
         }
-        @memmove(dst[out..][0..lit_len], src[pos..][0..lit_len]);
+        if (separate_buffers) @memcpy(dst[out..][0..lit_len], src[pos..][0..lit_len]) else @memmove(dst[out..][0..lit_len], src[pos..][0..lit_len]);
         pos += lit_len;
         out += lit_len;
         if (pos == src.len) {
@@ -307,91 +521,55 @@ pub fn compressInto(
     output: *std.ArrayList(u8),
     scratch: *Scratch,
 ) !void {
-    _ = try appendFrame(allocator, input, output, scratch, false);
-}
-
-/// Appends a frame only if it is smaller than the input. Otherwise leaves `output`
-/// unchanged.
-pub fn compressIfSmaller(
-    allocator: std.mem.Allocator,
-    input: []const u8,
-    output: *std.ArrayList(u8),
-    scratch: *Scratch,
-) !bool {
-    return appendFrame(allocator, input, output, scratch, true);
+    _ = try appendFrame(allocator, input, output, scratch, .always);
 }
 
 /// Maximum room used while encoding one frame, including raw blocks.
 pub fn frameBound(size: usize) usize {
     const blocks = (size + block_size - 1) / block_size;
-    return 15 + size + blocks * 4 + 8;
+    return frame_header.len + size + blocks * 4 + end_mark.len;
 }
 
-fn appendFrame(
+/// Append a plain frame unconditionally (.always), or commit only if
+/// smaller using the ordinary (.smaller) or grouped (.grouped) search.
+pub fn appendFrame(
     allocator: std.mem.Allocator,
     input: []const u8,
     output: *std.ArrayList(u8),
     scratch: *Scratch,
-    comptime smaller_only: bool,
+    comptime mode: enum { always, smaller, grouped },
 ) !bool {
-    const frame_start = output.items.len;
-    errdefer output.shrinkRetainingCapacity(frame_start);
+    const encode = if (mode == .grouped) encodeGrouped else encodeBlock;
+    const smaller_only = mode != .always;
     if (smaller_only and input.len <= overhead) return false;
     try output.ensureUnusedCapacity(allocator, frameBound(input.len));
-
-    var header: [15]u8 = undefined;
-    std.mem.writeInt(u32, header[0..4], magic, .little);
-    header[4] = 0x6c;
-    header[5] = 0x40;
-    std.mem.writeInt(u64, header[6..14], input.len, .little);
-    header[14] = @truncate(checksum(header[4..14]) >> 8);
-    output.appendSliceAssumeCapacity(&header);
-
-    // A raw first block may belong to a frame we discard. Copy it
-    // only once we know the frame is smaller than the input.
-    var raw_start: ?usize = null;
-    var pos: usize = 0;
-    while (pos < input.len) {
-        const size = @min(block_size, input.len - pos);
-        const block = input[pos..][0..size];
-        output.items.len += 4;
-        const payload_pos = output.items.len;
-        output.items.len += size;
-        const dst = output.items[payload_pos..][0..size];
-
-        if (encodeBlock(scratch, block, dst)) |encoded_size| {
-            output.items.len = payload_pos + encoded_size;
-            std.mem.writeInt(
-                u32,
-                output.items[payload_pos - 4 ..][0..4],
-                @intCast(encoded_size),
-                .little,
-            );
-        } else {
-            if (smaller_only and output.items.len - frame_start + 8 >= input.len) {
-                output.shrinkRetainingCapacity(frame_start);
-                return false;
-            }
-            if (smaller_only and pos == 0) raw_start = payload_pos else @memcpy(dst, block);
-            std.mem.writeInt(
-                u32,
-                output.items[payload_pos - 4 ..][0..4],
-                @as(u32, @intCast(size)) | 0x80000000,
-                .little,
-            );
+    // Commit the frame only after its size is known. A rejected
+    // frame leaves the caller's length and bytes untouched.
+    const frame = output.unusedCapacitySlice();
+    var pos: usize = frame_header.len;
+    var rest = input;
+    var defer_first = false;
+    while (rest.len != 0) {
+        const block = rest[0..@min(block_size, rest.len)];
+        const dst = frame[pos + 4 ..][0..block.len];
+        const n = encode(scratch, block, dst);
+        const size = n orelse block.len;
+        const end = pos + 4 + size;
+        if (smaller_only and end + end_mark.len >= input.len) return false;
+        const raw: u32 = if (n == null) 0x80000000 else 0;
+        std.mem.writeInt(u32, frame[pos..][0..4], raw | @as(u32, @intCast(size)), .little);
+        // Avoid copying an incompressible first block twice on raw fallback.
+        if (n == null) {
+            if (smaller_only and rest.len == input.len) defer_first = true else @memcpy(dst, block);
         }
-        pos += size;
+        pos = end;
+        rest = rest[block.len..];
     }
-
-    if (smaller_only and output.items.len - frame_start + 8 >= input.len) {
-        output.shrinkRetainingCapacity(frame_start);
-        return false;
-    }
-    // A partial raw first block would have failed the size check above.
-    if (raw_start) |start| @memcpy(output.items[start..][0..block_size], input[0..block_size]);
-    var trailer: [8]u8 = @splat(0);
-    std.mem.writeInt(u32, trailer[4..8], checksum(input), .little);
-    output.appendSliceAssumeCapacity(&trailer);
+    // A partial first block stored raw would have failed the size check.
+    if (defer_first) @memcpy(frame[frame_header.len + 4 ..][0..block_size], input[0..block_size]);
+    frame[0..frame_header.len].* = frame_header.*;
+    frame[pos..][0..end_mark.len].* = end_mark.*;
+    output.items.len += pos + end_mark.len;
     return true;
 }
 
@@ -403,6 +581,26 @@ pub fn compress(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     defer allocator.destroy(scratch);
     try compressInto(allocator, input, &output, scratch);
     return output.toOwnedSlice(allocator);
+}
+
+test "LZ4 encoder preserves exact match boundaries around both word probes" {
+    const t = std.testing;
+    var scratch: Scratch = .{};
+    var random = std.Random.DefaultPrng.init(0x1298);
+    var raw: [512]u8 = undefined;
+    var encoded: [512]u8 = undefined;
+    var decoded: [512]u8 = undefined;
+    for ([_]usize{ 61, 62, 63, 64, 65, 66, 67, 68 }) |at| {
+        for ([_]usize{ 4, 5, 7, 8, 11, 12, 13, 16, 19, 20, 21, 83, 84, 85 }) |length| {
+            random.random().bytes(&raw);
+            for (at..at + length) |i| raw[i] = raw[i - at];
+            @memset(raw[at + length + 8 ..], 0);
+            const size = encodeBlock(&scratch, &raw, &encoded) orelse return error.TestUnexpectedResult;
+            var n: usize = 0;
+            try decodeBlock(encoded[0..size], &decoded, &n, 0, true);
+            try t.expectEqualSlices(u8, &raw, decoded[0..n]);
+        }
+    }
 }
 
 test "encoder catches a repeated byte immediately after a match" {
@@ -544,29 +742,35 @@ test "every truncated frame is rejected without reading out of bounds" {
     try std.testing.expectError(error.InvalidFrame, decompress(allocator, &raw, 0));
 }
 
-test "LZ4 validates the content checksum only on decoded output" {
-    const allocator = std.testing.allocator;
-    const encoded = try compress(allocator, "a");
-    defer allocator.free(encoded);
-
-    const frame = try allocator.alloc(u8, encoded.len - 8);
-    defer allocator.free(frame);
-    @memcpy(frame[0..6], encoded[0..6]);
-    frame[4] &= ~@as(u8, 0x08);
-    frame[6] = @truncate(checksum(frame[4..6]) >> 8);
-    @memcpy(frame[7..], encoded[15..]);
-
-    var output: [2]u8 = @splat(0xff);
-    try std.testing.expectError(error.InvalidSize, decompressInto(frame, &output));
+test "minimal frames validate the header and exact output size" {
+    const t = std.testing;
+    const input = "hello hello hello hello";
+    const encoded = try compress(t.allocator, input);
+    defer t.allocator.free(encoded);
+    try t.expectEqualSlices(u8, frame_header, encoded[0..7]);
+    try t.expectEqualSlices(u8, end_mark, encoded[encoded.len - 4 ..]);
+    var buf: [input.len + 1]u8 = undefined;
+    try t.expectError(error.InvalidSize, decompressInto(encoded, &buf));
+    encoded[6] ^= 1;
+    try t.expectError(error.ChecksumMismatch, decompressInto(encoded, buf[0..input.len]));
 }
 
-test "LZ4 rejects corruption and wrong output size" {
-    const allocator = std.testing.allocator;
-    const encoded = try compress(allocator, "hello hello hello hello");
-    defer allocator.free(encoded);
-    try std.testing.expectError(error.InvalidSize, decompress(allocator, encoded, 2));
-    encoded[encoded.len - 1] ^= 1;
-    try std.testing.expectError(error.ChecksumMismatch, decompress(allocator, encoded, 23));
+test "optional checksums cover block bytes and decoded bytes respectively" {
+    const t = std.testing;
+    // One compressed block with a final literal. No optional size.
+    var frame = [_]u8{ 4, 34, 77, 24, 0x74, 0x40, 0, 2, 0, 0, 0, 0x10, 'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    frame[6] = @truncate(checksum(frame[4..6]) >> 8);
+    std.mem.writeInt(u32, frame[13..17], checksum(frame[11..13]), .little);
+    std.mem.writeInt(u32, frame[21..25], checksum("a"), .little);
+    var buf: [2]u8 = @splat(0xff);
+    try decompressInto(&frame, buf[0..1]);
+    try t.expectEqual(@as(u8, 'a'), buf[0]);
+    try t.expectError(error.InvalidSize, decompressInto(&frame, &buf));
+    for ([_]usize{ 13, 21 }) |at| {
+        frame[at] ^= 1;
+        try t.expectError(error.ChecksumMismatch, decompressInto(&frame, buf[0..1]));
+        frame[at] ^= 1;
+    }
 }
 
 test "block descriptors allow the standard sizes and bound decoded blocks" {
@@ -609,13 +813,174 @@ test "a raw first block survives only when the complete frame shrinks" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     try out.append(a, 42);
-    try std.testing.expect(!try compressIfSmaller(a, input, &out, &scratch));
+    try std.testing.expect(!try appendFrame(a, input, &out, &scratch, .smaller));
     try std.testing.expectEqualSlices(u8, &.{42}, out.items);
     @memset(input[block_size..], 0);
-    try std.testing.expect(try compressIfSmaller(a, input, &out, &scratch));
+    try std.testing.expect(try appendFrame(a, input, &out, &scratch, .smaller));
     const frame = out.items[1..];
-    try std.testing.expectEqual(0x80000000 | block_size, std.mem.readInt(u32, frame[15..19], .little));
+    try std.testing.expectEqual(0x80000000 | block_size, std.mem.readInt(u32, frame[7..11], .little));
     const decoded = try decompress(a, frame, input.len);
     defer a.free(decoded);
     try std.testing.expectEqualSlices(u8, input, decoded);
+}
+
+test "LZ4 short matches may overlap only in the speculative copy tail" {
+    const t = std.testing;
+    const prefix = "abcdefghijklmnop";
+    const tail = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    var src = [_]u8{ 0, 0, 0, 0xf0, tail.len - 15 } ++ tail.*;
+    var dst: [128]u8 = undefined;
+    for (4..17) |len| {
+        src[0] = @intCast(len - 4);
+        for (1..17) |distance| {
+            src[1] = @intCast(distance);
+            @memcpy(dst[0..prefix.len], prefix);
+            var n: usize = prefix.len;
+            const start = prefix.len - distance;
+            try decodeBlock(&src, &dst, &n, start, true);
+            for (0..len) |i| try t.expectEqual(prefix[start + i % distance], dst[prefix.len + i]);
+            try t.expectEqualStrings(tail, dst[prefix.len + len .. n]);
+            n = prefix.len;
+            try t.expectError(error.InvalidFrame, decodeBlock(&src, &dst, &n, start + 1, true));
+        }
+    }
+}
+
+test "short sequences fall back at the second token without replaying the first" {
+    const t = std.testing;
+    const prefix = "abcdefghijklmnop";
+    // First match has sixteen bytes of history. The second offset
+    // deliberately overlaps and needs the scalar expansion.
+    var input = [_]u8{ 0, 16, 0, 0, 1, 0, 0xf0, 15 } ++ "ABCDEFGHIJKLMNOPQRSTUVWXYZabcd".*;
+    var output: [160]u8 = undefined;
+    @memcpy(output[0..prefix.len], prefix);
+    var n: usize = prefix.len;
+    try decodeBlock(&input, &output, &n, 0, true);
+    try t.expectEqualStrings(prefix ++ "abcdddddABCDEFGHIJKLMNOPQRSTUVWXYZabcd", output[0..n]);
+    input[4] = 0;
+    n = prefix.len;
+    try t.expectError(error.InvalidFrame, decodeBlock(&input, &output, &n, 0, true));
+    input[4] = 21;
+    n = prefix.len;
+    try t.expectError(error.InvalidFrame, decodeBlock(&input, &output, &n, 0, true));
+    input[4] = 1;
+    n = prefix.len;
+    try t.expectError(error.InvalidFrame, decodeBlock(&input, &output, &n, 1, true));
+}
+
+test "longer matches copy in order at the exact history boundary" {
+    const t = std.testing;
+    const prefix = "abcdefghijklmnop";
+    const tail = "abcdefghijklmnopqrstuvwxyzABCD";
+    // The second vector of a 48-byte match copies the first vector.
+    // The second token uses an 18-byte match without an extension.
+    const src = [_]u8{ 15, 16, 0, 29, 14, 32, 0, 0xf0, 15 } ++ tail.*;
+    var dst: [160]u8 = undefined;
+    @memcpy(dst[0..prefix.len], prefix);
+    var n: usize = prefix.len;
+    try decodeBlock(&src, &dst, &n, 0, true);
+    try t.expectEqualStrings(prefix ++ prefix ++ prefix ++ prefix ++ prefix ++ "ab" ++ tail, dst[0..n]);
+}
+
+test "extended literals provide history for the same sequence" {
+    const t = std.testing;
+    const prefix = "0123456789abcdef";
+    const tail = "abcdefghijklmnopqrst";
+    var src = [_]u8{ 0xfc, 17 } ++ prefix.* ++ prefix.* ++ [_]u8{ 32, 0, 0xf0, 5 } ++ tail.*;
+    var dst: [128]u8 = undefined;
+    var n: usize = 0;
+    try decodeBlock(&src, &dst, &n, 0, true);
+    try t.expectEqualStrings(prefix ++ prefix ++ prefix ++ tail, dst[0..n]);
+    src[34] = 33;
+    n = 0;
+    try t.expectError(error.InvalidFrame, decodeBlock(&src, &dst, &n, 0, true));
+    src[34] = 1;
+    n = 0;
+    try decodeBlock(&src, &dst, &n, 0, true);
+    try t.expectEqualStrings(prefix ++ prefix ++ "ffffffffffffffff" ++ tail, dst[0..n]);
+}
+
+test "length extensions consume complete words and require a terminator" {
+    const t = std.testing;
+    const src = @as([16]u8, @splat(255)) ++ [_]u8{ 3, 255 };
+    for (0..17) |end| {
+        var pos: usize = 0;
+        try t.expectError(error.InvalidFrame, readLen(src[0..end], &pos, 15));
+    }
+    var pos: usize = 0;
+    try t.expectEqual(15 + 16 * 255 + 3, try readLen(&src, &pos, 15));
+    try t.expectEqual(17, pos);
+}
+
+test "LZ4 token lookahead stops on the last readable byte" {
+    const t = std.testing;
+    const prefix = "0123456789abcdef";
+    const block = [_]u8{ 0xfc, 17 } ++ prefix.* ++ prefix.* ++ [_]u8{ 16, 0, 0 };
+    var out: [62]u8 = undefined;
+    var n: usize = 0;
+    try decodeBlock(&block, &out, &n, 0, true);
+    try t.expectEqualStrings(prefix ++ prefix ++ prefix, out[0..n]);
+
+    // The byte at the tentative next token is really a length extension.
+    const more = [_]u8{ 0x0f, 16, 0, 30, 0xf0, 16 } ++ "abcdefghijklmnopqrstuvwxyzABCDE".*;
+    var expanded: [128]u8 = undefined;
+    @memcpy(expanded[0..prefix.len], prefix);
+    n = prefix.len;
+    try decodeBlock(&more, &expanded, &n, 0, true);
+    try t.expectEqualStrings(prefix ++ prefix ++ prefix ++ prefix ++ "0abcdefghijklmnopqrstuvwxyzABCDE", expanded[0..n]);
+}
+
+test "grouped LZ4 round trips a raw block in either order" {
+    const a = std.testing.allocator;
+    var random = std.Random.DefaultPrng.init(231);
+    var input: [block_size * 2]u8 = undefined;
+    var decoded: [input.len]u8 = undefined;
+    var scratch: Scratch = .{};
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    for (0..2) |raw| {
+        random.random().bytes(&input);
+        const start = (1 - raw) * block_size;
+        @memset(input[start..][0..block_size], 49);
+        out.clearRetainingCapacity();
+        try std.testing.expect(try appendFrame(a, &input, &out, &scratch, .grouped));
+        const first = std.mem.readInt(u32, out.items[7..11], .little);
+        const second = 11 + @as(usize, first & 0x7fffffff);
+        const second_header = std.mem.readInt(u32, out.items[second..][0..4], .little);
+        try std.testing.expectEqual(@as(u32, 0x80000000 | block_size), if (raw == 0) first else second_header);
+        try decompressInto(out.items, &decoded);
+        try std.testing.expectEqualSlices(u8, &input, &decoded);
+    }
+}
+
+test "grouped LZ4 dense search counts adjacent pairs across SIMD boundaries" {
+    var sample: [65]u8 = undefined;
+    for (0..64) |j| {
+        for (&sample, 0..) |*b, i| b.* = @intCast(i);
+        sample[j + 1] = sample[j];
+        const k = (j + 16) % 64;
+        sample[k + 1] = sample[k];
+        try std.testing.expect(!clustered(&sample));
+        const l = (j + 32) % 64;
+        sample[l + 1] = sample[l];
+        try std.testing.expect(clustered(&sample));
+    }
+}
+
+test "grouped probes retain the reference and the matching prefix" {
+    var scratch: Scratch = .{};
+    var data: [160]u8 = undefined;
+    var refs: [64]u64 = undefined;
+    for (3..10) |len| {
+        @memset(&scratch.table, 7);
+        @memset(&data, 0);
+        for (0..10) |i| data[7 + i] = @intCast(i + 13);
+        @memcpy(data[65..][0..len], data[7..][0..len]);
+        const hits = candidates(&scratch, &data, 65, &refs);
+        try std.testing.expectEqual(len >= 4, hits & 1 != 0);
+        if (len < 4) continue;
+        try std.testing.expectEqual(@as(u32, 7), @as(u32, @truncate(refs[0])));
+        const tail: u32 = @intCast(refs[0] >> 32);
+        try std.testing.expectEqual(@min(len, 8), 4 + @as(usize, @ctz(tail)) / 8);
+    }
 }

@@ -246,6 +246,16 @@ const file = try client.upload(reader, .{
   writes.
 
 - Set `.pack` to choose a chunking strategy, compression or Xorb size.
+  Uploads target 8 MiB of decoded data per Xorb. By default, `.auto`
+  samples each chunk to choose plain LZ4 or byte grouping followed by
+  LZ4 (BG4). If the frame would not shrink, the original bytes are stored.
+  Set `.pack = .{ .compression = .lz4 }` to force plain LZ4. The other
+  fixed choices are `.bg4_lz4` and `.none`.
+
+LZ4 frames use the decoded size in the Xorb chunk header and omit the
+optional content checksum. Readers validate any supplied checksums.
+Whole-file downloads verify the file ID. For isolated ranges, compare
+decoded chunks with trusted hashes when integrity is required.
 
 A failed upload can surface on a subsequent write, at `flushBatch` or at
 `finish`. Always check the result before publishing the file IDs.
@@ -814,7 +824,8 @@ its nodes. Build in batches to limit temporary storage for large inputs.
 Implement `xet.Store.put_fn` for Xorbs and shards. The object bytes are
 borrowed for the duration of the call. A bounded session can overlap
 storage writes with ingestion. Use `xet.Store.Kind` for `item.kind` and
-`xet.Upload.Compression` for the file's `compression` option.
+`xet.Upload.Compression` for the file's `compression` option. It defaults
+to `.auto` just like HTTP uploads.
 
 ```zig
 var upload = try xet.Upload.initConcurrent(gpa, io, destination, .{

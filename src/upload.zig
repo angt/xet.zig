@@ -134,7 +134,7 @@ pub const Core = struct {
     pub fn init(a: std.mem.Allocator, destination: storage.Store, io: ?std.Io) Core {
         return .{
             .allocator = a,
-            .packing = .init(a, storage.noStore(), destination, .lz4),
+            .packing = .init(a, storage.noStore(), destination, .auto),
             .index = .{ .allocator = a, .global = .{ .io = io } },
         };
     }
@@ -218,7 +218,7 @@ pub const Session = struct {
     pub const Limits = concurrent.UploadStore.Limits;
     /// Packing limits and compression for one file
     pub const FileOptions = storage.PackOptions;
-    /// Encoding selected by `FileOptions.compression`
+    /// Per-chunk policy selected by `FileOptions.compression`
     pub const Compression = @import("xorb.zig").Compression;
     /// The file ID, size and segment count. File completion alone does not publish a
     /// shard.
@@ -931,6 +931,39 @@ fn pump(file: *File, source: anytype, initial: []u8) !storage.PublishResult {
             return finishBytes(file, part);
         try file.write(part);
         buffer = try readBuffer(file, constants.max_chunk_size);
+    }
+}
+
+test "default uploads mix BG4, LZ4 and raw chunks in one Xorb" {
+    const t = std.testing;
+    const a = t.allocator;
+    var destination = @import("test_support").MemoryStore{ .allocator = a };
+    defer destination.deinit();
+    var session = try Session.initConcurrent(a, t.io, destination.store(), .{ .max_requests = 1 });
+    defer session.deinit();
+
+    const opts: Session.FileOptions = .{};
+    try t.expectEqual(8 << 20, opts.max_xorb_size);
+    var random = std.Random.DefaultPrng.init(4356);
+    var weights: [4096]u8 = undefined;
+    random.random().bytes(&weights);
+    for (&weights, 0..) |*b, i| {
+        if (i % 2 == 1) b.* = 0x40;
+    }
+    const zeros: [weights.len]u8 = @splat(0);
+    _ = try session.addBytes(0, &weights, opts);
+    _ = try session.addBytes(1, &zeros, opts);
+    _ = try session.addBytes(2, "tail", opts);
+    try session.finish();
+
+    try t.expectEqual(1, destination.count(.xorb));
+    const obj = destination.objects.items[0];
+    const xorb = @import("xorb.zig");
+    try xorb.verifyHash(a, obj.data, obj.hash);
+    const frames = try xorb.Frames.init(obj.data);
+    for ([_]u8{ 2, 1, 0 }, 0..) |tag, i| {
+        const range = try frames.range(@intCast(i), @intCast(i + 1));
+        try t.expectEqual(tag, obj.data[range.start + 4]);
     }
 }
 
