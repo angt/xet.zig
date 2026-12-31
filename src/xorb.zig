@@ -193,6 +193,26 @@ pub const FrameBatch = struct {
     len: usize = 0,
     largest: usize = 0,
     compute: Compute,
+    overlap: ?*Overlap = null,
+
+    // Back off after an inline helper. A successful smaller team does not
+    // tell us whether the full team would fit. Keep sharing until a block
+    // has no parallel frame work or the next scan runs inline.
+    pub const Overlap = struct {
+        shared: bool = false,
+        share_next: bool = false,
+
+        pub fn next(o: *Overlap, pending: bool) ?*Overlap {
+            o.* = .{ .shared = pending and o.share_next };
+            return if (pending) o else null;
+        }
+
+        // Leave at least two lanes per stage when sharing. The caller
+        // participates in encoding and keeps the odd lane.
+        fn limit(o: Overlap, width: usize) usize {
+            return if (o.shared and width >= 4) width - width / 2 else width;
+        }
+    };
 
     fn reserve(b: *FrameBatch, s: *Serializer, input: []const u8) void {
         const size = 8 + lz4.frameBound(input.len);
@@ -221,7 +241,8 @@ pub const FrameBatch = struct {
         const slots = b.slots[0..b.len];
         const ends = s.chunks.items(.end)[s.chunks.len - b.len ..];
         var pos = slots[0].start;
-        const lanes = @min(b.len, b.compute.width(s.output.items.len - pos));
+        const width = b.compute.width(s.output.items.len - pos);
+        const lanes = @min(b.len, if (b.overlap) |o| o.limit(width) else width);
         const stride = std.mem.alignForward(usize, b.largest, 64);
         const spare = s.output.unusedCapacitySlice();
         defer {
@@ -242,7 +263,10 @@ pub const FrameBatch = struct {
             }
             return;
         }
-        parallel.forEachLane(b.compute.io, lanes, b.len, encode, .{ slots, s.output.items, groups, stride });
+        const ran_inline = parallel.forEachLane(b.compute.io, lanes, b.len, encode, .{ slots, s.output.items, groups, stride });
+        if (b.overlap) |o| {
+            if (o.shared or ran_inline) o.share_next = true;
+        }
         // Completed frames never extend past the beginning of the next slot.
         for (slots, ends) |slot, *end| {
             if (pos != slot.start) @memmove(s.output.items[pos..][0..slot.size], s.output.items[slot.start..][0..slot.size]);
@@ -1535,6 +1559,20 @@ test "Xorb verification detects a changed literal in a minimal frame" {
         obj.bytes[literal] ^= 1;
         try t.expectError(error.HashMismatch, verifyHash(t.allocator, obj.bytes, obj.hash));
     }
+}
+
+test "frame sharing ends across a gap in either stage" {
+    const t = std.testing;
+    var o: FrameBatch.Overlap = .{};
+    try t.expectEqual(8, o.next(true).?.limit(8));
+    o.share_next = true;
+    const shared = o.next(true).?;
+    for ([_]usize{ 1, 2, 3, 2, 3, 3, 4, 4 }, 1..) |want, width|
+        try t.expectEqual(want, shared.limit(width));
+    try t.expectEqual(8, o.next(true).?.limit(8));
+    o.share_next = true;
+    try t.expect(o.next(false) == null);
+    try t.expectEqual(8, o.next(true).?.limit(8));
 }
 
 test "frame batch falls back to one transform when extra scratch cannot be allocated" {

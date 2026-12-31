@@ -1021,6 +1021,8 @@ pub const Publisher = struct {
     frames: ?*xorb.FrameBatch = null,
     // Set by file read-ahead when the runtime ran the next read inline.
     inline_frames: bool = false,
+    // Borrowed only while the next file block is in flight.
+    frame_overlap: ?*xorb.FrameBatch.Overlap = null,
     /// Nesting depth of calls that may run callbacks
     depth: u32 = 0,
     /// Keep stored Xorbs when rolling back a direct upload
@@ -1173,7 +1175,7 @@ pub const Publisher = struct {
         if (!self.inline_frames and compute != null and compute.?.width(size) > 1 and
             (self.opts.compression == .auto or self.opts.compression == .bg4_lz4))
         {
-            batch = .{ .compute = compute.? };
+            batch = .{ .compute = compute.?, .overlap = self.frame_overlap };
             self.frames = &batch;
         }
         defer self.frames = previous;
@@ -1290,6 +1292,10 @@ pub const Publisher = struct {
         var buf: [2]chunker.Batch = undefined;
         var slot: u1 = 0;
         var chunks = buf[slot].collect(compute, rest);
+        var overlap: xorb.FrameBatch.Overlap = .{};
+        defer if (self.frames) |batch| {
+            batch.overlap = null;
+        };
         while (chunks.len != 0) {
             const last = chunks[chunks.len - 1].data;
             rest = rest[@intFromPtr(last.ptr) - @intFromPtr(rest.ptr) + last.len ..];
@@ -1299,6 +1305,7 @@ pub const Publisher = struct {
             else
                 null;
             defer chunks = if (job) |*f| f.await(io) else &.{};
+            if (self.frames) |batch| batch.overlap = overlap.next(job != null and job.?.any_future != null);
             for (chunks) |chunk| {
                 try self.queueChunk(chunk, true);
                 try self.requireLive();
@@ -2771,6 +2778,16 @@ test "parallel grouping preserves mixed frames, open references and shard bytes"
             try t.expect(p.writer.serializer.scratch != null);
             p.inline_frames = false;
             try p.writePrepared(chunks[4..]);
+        } else if (run == 2) {
+            // The failing runtime completes every encoder helper inline.
+            var overlap: xorb.FrameBatch.Overlap = .{};
+            p.frame_overlap = overlap.next(true);
+            defer p.frame_overlap = null;
+            try p.writePrepared(chunks[0..34]);
+            try t.expect(overlap.share_next);
+            p.frame_overlap = overlap.next(true);
+            try t.expect(overlap.shared);
+            try p.writePrepared(chunks[34..]);
         } else try p.writePrepared(&chunks);
         @memset(input, 0);
         _ = try support.publishFile(&packing, &p);

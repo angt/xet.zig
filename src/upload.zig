@@ -878,6 +878,7 @@ pub fn finishFile(file: *File, reader: *std.Io.File.Reader, prefix: []const u8, 
         return finishReader(file, reader, blocks[0].tail);
     } else 0;
     const shared_runtime = io.vtable == compute.io.vtable and io.userdata == compute.io.userdata;
+    var overlap: @import("xorb.zig").FrameBatch.Overlap = .{};
     defer file.publisher.inline_frames = false;
     while (blocks[slot].chunks.len != 0) {
         const cur = &blocks[slot];
@@ -887,6 +888,8 @@ pub fn finishFile(file: *File, reader: *std.Io.File.Reader, prefix: []const u8, 
         // An inline read needed no future. Skip frame slots on that runtime
         // for this block and its tail. Each read makes a fresh decision.
         file.publisher.inline_frames = shared_runtime and next.any_future == null;
+        file.publisher.frame_overlap = overlap.next(next.any_future != null);
+        defer file.publisher.frame_overlap = null;
         if (misses != 0) try file.publisher.writeMisses(cur.chunks[0..misses]);
         try file.publisher.writePrepared(cur.chunks[misses..]);
         misses = 0;

@@ -5,14 +5,15 @@ const Compute = @import("compute.zig");
 // Chunk sizes vary by up to 16x. Claim indices as lanes become free.
 // Each worker writes its own slots. Await publishes the results in full.
 pub fn forEach(io: std.Io, lanes: usize, count: usize, comptime work: anytype, args: anytype) void {
-    runWorkers(io, lanes, count, work, args, false);
+    _ = runWorkers(io, lanes, count, work, args, false);
 }
 
-pub fn forEachLane(io: std.Io, lanes: usize, count: usize, comptime work: anytype, args: anytype) void {
-    runWorkers(io, lanes, count, work, args, true);
+/// Returns true if a helper completed inline instead of getting a future.
+pub fn forEachLane(io: std.Io, lanes: usize, count: usize, comptime work: anytype, args: anytype) bool {
+    return runWorkers(io, lanes, count, work, args, true);
 }
 
-fn runWorkers(io: std.Io, lanes: usize, count: usize, comptime work: anytype, args: anytype, comptime lane_id: bool) void {
+fn runWorkers(io: std.Io, lanes: usize, count: usize, comptime work: anytype, args: anytype, comptime lane_id: bool) bool {
     const Worker = struct {
         fn run(next: *std.atomic.Value(usize), len: usize, lane: usize, ctx: @TypeOf(args)) void {
             while (true) {
@@ -30,9 +31,10 @@ fn runWorkers(io: std.Io, lanes: usize, count: usize, comptime work: anytype, ar
         task.* = io.async(Worker.run, .{ &next, count, active, args });
         active += 1;
         // A busy runtime can run the worker inline and drain the queue.
-        if (next.load(.monotonic) >= count) return;
+        if (next.load(.monotonic) >= count) return task.any_future == null;
     }
     Worker.run(&next, count, active, args);
+    return false;
 }
 
 test "parallel and inline workers process each slot exactly once" {
