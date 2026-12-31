@@ -1237,3 +1237,73 @@ test "HTTP retry sends identical Xorb bytes after a lost response and a busy ser
         try std.testing.expectEqualStrings("xorb", item.body);
     }
 }
+
+test "queued upload releases staging if the last HTTP Xorb is rejected before dispatch" {
+    const t = std.testing;
+    const Reject = struct {
+        fn check(_: *anyopaque) !void {
+            return error.Rejected;
+        }
+    };
+    var server = try support.Loopback.init(t.allocator, t.io, &.{.{}});
+    defer server.deinit();
+    try server.start();
+    var budget: xet.Budget = .{};
+    var client = try xet.Client.init(t.allocator, t.io, server.origin, "");
+    defer client.deinit();
+    client.budget = &budget;
+    var session = try client.uploadSession(t.allocator, .{
+        .pack = .{ .max_xorb_chunks = 2 },
+        .queue_threshold = 0,
+        .probes = .none,
+    });
+    defer session.deinit();
+    _ = try session.addBytes("a");
+    _ = try session.addBytes("b");
+    _ = try session.addBytes("tail");
+    try t.expect(budget.staged != 0);
+    try server.finish();
+    session.before_upload = .{ .context = &client, .call = Reject.check };
+    try t.expectError(error.Rejected, session.finish());
+    try t.expectEqual(0, budget.staged);
+    try t.expectEqual(0, budget.active);
+    try t.expectEqual(0, session.results().len);
+    try t.expectEqual(1, server.exchanges.items.len);
+}
+
+test "queued upload keeps the previous HTTP batch on late Xorb or shard rejection" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |fail_shard| {
+        var replies = [_]support.HttpResponse{ .{}, .{ .body = support.result_json }, .{}, .{} };
+        const count: usize = if (fail_shard) 4 else 3;
+        replies[count - 1].status = .forbidden;
+        var server = try support.Loopback.init(t.allocator, t.io, replies[0..count]);
+        defer server.deinit();
+        try server.start();
+        var budget: xet.Budget = .{};
+        var client = try xet.Client.init(t.allocator, t.io, server.origin, "");
+        defer client.deinit();
+        client.budget = &budget;
+        var session = try client.uploadSession(t.allocator, .{
+            .pack = .{ .max_xorb_chunks = 1 },
+            .queue_threshold = 0,
+            .probes = .none,
+        });
+        defer session.deinit();
+        const first = try session.addBytes("old");
+        try session.flushBatch();
+        try t.expectEqual(first.file_hash, (try session.addBytes("old")).file_hash);
+        const second = try session.addBytes("new");
+        try t.expectError(error.Forbidden, session.finish());
+        try t.expectError(error.AlreadyFinished, session.finish());
+        try server.finish();
+        try t.expectEqual(0, session.results().len);
+        try t.expectEqual(0, budget.active);
+        try t.expectEqual(0, budget.staged);
+        try t.expectEqual(count, server.exchanges.items.len);
+        const shard = try xet.shard.Reader.init(server.exchanges.items[1].body);
+        try t.expect(try shard.findFile(first.file_hash) != null);
+        try t.expect(try shard.findFile(second.file_hash) == null);
+        try t.expect(std.mem.startsWith(u8, server.exchanges.items[2].target, "/v1/xorbs/"));
+    }
+}

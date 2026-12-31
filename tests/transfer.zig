@@ -2915,3 +2915,140 @@ test "poll distinguishes an empty batch from failed synchronous publication" {
     try t.expectError(error.AlreadyFinished, upload.poll());
     try t.expectEqual(1, store.puts);
 }
+
+fn checkUploadExit(mode: enum { abandon, cancel, finish, flush }) !void {
+    const t = std.testing;
+    const io = t.io;
+    const Sink = struct {
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+        started: std.Io.Event = .unset,
+        stopped: std.Io.Event = .unset,
+        shards: usize = 0,
+
+        fn put(raw: *anyopaque, item: xet.store.Object) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (item.kind == .shard) {
+                self.shards += 1;
+                return;
+            }
+            if (item.raw_size != 1) return error.InjectedStoreFailure;
+            self.started.set(io);
+            var blocked: std.Io.Event = .unset;
+            blocked.waitTimeout(io, timeout) catch |err| {
+                // Even on cancellation the callback can read its payload until it returns.
+                if (err == error.Canceled and item.data[8] == 'a') self.stopped.set(io);
+                return err;
+            };
+        }
+    };
+    const opts: xet.Upload.FileOptions = .{ .max_xorb_chunks = 1, .compression = .none };
+    var budget: xet.Budget = .{};
+    var store = support.MemoryStore{ .allocator = t.allocator };
+    defer store.deinit();
+    var peer = try xet.Upload.initConcurrent(t.allocator, io, store.store(), .{});
+    defer peer.deinit();
+    peer.core.writes.?.budget = &budget;
+    var reserved: usize = undefined;
+
+    var sink: Sink = .{};
+    {
+        var upload = try xet.Upload.initConcurrent(t.allocator, io, .{
+            .context = &sink,
+            .put_fn = Sink.put,
+        }, .{ .max_requests = 2 });
+        defer upload.deinit();
+        upload.core.writes.?.budget = &budget;
+        _ = try upload.addBytes(0, "a", opts);
+        try sink.started.waitTimeout(io, Sink.timeout);
+
+        // Overlap two publishers. Only the failed queue should give up its bytes.
+        const held = budget.staged;
+        _ = try peer.addBytes(0, "peer", opts);
+        reserved = budget.staged - held;
+        try t.expect(held != 0 and reserved != 0);
+        switch (mode) {
+            .abandon => {},
+            .cancel => {
+                var job = try io.concurrent(xet.Upload.finish, .{&upload});
+                try t.expectError(error.Canceled, job.cancel(io));
+            },
+            .finish, .flush => {
+                _ = try upload.addBytes(1, "bb", opts);
+                // Sealing the tail needs a free slot and observes the second write's error.
+                _ = try upload.addBytes(2, "tail", .{});
+                try t.expectError(error.InjectedStoreFailure, if (mode == .finish) upload.finish() else upload.flushBatch());
+            },
+        }
+        if (mode != .abandon) {
+            try t.expect(sink.stopped.isSet());
+            try t.expectEqual(reserved, budget.staged);
+            if (mode == .cancel) try t.expectError(error.Canceled, upload.finish());
+        }
+    }
+    try t.expect(sink.stopped.isSet());
+    try t.expectEqual(0, sink.shards);
+    try t.expectEqual(reserved, budget.staged);
+    try peer.finish();
+    try t.expectEqual(0, budget.staged);
+    try t.expectEqual(1, store.count(.shard));
+}
+
+test "queued upload joins its store on deinit" {
+    try checkUploadExit(.abandon);
+}
+
+test "queued upload joins its store when finish is canceled" {
+    try checkUploadExit(.cancel);
+}
+
+test "queued upload joins its store when finish observes a failed write while sealing" {
+    try checkUploadExit(.finish);
+}
+
+test "queued upload joins its store when flushBatch observes a failed write while sealing" {
+    try checkUploadExit(.flush);
+}
+
+test "queued upload holds a dedup reference across cancellation and rollback" {
+    const t = std.testing;
+    var store = support.MemoryStore{ .allocator = t.allocator };
+    defer store.deinit();
+    var upload = xet.Upload.init(t.allocator, store.store(), .{});
+    defer upload.deinit();
+    const opts: xet.Upload.FileOptions = .{ .max_xorb_chunks = 1 };
+    _ = try upload.addBytes(1, "keep", opts);
+    var first = (try upload.poll()).ready;
+    try first.run();
+    try upload.flushBatch();
+
+    var ref = blk: {
+        var file: xet.Upload.File = undefined;
+        try upload.beginFile(&file, 2, opts);
+        defer file.deinit();
+        try file.publisher.writePrepared(&.{
+            .{ .hash = xet.hash.data("keep"), .data = "keep" },
+            .{ .hash = xet.hash.data("drop"), .data = "drop" },
+        });
+        try t.expectEqual(2, upload.pending());
+        break :blk (try upload.poll()).ready;
+    };
+    // Rollback drops the unissued Xorb. Its bytes must be packed anew.
+    try t.expectEqual(1, upload.pending());
+    _ = try upload.addBytes(3, "drop", opts);
+    var data = (try upload.poll()).ready;
+    _ = try upload.addBytes(4, "queued", opts);
+    try upload.close();
+
+    try t.expect(data.work == .store);
+    data.cancel();
+    try t.expect(try upload.poll() == .pending);
+    try t.expectEqual(2, upload.pending());
+    try t.expectEqual(2, ref.work.reference.file_id);
+    try t.expectEqual(xet.hash.data("keep"), ref.work.reference.nodes[0].hash);
+    ref.fail(error.LateFailure);
+    try t.expectError(error.Canceled, upload.poll());
+    try t.expectError(error.Canceled, upload.flushBatch());
+    try t.expectError(error.Canceled, upload.finish());
+    try t.expectEqual(1, store.count(.xorb));
+    try t.expectEqual(1, store.count(.shard));
+}

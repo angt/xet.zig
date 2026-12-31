@@ -188,13 +188,25 @@ pub const Core = struct {
         try queue.enqueue(item, owner);
     }
 
+    fn seal(self: *Core) !void {
+        // A failed seal skips the normal drain. Keep the queue alive only
+        // when close can retry with the original Xorb still intact.
+        self.packing.seal() catch |err| {
+            if (self.state == .publishing or self.packing.writer.lost) {
+                if (self.writes) |*writes| writes.cancel(err);
+            }
+            return err;
+        };
+    }
+
     /// The caller has either drained manual operations or arranged direct
     /// delivery. Never publish metadata until all data writes have succeeded.
     pub fn publish(self: *Core, final: bool) !void {
         const sealed = self.state == .closed;
         self.state = .publishing;
-        if (!sealed) try self.packing.seal();
+        if (!sealed) try self.seal();
         if (self.writes) |*writes| writes.finish() catch |err| {
+            writes.cancel(err);
             // A closed queue can be drained again, including its first error.
             if (sealed) self.state = .closed;
             return err;
@@ -438,7 +450,7 @@ pub const Session = struct {
         if (self.failure()) |err| return err;
         if (self.core.packing.writer.count() != 0) {
             self.core.packing.writer.op_listener = self.route(true);
-            try self.core.packing.seal();
+            try self.core.seal();
         }
         self.core.state = .closed;
     }

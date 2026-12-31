@@ -101,11 +101,20 @@ pub const UploadStore = struct {
     /// Cancels outstanding work and waits for it to stop before releasing the buffers.
     /// Call `finish` first to observe write failures.
     pub fn deinit(self: *UploadStore) void {
-        self.select.cancelDiscard();
-        budgets.releaseBytes(self.budget, self.io, self.pending_bytes);
-        for (self.pool) |*task| task.releaseBuffer(self.allocator);
+        self.cancel(error.Canceled);
         self.allocator.free(self.pool);
         self.allocator.free(self.completions);
+    }
+
+    /// Stop this queue before returning its staging space to other uploads.
+    pub fn cancel(self: *UploadStore, err: anyerror) void {
+        if (self.first_error != null) return;
+        self.first_error = err;
+        self.select.cancelDiscard();
+        budgets.releaseBytes(self.budget, self.io, self.pending_bytes);
+        self.pending_bytes = 0;
+        self.in_flight = 0;
+        for (self.pool) |*task| task.releaseBuffer(self.allocator);
     }
 
     /// Returns a store that forwards to this queue
@@ -188,7 +197,10 @@ pub const UploadStore = struct {
         const n = try self.select.awaitMany(&ready, @intFromBool(wait));
         for (ready[0..n]) |done| {
             const task = done.result;
-            if (self.first_error == null) self.first_error = task.err;
+            if (task.err) |err| {
+                self.cancel(err);
+                return err;
+            }
             self.pending_bytes -= task.size;
             budgets.releaseBytes(self.budget, self.io, task.size);
             task.releaseOwned();
