@@ -337,10 +337,11 @@ An attached decoded cache still handles plans it can admit. Ordered
 writers and local repairs that may rewind keep their existing paths.
 
 For a single download, `.window` limits concurrent terms and defaults to
-eight. A whole-file plan fetch under 16 ms caps the window at eight to
-limit contention. With a slower plan and `.window = 16`, a readable
-output file can have 16 positional reads in flight using 14 MiB of
-decode buffers by default, even for Xorbs larger than 8 MiB.
+eight. The shared request budget also limits concurrency. Plan fetch
+time never changes the window. A larger window can use more staging and
+CPU even on a fast connection. With 8 MiB terms and a 16-request window,
+ordered prefetch can use 128 MiB of staging. To keep the same request
+limit with smaller buffers, lower `prefetch_bytes`.
 
 A window of one keeps requests serial. For large whole files, Xet can
 verify one group of frames while decoding the next. Set `compute.lanes`

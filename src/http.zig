@@ -105,7 +105,7 @@ pub const Client = struct {
         chunks: ?*std.ArrayList(hashing.Node) = null,
         /// Maximum concurrent reconstruction terms. One keeps requests serial.
         /// Verification can still use multiple compute lanes.
-        /// Whole-file prefetch scales down for large terms and fast plan requests.
+        /// Large terms and staging limits can reduce the active count.
         /// Zero is invalid.
         window: usize = concurrent.default_window,
 
@@ -293,8 +293,6 @@ pub const Client = struct {
                 if (try cache.borrow(out.id, opts.range)) |hit| return self.deliver(out, hit);
             }
         }
-        const io = self.http_client.io;
-        const start = if (opts.window > concurrent.default_window and opts.range == null) std.Io.Timestamp.now(io, .awake) else null;
         var read: recon.Prepared = undefined;
         var owned = try self.fetchPlan(out.id, opts.range, .download, &read);
         defer owned.deinit(self.allocator);
@@ -303,9 +301,6 @@ pub const Client = struct {
         var effective = opts;
         const extra = if (spare) |b| b.borrow(plan.terms.len, &effective) else 0;
         defer if (spare) |b| b.release(extra);
-        if (start) |t| {
-            if (t.untilNow(io, .awake).toMilliseconds() < 16) effective.window = concurrent.default_window;
-        }
         return self.restore(&read, out, effective, if (spare) |b| b.flights else null);
     }
 
@@ -4278,4 +4273,56 @@ test "shared budget rejects zero requests before touching inputs" {
     try std.testing.expectError(error.InvalidConcurrency, client.download(hashing.zero, &out, .{}));
     try std.testing.expectError(error.InvalidConcurrency, client.downloadManyConcurrent(&.{}, null));
     try std.testing.expectError(error.InvalidConcurrency, client.getPlan(hashing.zero, null));
+}
+
+test "a fast whole-file plan keeps the requested window within the request budget" {
+    const support = @import("test_support");
+    const a = std.testing.allocator;
+    const count = 16;
+    var server = try support.Loopback.init(a, std.testing.io, &.{});
+    defer server.deinit();
+    var body: std.Io.Writer.Allocating = .init(a);
+    defer body.deinit();
+    const w = &body.writer;
+    try w.writeAll("{\"terms\":[");
+    for (0..count) |i| {
+        if (i != 0) try w.writeByte(',');
+        try w.print(
+            \\{{"hash":"{x:0>64}","range":{{"start":0,"end":1}},"unpacked_length":3}}
+        , .{i + 1});
+    }
+    try w.writeAll("],\"fetch_info\":{");
+    for (0..count) |i| {
+        if (i != 0) try w.writeByte(',');
+        try w.print(
+            \\"{x:0>64}":[{{"url":"{s}/object","range":{{"start":0,"end":1}},"url_range":{{"start":0,"end":10}}}}]
+        , .{ i + 1, server.origin });
+    }
+    try w.writeAll("}}");
+
+    // Run each fetch inline. A failing sink stops the reader at the first
+    // write, so the GET count reveals the first window without a timing race.
+    var io = std.testing.io;
+    var vtable = io.vtable.*;
+    vtable.groupConcurrent = std.Io.failing.vtable.groupConcurrent;
+    vtable.now = struct {
+        fn now(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            return .zero;
+        }
+    }.now;
+    io.vtable = &vtable;
+    var replies: [count + 1]support.HttpResponse = @splat(.{ .body = "\x00\x03\x00\x00\x00\x03\x00\x00abc" });
+    replies[0] = .{ .body = body.written() };
+    server.responses = &replies;
+    try server.start();
+    var client = try Client.init(a, io, server.origin, "");
+    defer client.deinit();
+    client.recon_version.store(1, .monotonic);
+    var budget: budgets.Budget = .{ .requests = 12 };
+    client.budget = &budget;
+    var out: std.Io.Writer = .fixed(&.{});
+    try std.testing.expectError(error.WriteFailed, client.download(hashing.data("id"), &out, .{ .window = count }));
+    try std.testing.expectEqual(1 + budget.requests, server.exchanges.items.len);
+    try std.testing.expectEqual(0, budget.active);
+    try std.testing.expectEqual(0, budget.staged);
 }
