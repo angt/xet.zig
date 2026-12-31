@@ -1279,7 +1279,8 @@ pub const Publisher = struct {
         return if (wide) dst.collectMore(compute, input) else dst.collect(compute, input);
     }
 
-    fn packBatches(self: *Publisher, compute: Compute, input: []const u8) ![]const u8 {
+    // Keep both scan batches off the stack for small writes.
+    noinline fn packBatches(self: *Publisher, compute: Compute, input: []const u8) ![]const u8 {
         const io = compute.io;
         var rest = input;
         const c = &self.chunker;
