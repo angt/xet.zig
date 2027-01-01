@@ -935,7 +935,7 @@ pub fn finishBytes(file: *File, bytes: []const u8) !storage.PublishResult {
 }
 
 // Spare first chunk for readers without scratch. Never wait for another
-// upload (or a reader callback) and release it before the second read.
+// upload (or a reader callback) and release it before growing the buffer.
 const FirstRead = struct {
     var mutex: std.atomic.Mutex = .unlocked;
     // Keep the input offset from page-aligned output during batching.
@@ -954,14 +954,27 @@ fn finishReader(file: *File, source: anytype, prefix: []const u8) !storage.Publi
     else
         @min(constants.max_chunk_size, try source.getSize() - source.logicalPos());
     var size: usize = min;
+    var extra: [1]u8 = undefined;
+    var carry: usize = 0;
     while (true) {
         const borrow = size == min and file.scratch.len < min and
             file.session.read_buffer.len == 0 and FirstRead.mutex.tryLock();
         defer if (borrow) FirstRead.mutex.unlock();
         const buffer: []u8 = if (borrow) FirstRead.buffer else try readBuffer(file, min, size);
-        const part = if (stream) buffer[0..try source.readSliceShort(buffer)] else try readFile(source, buffer);
+        const part = if (stream) blk: {
+            if (carry != 0) buffer[0] = extra[0];
+            const n = carry + try source.readSliceShort(buffer[carry..]);
+            carry = 0;
+            break :blk buffer[0..n];
+        } else try readFile(source, buffer);
         if (part.len < buffer.len or (!stream and source.logicalPos() == try source.getSize()))
             return finishBytes(file, part);
+        // Check for EOF before growing the session buffer. Any byte read
+        // belongs at the start of the next block.
+        if (stream and file.scratch.len < min and buffer.len < constants.target_xorb_size and source.bufferedLen() == 0) {
+            carry = try source.readSliceShort(&extra);
+            if (carry == 0) return finishBytes(file, part);
+        }
         try file.write(part);
         size = constants.target_xorb_size;
     }
@@ -1271,6 +1284,77 @@ test "a canceled indexed read takes precedence over other read errors" {
     defer file.deinit();
     const nodes: [8]hashing.Node = @splat(.{ .hash = hashing.zero, .size = 128 << 10 });
     try std.testing.expectError(error.Canceled, file.writeIndexed(io, std.Io.File.stdin(), 0, &nodes));
+}
+
+test "reader boundary does not require an Xorb buffer to detect EOF" {
+    const t = std.testing;
+    const bytes = try t.allocator.alloc(u8, constants.max_chunk_size);
+    defer t.allocator.free(bytes);
+    var random = std.Random.DefaultPrng.init(91);
+    random.random().bytes(bytes);
+    const space = try t.allocator.alloc(u8, 2 << 20);
+    defer t.allocator.free(space);
+    for ([_]bool{ false, true }) |busy| {
+        if (busy) try t.expect(FirstRead.mutex.tryLock());
+        defer if (busy) FirstRead.mutex.unlock();
+        var fixed = std.heap.FixedBufferAllocator.init(space);
+        var dst = @import("test_support").MemoryStore{ .allocator = t.allocator };
+        defer dst.deinit();
+        var session = Session.init(fixed.allocator(), dst.store(), .{});
+        defer session.deinit();
+        var src = std.Io.Reader.fixed(bytes);
+        var reader = src.limited(.unlimited, &.{});
+        const result = try session.addReader(0, &reader.interface, .{});
+        try t.expectEqual(bytes.len, result.size);
+        const retained: usize = if (busy) constants.max_chunk_size else 0;
+        try t.expectEqual(retained, session.core.read_buffer.len);
+        try session.close();
+        while (session.next()) |op| {
+            var pending = op;
+            try pending.run();
+        }
+        try session.finish();
+        try t.expectEqual(1, dst.count(.xorb));
+        try t.expectEqual(1, dst.count(.shard));
+    }
+}
+
+test "reader boundary preserves short reads and rolls back a failed read" {
+    const t = std.testing;
+    const Reader = struct {
+        interface: std.Io.Reader = .{ .vtable = &.{ .stream = stream }, .buffer = &.{}, .seek = 0, .end = 0 },
+        rest: []const u8,
+        fail: bool = false,
+
+        fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const self: *@This() = @fieldParentPtr("interface", r);
+            if (self.rest.len == 0) return if (self.fail) error.ReadFailed else error.EndOfStream;
+            const n = try w.write(self.rest[0..limit.minInt(@min(997, self.rest.len))]);
+            self.rest = self.rest[n..];
+            return n;
+        }
+    };
+    const n = constants.max_chunk_size;
+    const bytes = try t.allocator.alloc(u8, 2 * n + 3);
+    defer t.allocator.free(bytes);
+    var random = std.Random.DefaultPrng.init(17);
+    random.random().bytes(bytes);
+    for ([_]usize{ n - 1, n, n + 1, bytes.len }) |len| {
+        var retry = Session.init(t.allocator, storage.noStore(), .{});
+        defer retry.deinit();
+        var bad = Reader{ .rest = bytes[0..len], .fail = true };
+        try t.expectError(error.ReadFailed, retry.addReader(0, &bad.interface, .{}));
+        try t.expectEqual(0, retry.core.packing.writer.count());
+        if (len <= n) try t.expectEqual(0, retry.core.read_buffer.len);
+        const expected = try retry.addBytes(0, bytes[0..len], .{});
+
+        var session = Session.init(t.allocator, storage.noStore(), .{});
+        defer session.deinit();
+        var good = Reader{ .rest = bytes[0..len] };
+        const result = try session.addReader(0, &good.interface, .{});
+        try t.expectEqual(len, result.size);
+        try t.expectEqual(expected.file_hash, result.file_hash);
+    }
 }
 
 test "reader scratch is released on error and busy readers reuse session storage" {
