@@ -935,7 +935,7 @@ pub fn finishBytes(file: *File, bytes: []const u8) !storage.PublishResult {
 }
 
 // Spare first chunk for readers without scratch. Never wait for another
-// upload (or a reader callback) and release it before growing the buffer.
+// upload or a reader callback. Contending readers use session storage.
 const FirstRead = struct {
     var mutex: std.atomic.Mutex = .unlocked;
     // Keep the input offset from page-aligned output during batching.
@@ -953,10 +953,11 @@ fn finishReader(file: *File, source: anytype, prefix: []const u8) !storage.Publi
         constants.max_chunk_size
     else
         @min(constants.max_chunk_size, try source.getSize() - source.logicalPos());
-    var size: usize = min;
+    var first = true;
     var extra: [1]u8 = undefined;
     var carry: usize = 0;
-    while (true) {
+    while (true) : (first = false) {
+        const size: usize = if (stream or first) min else constants.target_xorb_size;
         const borrow = size == min and file.scratch.len < min and
             file.session.read_buffer.len == 0 and FirstRead.mutex.tryLock();
         defer if (borrow) FirstRead.mutex.unlock();
@@ -971,12 +972,20 @@ fn finishReader(file: *File, source: anytype, prefix: []const u8) !storage.Publi
             return finishBytes(file, part);
         // Check for EOF before growing the session buffer. Any byte read
         // belongs at the start of the next block.
-        if (stream and file.scratch.len < min and buffer.len < constants.target_xorb_size and source.bufferedLen() == 0) {
+        const grow = stream and first and file.scratch.len < min and buffer.len < constants.target_xorb_size;
+        if (grow and source.bufferedLen() == 0) {
             carry = try source.readSliceShort(&extra);
             if (carry == 0) return finishBytes(file, part);
         }
         try file.write(part);
-        size = constants.target_xorb_size;
+        if (grow) {
+            // Large reads enable parallel packing. Keep the smaller buffer
+            // if the session can't afford a full Xorb.
+            const session = file.session;
+            const large = session.allocator.alloc(u8, constants.target_xorb_size) catch continue;
+            session.allocator.free(session.read_buffer);
+            session.read_buffer = large;
+        }
     }
 }
 
@@ -1286,36 +1295,42 @@ test "a canceled indexed read takes precedence over other read errors" {
     try std.testing.expectError(error.Canceled, file.writeIndexed(io, std.Io.File.stdin(), 0, &nodes));
 }
 
-test "reader boundary does not require an Xorb buffer to detect EOF" {
+test "reader boundary and continued reads fit a small upload allocator" {
     const t = std.testing;
-    const bytes = try t.allocator.alloc(u8, constants.max_chunk_size);
+    const n = constants.max_chunk_size;
+    const bytes = try t.allocator.alloc(u8, 2 * n + 1);
     defer t.allocator.free(bytes);
     var random = std.Random.DefaultPrng.init(91);
     random.random().bytes(bytes);
     const space = try t.allocator.alloc(u8, 2 << 20);
     defer t.allocator.free(space);
-    for ([_]bool{ false, true }) |busy| {
-        if (busy) try t.expect(FirstRead.mutex.tryLock());
-        defer if (busy) FirstRead.mutex.unlock();
-        var fixed = std.heap.FixedBufferAllocator.init(space);
-        var dst = @import("test_support").MemoryStore{ .allocator = t.allocator };
-        defer dst.deinit();
-        var session = Session.init(fixed.allocator(), dst.store(), .{});
-        defer session.deinit();
-        var src = std.Io.Reader.fixed(bytes);
-        var reader = src.limited(.unlimited, &.{});
-        const result = try session.addReader(0, &reader.interface, .{});
-        try t.expectEqual(bytes.len, result.size);
-        const retained: usize = if (busy) constants.max_chunk_size else 0;
-        try t.expectEqual(retained, session.core.read_buffer.len);
-        try session.close();
-        while (session.next()) |op| {
-            var pending = op;
-            try pending.run();
+    for ([_]usize{ n, n + 1, bytes.len }) |len| {
+        var reference = Session.init(t.allocator, storage.noStore(), .{});
+        defer reference.deinit();
+        const expected = try reference.addBytes(0, bytes[0..len], .{});
+        for ([_]bool{ false, true }) |busy| {
+            if (busy) try t.expect(FirstRead.mutex.tryLock());
+            defer if (busy) FirstRead.mutex.unlock();
+            var fixed = std.heap.FixedBufferAllocator.init(space);
+            var dst = @import("test_support").MemoryStore{ .allocator = t.allocator };
+            defer dst.deinit();
+            var session = Session.init(fixed.allocator(), dst.store(), .{});
+            defer session.deinit();
+            var src = std.Io.Reader.fixed(bytes[0..len]);
+            var reader = src.limited(.unlimited, &.{});
+            const result = try session.addReader(0, &reader.interface, .{});
+            try t.expectEqual(len, result.size);
+            try t.expectEqual(expected.file_hash, result.file_hash);
+            try t.expectEqual(if (busy) @as(usize, n) else 0, session.core.read_buffer.len);
+            try session.close();
+            while (session.next()) |op| {
+                var pending = op;
+                try pending.run();
+            }
+            try session.finish();
+            try t.expectEqual(1, dst.count(.xorb));
+            try t.expectEqual(1, dst.count(.shard));
         }
-        try session.finish();
-        try t.expectEqual(1, dst.count(.xorb));
-        try t.expectEqual(1, dst.count(.shard));
     }
 }
 
