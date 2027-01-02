@@ -66,7 +66,7 @@ fn transfer(c: Client, io: Io, t: *measure.Trial) !void {
     var out = file.writer(io, &buf);
     const start = faults();
     t.start();
-    const n = try client.download(c.id, &out, .{ .window = c.jobs });
+    const n = try client.download(c.id, &out.interface, .{ .window = c.jobs });
     try out.interface.flush();
     t.stop();
     t.result.minor_faults = faults() -| start;
@@ -87,7 +87,7 @@ fn upload(c: Client, io: Io, client: *xet.Client, stats: *xet.Stats, t: *measure
     var reader = file.reader(io, &buf);
     const start = faults();
     t.start();
-    const result = try client.upload(&reader.interface, .{
+    const result = try client.upload(.{ .reader = &reader.interface }, .{
         .limits = .{ .max_requests = 1 },
         .pack = .{ .max_xorb_chunks = 16, .sha256 = false, .compression = .none },
         .probes = .none,
@@ -110,7 +110,7 @@ fn batch(io: Io, client: *xet.Client, stats: *xet.Stats, t: *measure.Trial, cach
     defer heap.free(storage);
     @memset(storage, 0);
     var writers: [Batch.count]Io.Writer = undefined;
-    var outputs: [Batch.count]xet.Client.Output = undefined;
+    var outputs: [Batch.count]xet.Download.Output = undefined;
     var views: [Batch.count]?xet.Cache.View = @splat(null);
     var cache: ?xet.Cache = null;
     defer if (cache) |*v| v.deinit();

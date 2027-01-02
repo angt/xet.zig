@@ -1,4 +1,5 @@
-//! Optional transfer counters. No I/O, allocation or callbacks.
+//! Track logical file progress and payload traffic separately. Reading a
+//! snapshot requires no allocation and invokes no application callbacks.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -15,6 +16,8 @@ pub const Stats = struct {
     received: Counter = .init(0),
     active_requests: Counter = .init(0),
 
+    /// Individual counters can advance during a snapshot. Sample again after joining
+    /// all producers for final totals.
     pub const Snapshot = struct {
         /// File bytes packed or restored. Unfinished files can roll back.
         logical: u64,

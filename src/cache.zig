@@ -1,5 +1,5 @@
-//! Decoded Xorb ranges for one authorization scope. Only whole-file verification
-//! publishes entries that callers can look up directly by file ID.
+//! Pin decoded Xorb runs for active readers. Only a verified file can be
+//! looked up directly by ID. Scope entries to one store and permission set.
 
 const std = @import("std");
 const Compute = @import("compute.zig");

@@ -1,4 +1,5 @@
-//! Bounded CPU work on independent chunks. The caller participates.
+//! Distribute independent compute work over a bounded number of lanes.
+
 const std = @import("std");
 const Compute = @import("compute.zig");
 

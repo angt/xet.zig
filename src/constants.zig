@@ -1,3 +1,5 @@
+//! Format limits, packing defaults and constants shared across the codec.
+
 /// Minimum size for an interior canonical chunk. The final chunk can be shorter.
 pub const min_chunk_size = 8 * 1024;
 /// Largest canonical chunk size in bytes

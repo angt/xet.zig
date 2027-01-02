@@ -1,5 +1,5 @@
-//! Shared execution limits. A request can wait for capacity. Read-ahead and
-//! speculative work only borrow spare capacity, so they cannot block progress.
+//! Share request slots and staging capacity across clients on one I/O runtime.
+//! Required requests can wait. Speculation uses available capacity only.
 
 const std = @import("std");
 const Compute = @import("compute.zig");

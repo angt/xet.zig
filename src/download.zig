@@ -1,5 +1,6 @@
-//! Shared range reads for one immutable, caller-authorized namespace.
-//! The session coordinates active requests. Retention belongs to the source.
+//! Read exact intervals from an immutable namespace. A Download shares
+//! active reads and bounds their combined size. The source owns retention.
+//! Use File for chunk-level reconstruction and Fill to follow one producer.
 
 const std = @import("std");
 const Io = std.Io;
@@ -75,8 +76,10 @@ pub const Source = struct {
     context: *anyopaque,
     read_fn: *const fn (*anyopaque, hashing.Hash, ByteRange, *Io.Writer) anyerror!void,
 
-    /// Writes one inclusive interval. The caller owns and flushes the writer.
+    /// Validate the interval before dispatch. The source must enforce the byte
+    /// count. The caller owns the writer and flushes it after success.
     pub fn read(self: Source, id: hashing.Hash, range: ByteRange, writer: *Io.Writer) !void {
+        _ = try @import("stream.zig").rangeLength(range);
         return self.read_fn(self.context, id, range, writer);
     }
 
@@ -94,7 +97,8 @@ pub const Source = struct {
     }
 };
 
-/// Reads `dest.len` bytes from `start`. Batched reads skip empty destinations.
+/// Fill dest from start. File intervals may overlap. Keep output storage disjoint
+/// and valid through completion. Automatic batches ignore empty destinations.
 pub const Range = struct {
     id: hashing.Hash,
     start: u64,
@@ -139,8 +143,8 @@ pub fn deinit(self: *Download) void {
     self.* = undefined;
 }
 
-/// Fills exactly `dest.len` bytes. Clamp at EOF and use disjoint destinations for
-/// concurrent calls. An error may leave partial data.
+/// Fill dest exactly. Clip to the known file size before calling for pread semantics.
+/// An empty destination succeeds without issuing a read.
 pub fn read(self: *Download, id: hashing.Hash, start: u64, dest: []u8) anyerror!void {
     const ranges = [_]Range{.{ .id = id, .start = start, .dest = dest }};
     var req = try Request.init(&ranges);
@@ -260,6 +264,7 @@ pub const Operation = struct {
         self.fail(error.Canceled);
     }
 
+    /// Cancels an unconsumed operation. Do not call after run, complete or fail.
     pub const deinit = Operation.cancel;
 
     fn release(self: *Operation, failure: ?anyerror) void {
@@ -363,6 +368,7 @@ pub fn next(self: *Download, req: *Request) !?Operation {
     return self.schedule(req, .blocking);
 }
 
+/// Dispatch ready work once. Retry pending after progress. Done releases the request.
 pub const Poll = union(enum) { ready: Operation, pending, done };
 
 /// Issue work without waiting or starting tasks. Keep the request at a stable

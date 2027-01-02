@@ -1,4 +1,6 @@
-//! HTTP transport for Xet object storage, reconstruction and deduplication.
+//! HTTP adapter for CAS publication, reconstruction and remote deduplication.
+//! Obtain the endpoint and token from the application. Keep each shared client
+//! in one authorization scope and configure its resources before the first call.
 
 const constants = @import("constants.zig");
 const std = @import("std");
@@ -18,6 +20,8 @@ const concurrent = @import("concurrent.zig");
 const dedup = @import("dedup.zig");
 const uploading = @import("upload.zig");
 const Download = @import("download.zig");
+const Output = Download.Output;
+const Producer = @import("fill.zig").Producer;
 const Cache = @import("cache.zig");
 const Pack = @import("pack.zig");
 const verify = @import("verify.zig");
@@ -43,6 +47,7 @@ pub const Error = error{
 /// Keep it at a stable address while any session, store, opener or source refers to
 /// it.
 pub const Client = struct {
+    /// HTTP request helper shared with applications that also access a Hub.
     pub const Transport = @import("transport.zig");
     /// One producer can pack several files and share deduplication metadata.
     pub const UploadSession = module.UploadSession;
@@ -58,6 +63,7 @@ pub const Client = struct {
         /// Multiply the adaptive interval after each miss. Zero or one keeps it constant.
         backoff: u16 = 16,
 
+        /// Disable remote first-chunk and sampled lookups. Local reuse stays enabled.
         pub const none: Probes = .{ .first = .never, .sample = false };
 
         fn canPrefetch(p: Probes) bool {
@@ -85,12 +91,11 @@ pub const Client = struct {
         queue_threshold: u32 = 4 << 20,
         probes: Probes = .{},
     };
-    /// A shared range scheduler bound to this client.
-    pub const DownloadSession = Download;
-    /// Whole-file downloads check the file ID. Partial reads use inclusive byte
-    /// offsets.
+    /// A whole-file transfer verifies the requested ID. A byte range can end at EOF
+    /// and carries no independent whole-file guarantee.
     pub const DownloadOptions = struct {
-        /// Bytes to read, including both endpoints. Null requests the complete file.
+        /// Inclusive offsets. An inverted interval or a length above u64 fails with
+        /// error.InvalidRange before any request. Null selects the whole file.
         range: ?stream.ByteRange = null,
         /// Reuse matching ranges for a complete file with canonical boundaries.
         base: ?Download.Base = null,
@@ -117,6 +122,7 @@ pub const Client = struct {
             if (opts.base != null and (opts.range != null or opts.strategy != null)) return error.InvalidOptions;
             if (client.requestLimit(opts.window) == 0) return error.InvalidConcurrency;
             if (opts.chunks != null and opts.range != null) return error.InvalidOptions;
+            if (opts.range) |r| _ = try stream.rangeLength(r);
         }
     };
 
@@ -162,15 +168,8 @@ pub const Client = struct {
         access_token: []const u8,
     ) !Client {
         const trimmed = std.mem.trimEnd(u8, endpoint, "/");
-        const has_version = std.mem.endsWith(
-            u8,
-            trimmed,
-            "/v1",
-        ) or std.mem.endsWith(u8, trimmed, "/v2");
-        const owned_endpoint = if (has_version)
-            try allocator.dupe(u8, trimmed[0 .. trimmed.len - 3])
-        else
-            try allocator.dupe(u8, trimmed);
+        const origin = std.mem.cutSuffix(u8, trimmed, "/v1") orelse std.mem.cutSuffix(u8, trimmed, "/v2") orelse trimmed;
+        const owned_endpoint = try allocator.dupe(u8, origin);
         errdefer allocator.free(owned_endpoint);
         return .{
             .allocator = allocator,
@@ -249,36 +248,45 @@ pub const Client = struct {
         };
     }
 
-    /// Reads to EOF and publishes the file's Xorbs and shard before returning.
+    /// Consume input in order and publish all required objects before returning.
+    /// The reader stays open. Use uploadSession to pack multiple files together.
     pub fn upload(
         self: *Client,
-        reader: *std.Io.Reader,
+        input: uploading.Session.Input,
         opts: UploadOptions,
     ) !storage.PublishResult {
         var session = try self.uploadSession(self.allocator, opts);
         defer session.deinit();
         session.retain_results = false;
-        const result = try session.addReader(reader);
+        const result = try session.add(input);
         try session.finish();
         return result;
     }
 
-    /// Downloads to a *std.Io.Writer or *std.Io.File.Writer and returns the byte count.
-    /// A readable, seekable file writer or its interface supports positional
-    /// writes. Split chunks are verified from the output. Only complete files are
-    /// verified. Flush after success and discard partial output on error.
-    pub fn download(
-        self: *Client,
-        id: hashing.Hash,
-        out: anytype,
-        opts: DownloadOptions,
-    ) !u64 {
-        const sink = switch (@TypeOf(out)) {
-            *std.Io.Writer => out,
-            *std.Io.File.Writer => &out.interface,
-            else => @compileError("expected *std.Io.Writer or *std.Io.File.Writer"),
-        };
-        return self.downloadInto(&.{ .id = id, .writer = sink }, opts, null);
+    /// Return the number of bytes delivered. Flush on success. A failure can leave
+    /// partial bytes, including when the final file ID fails verification. Pass the
+    /// original file writer interface to enable eligible positional writes.
+    pub fn download(self: *Client, id: hashing.Hash, writer: *std.Io.Writer, opts: DownloadOptions) !u64 {
+        return self.downloadInto(&.{ .id = id, .writer = writer }, opts, null);
+    }
+
+    /// Run once on a task independent of readers. Flush the file and wake readers
+    /// on completion. Bytes returned before success are provisional.
+    pub fn fill(self: *Client, id: hashing.Hash, f: *Download.Fill, buffer: []u8, opts: DownloadOptions) !u64 {
+        // A retry can replace speculative bytes. Only publish them after verification.
+        var out = Producer.init(f, buffer, opts.base == null and self.files == null);
+        const result = self.fillFile(id, &out.writer, opts);
+        out.finish(result);
+        return result;
+    }
+
+    fn fillFile(self: *Client, id: hashing.Hash, w: *std.Io.File.Writer, opts: DownloadOptions) !u64 {
+        if (opts.range != null) return error.InvalidOptions;
+        const saved = if (opts.chunks) |list| list.items.len else 0;
+        errdefer if (opts.chunks) |list| list.shrinkRetainingCapacity(saved);
+        const n = self.download(id, &w.interface, opts) catch |err| return w.err orelse err;
+        try w.flush();
+        return n;
     }
 
     fn downloadInto(
@@ -353,7 +361,7 @@ pub const Client = struct {
         if (self.files) |local| for (terms, 0..) |term, i| {
             if (term.range.start != 0 or (offsets != null and offsets.?[i] != null)) continue;
             // A whole Xorb and the file containing those chunks have the same Merkle root.
-            const id = hashing.keyed(hashing.zero, &term.hash);
+            const id = hashing.fileFromRoot(term.hash);
             const file = try local.find_fn(local.context, id, term.unpacked_length) orelse continue;
             if (files.len == 0) {
                 files = try a.alloc(?std.Io.File, terms.len);
@@ -391,9 +399,6 @@ pub const Client = struct {
         return hit;
     }
 
-    /// A byte offset and a caller-owned destination for one file.
-    pub const ReadRange = Download.Range;
-
     /// Shares in-flight reads between callers using this client's credentials.
     /// Keep the client alive at the same address until the session is released.
     pub fn downloadSession(self: *Client, allocator: std.mem.Allocator, opts: Download.Options) !Download {
@@ -419,13 +424,9 @@ pub const Client = struct {
     /// the same file share a request. Empty destinations are skipped. Pass a positive
     /// concurrency limit and a thread-safe allocator for parallel reads. Output may be
     /// partial on error.
-    pub fn readRanges(self: *Client, ranges: []const ReadRange, concurrency: usize) !void {
+    pub fn readRanges(self: *Client, ranges: []const Download.Range, concurrency: usize) !void {
         return self.source().readRanges(self.allocator, self.http_client.io, ranges, self.requestLimit(concurrency));
     }
-
-    /// One whole-file download. A readable, seekable file writer's interface
-    /// allows positional writes. The caller owns the writer and optional chunk list.
-    pub const Output = Download.Output;
 
     fn fileOptions(out: Output) DownloadOptions {
         return .{ .base = out.base, .reuse_buffer = out.reuse_buffer, .strategy = out.strategy, .chunks = out.chunks };
@@ -525,26 +526,26 @@ pub const Client = struct {
                 unique[groups.len + custom] = outputs[i];
                 continue;
             }
-            const g = &groups[ids.get(outputs[i].id).?];
+            const index = ids.get(outputs[i].id).?;
+            const g = &groups[index];
+            const out = &unique[index];
             links[i].next = g.head;
+            if (g.head == outputs.len) {
+                out.* = outputs[i];
+            } else {
+                out.writer = &g.writer;
+                out.view = null;
+                out.size = outputs[i].size;
+                out.base = outputs[i].base orelse out.base;
+                out.chunks = outputs[i].chunks orelse out.chunks;
+                if (outputs[i].reuse_buffer.len > out.reuse_buffer.len) out.reuse_buffer = outputs[i].reuse_buffer;
+            }
             g.head = i;
-            if (outputs[i].base) |base| g.base = base;
-            if (outputs[i].chunks) |list| g.manifest = list;
-            if (outputs[i].reuse_buffer.len > g.reuse_buffer.len) g.reuse_buffer = outputs[i].reuse_buffer;
-        }
-        for (groups, unique[0..groups.len]) |*g, *out| {
-            out.* = outputs[g.head];
-            if (links[g.head].next == outputs.len) continue;
-            out.view = null;
-            out.writer = &g.writer;
-            out.base = g.base;
-            out.reuse_buffer = g.reuse_buffer;
-            out.chunks = g.manifest;
-            if (g.manifest) |list| g.start = list.items.len;
+            if (out.chunks) |list| g.start = list.items.len;
         }
         ids.clearAndFree(self.allocator);
         try self.downloadUnique(unique, max_requests);
-        for (groups) |*g| try g.finish(self);
+        for (groups, unique[0..groups.len]) |*g, out| try g.finish(self, out.chunks);
     }
 
     fn downloadUnique(self: *Client, outputs: []const Output, max_requests: usize) !void {
@@ -720,7 +721,7 @@ pub const Client = struct {
         var headers: [1]std.http.Header = undefined;
         var range_buffer: [80]u8 = undefined;
         if (range) |byte_range| {
-            if (byte_range.start > byte_range.end) return error.InvalidResponse;
+            _ = try rangeLength(byte_range);
             const value = try std.fmt.bufPrint(
                 &range_buffer,
                 "bytes={d}-{d}",
@@ -805,14 +806,14 @@ pub const Client = struct {
         return readResponse(self.allocator, &res, if (binary) 64 * 1024 else 32 * 1024 * 1024);
     }
 
-    /// Fetches an owned plan. Use `owned.plan` until `owned.deinit(client.allocator)`.
-    /// A whole-file plan stores the expected ID for verification during decoding.
-    /// Fetching metadata alone does not verify the file.
+    /// Fetch metadata without reading the file. Release with owned.deinit(client.allocator).
+    /// A complete plan carries the requested ID for verification during reconstruction.
     pub fn getPlan(
         self: *Client,
         file_hash: hashing.Hash,
         range: ?recon.ByteRange,
     ) !recon.OwnedPlan {
+        if (range) |r| _ = try stream.rangeLength(r);
         return self.fetchPlan(file_hash, range, .download, null);
     }
 
@@ -919,7 +920,6 @@ pub const Client = struct {
     }
 };
 
-// File.Writer.drain recovers the same parent from the interface.
 // Speculative bytes must fit in the writer's buffer or be safe to overwrite.
 const Checkpoint = union(enum) {
     buffered: usize,
@@ -966,13 +966,10 @@ const Checkpoint = union(enum) {
 const Fan = struct {
     const Link = struct { next: usize, mark: Checkpoint };
 
-    outs: []const Client.Output,
+    outs: []const Output,
     links: []Link,
     head: usize,
     size: u64 = 0,
-    base: ?Download.Base = null,
-    manifest: ?*std.ArrayList(hashing.Node) = null,
-    reuse_buffer: []u8 = &.{},
     start: usize = 0,
     writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
@@ -990,11 +987,11 @@ const Fan = struct {
         return n;
     }
 
-    fn finish(self: *const @This(), client: *Client) !void {
-        if (self.manifest == null and client.stats == null) return;
+    fn finish(self: *const @This(), client: *Client, manifest: ?*std.ArrayList(hashing.Node)) !void {
+        if (manifest == null and client.stats == null) return;
         var i = self.head;
         while (i < self.outs.len) : (i = self.links[i].next) {
-            if (self.manifest) |list| {
+            if (manifest) |list| {
                 if (self.outs[i].chunks) |other| {
                     if (other != list) try other.appendSlice(client.allocator, list.items[self.start..]);
                 }
@@ -1013,13 +1010,13 @@ pub const DownloadBatch = struct {
     client: *Client,
 
     /// One worker may reorder independent outputs to share a covering Xorb range.
-    pub fn downloadMany(self: DownloadBatch, outputs: []const Client.Output) !void {
+    pub fn downloadMany(self: DownloadBatch, outputs: []const Output) !void {
         std.debug.assert(outputs.len > 0 and outputs.len <= limit);
         var spare: Budget = .{};
         return runBatches(self.client, outputs, &spare);
     }
 
-    fn runBatches(client: *Client, outputs: []const Client.Output, spare: *Budget) !void {
+    fn runBatches(client: *Client, outputs: []const Output, spare: *Budget) !void {
         var remaining = outputs;
         while (remaining.len != 0) {
             const count = nextBatchSize(remaining, null);
@@ -1064,11 +1061,11 @@ pub const DownloadBatch = struct {
         }
     };
 
-    fn downloadOne(client: *Client, out: Client.Output, spare: *Budget) !void {
+    fn downloadOne(client: *Client, out: Output, spare: *Budget) !void {
         _ = try client.downloadInto(&out, Client.fileOptions(out), spare);
     }
 
-    fn worker(client: *Client, outputs: []const Client.Output, next: *Counter, spare: *Budget, width: usize) !void {
+    fn worker(client: *Client, outputs: []const Output, next: *Counter, spare: *Budget, width: usize) !void {
         defer spare.release(1);
         var i = next.load(.monotonic);
         while (i < outputs.len) {
@@ -1082,7 +1079,7 @@ pub const DownloadBatch = struct {
         }
     }
 
-    fn nextBatchSize(outputs: []const Client.Output, width: ?usize) usize {
+    fn nextBatchSize(outputs: []const Output, width: ?usize) usize {
         const batch = outputs[0..@min(outputs.len, width orelse limit)];
         // Keep small neighbors together without serializing large transfers.
         var bytes: u64 = 0;
@@ -1102,7 +1099,7 @@ pub const DownloadBatch = struct {
     }
 
     const File = struct {
-        out: *const Client.Output,
+        out: *const Output,
         terms: []const recon.Term,
         locations: []const recon.Location,
         loc: ?*const recon.Location,
@@ -1112,7 +1109,7 @@ pub const DownloadBatch = struct {
             return .{ .terms = f.terms, .locations = f.locations, .file_hash = f.out.id };
         }
 
-        fn download(f: *const File, client: *Client, out: *const Client.Output, opts: Client.DownloadOptions, flights: ?*concurrent.Flights) !u64 {
+        fn download(f: *const File, client: *Client, out: *const Output, opts: Client.DownloadOptions, flights: ?*concurrent.Flights) !u64 {
             var read = recon.Prepared{ .plan = f.plan(), .locator = .init(client.allocator, f.locations), .length = f.length };
             defer read.deinit();
             return client.restore(&read, out, opts, flights);
@@ -1175,7 +1172,7 @@ pub const DownloadBatch = struct {
         return .{ .ok = bytes };
     }
 
-    fn writeCached(client: *Client, outputs: []const Client.Output, mode: enum { prefix, suffix, views }) !usize {
+    fn writeCached(client: *Client, outputs: []const Output, mode: enum { prefix, suffix, views }) !usize {
         const reverse = mode == .suffix;
         const cache = client.cache.?;
         var ids: [limit]hashing.Hash = undefined;
@@ -1207,7 +1204,7 @@ pub const DownloadBatch = struct {
         return views.len;
     }
 
-    fn run(client: *Client, batch: []const Client.Output, spare: *Budget) anyerror!void {
+    fn run(client: *Client, batch: []const Output, spare: *Budget) anyerror!void {
         var outputs = batch;
         if (batch.len > 1) {
             if (client.cache != null) {
@@ -1483,7 +1480,7 @@ pub const DownloadBatch = struct {
         response: *std.Io.Reader,
         term: recon.Term,
         base: u32,
-        output: Client.Output,
+        output: Output,
     ) !void {
         if (client.cache) |cache| {
             var borrowed = cache.borrowOpened(output.id, term, base, decoder, output.chunks) catch |err|
@@ -1687,8 +1684,8 @@ pub const UploadSession = struct {
         }
     }
 
-    /// Initializes `file` in place. Only one file can be active. Call `file.deinit()`
-    /// even if writing or finishing fails.
+    /// Initialize the only active file in place. Finish it to record the result
+    /// and call file.deinit on every path before starting another file.
     pub fn beginFile(self: *UploadSession, file: *UploadFile) !void {
         return self.begin(file, null);
     }
@@ -1733,23 +1730,13 @@ pub const UploadSession = struct {
         return self.global.first_query or self.core.generation % stride == 0;
     }
 
-    /// Adds a complete in-memory file without staging it in a reader.
-    pub fn addBytes(self: *UploadSession, input: []const u8) !storage.PublishResult {
+    /// Pack prepared chunks, raw bytes and a reader in that order.
+    pub fn add(self: *UploadSession, input: uploading.Session.Input) !storage.PublishResult {
+        const size = if (input.reader != null) null else input.bytes.len +| self.probes.extent(input.chunks);
         var file: UploadFile = undefined;
-        try self.begin(&file, input.len);
+        try self.begin(&file, size);
         defer file.deinit();
-        return uploading.finishBytes(&file, input);
-    }
-
-    /// Adds one complete file chunked by the caller, preserving session packing and deduplication.
-    /// Each hash must match its bytes. The chunks must follow the configured file boundaries.
-    /// The caller may release the slices on return. An empty slice adds an empty file.
-    pub fn addChunks(self: *UploadSession, chunks: []const chunker.Chunk) !storage.PublishResult {
-        var file: UploadFile = undefined;
-        try self.begin(&file, self.probes.extent(chunks));
-        defer file.deinit();
-        try file.publisher.writePrepared(chunks);
-        return file.finish();
+        return uploading.finishInput(&file, input);
     }
 
     /// Try streaming a stable replacement before scanning. Scratch is borrowed
@@ -1794,10 +1781,56 @@ pub const UploadSession = struct {
         return try uploading.finishFile(&file, &reader, chunks.input, missing and self.dedup_source == null);
     }
 
+    /// Canonical scan and an optional lookup hint borrowed for one addPrepared call.
+    pub const Prepared = struct {
+        /// Keep the descriptors and their original input bytes alive and unchanged.
+        prefix: *const Scan.Prefix,
+        /// Optional first chunk of a later file. Applies to this call only.
+        fallback: ?hashing.Hash = null,
+    };
+
+    /// Borrow the prefix until return. Pass null for a complete in-memory
+    /// file, or resume at prefix.len and stop at the exact total file size.
+    /// Extending a finalized scan reopens a chunk cut only by EOF.
+    /// Scan.prefix is canonical. A custom strategy must see the original bytes.
+    pub fn addPrepared(self: *UploadSession, input: Prepared, suffix: ?struct {
+        file: std.Io.File,
+        size: u64,
+    }) !storage.PublishResult {
+        const previous = self.fallback_chunk;
+        self.fallback_chunk = input.fallback orelse previous;
+        defer self.fallback_chunk = previous;
+        var p = input.prefix.*;
+        if (suffix) |rest| {
+            if (p.len > rest.size) return error.UnexpectedEndOfFile;
+            // An earlier EOF can have ended the last chunk before a real cut.
+            if (p.len < rest.size and p.tail.len == 0 and p.chunks.len != 0) {
+                const last = p.chunks[p.chunks.len - 1].data;
+                if (last.len < constants.max_chunk_size and !chunker.isCompleteChunk(last)) {
+                    p.chunks.len -= 1;
+                    p.tail = last;
+                }
+            }
+        }
+        var file: UploadFile = undefined;
+        try self.begin(&file, if (suffix == null) p.len else null);
+        defer file.deinit();
+        if (self.opts.strategy != null) {
+            for (p.chunks) |chunk| try file.write(chunk.data);
+        } else if (p.chunks.len != 0) try file.publisher.writePrepared(p.chunks);
+
+        const rest = suffix orelse return uploading.finishInput(&file, .{ .bytes = p.tail });
+        var reader = std.Io.File.Reader.initSize(rest.file, self.client.http_client.io, &.{}, rest.size);
+        try reader.seekTo(p.len);
+        return uploading.finishReader(&file, &reader, p.tail);
+    }
+
+    /// Select the file extent and any reusable scan. Keep the source stable
+    /// from the scan through the end of addFile.
     pub const AddFileOptions = struct {
         /// Extent to read with .none. Defaults to the current file size.
         size: ?u64 = null,
-        /// Borrow a scan with matching chunk boundaries until this call returns.
+        /// Borrow a scan until return. Keep it separate from scratch.
         data: Scan.Data = .none,
         /// Previous file ID for indexed reuse with .nodes.
         base: ?hashing.Hash = null,
@@ -1805,18 +1838,16 @@ pub const UploadSession = struct {
         scratch: []u8 = &.{},
     };
 
-    /// Read a stable, seekable file from offset zero. A retained scan
-    /// defines the extent and can avoid some or all disk reads.
+    /// Read from offset zero. A retained scan determines the extent and must use
+    /// the upload strategy. Retained chunks can avoid every file read.
     pub fn addFile(self: *UploadSession, source: std.Io.File, opts: AddFileOptions) !storage.PublishResult {
-        if (opts.data == .chunks) return self.addChunks(opts.data.chunks);
         const io = self.client.http_client.io;
         var reader = std.Io.File.Reader.initSize(source, io, &.{}, opts.size);
-        const size = if (opts.data == .nodes)
-            self.probes.extent(opts.data.nodes)
-        else if (self.probes.first == .auto and self.opts.strategy == null)
-            reader.getSize() catch null
-        else
-            opts.size;
+        const size: ?u64 = switch (opts.data) {
+            .chunks => |chunks| return self.add(.{ .chunks = chunks }),
+            .nodes => |nodes| self.probes.extent(nodes),
+            .none => if (self.probes.first == .auto and self.opts.strategy == null) reader.getSize() catch null else opts.size,
+        };
         var file: UploadFile = undefined;
         try self.begin(&file, size);
         defer file.deinit();
@@ -1867,26 +1898,6 @@ pub const UploadSession = struct {
         return self.client.previousPlan(id);
     }
 
-    /// Consume the reader from its current position to EOF and queue one file.
-    pub fn addReader(self: *UploadSession, source: *std.Io.Reader) !storage.PublishResult {
-        return self.addPrefixed(source, &.{}, &.{});
-    }
-
-    /// The caller already read a prefix. Pass its complete trusted chunks, the
-    /// unfinished bytes after them, and a reader positioned just after those bytes.
-    /// The chunks follow the same contract as addChunks. All slices are borrowed.
-    pub fn addPrefixed(
-        self: *UploadSession,
-        source: *std.Io.Reader,
-        chunks: []const chunker.Chunk,
-        tail: []const u8,
-    ) !storage.PublishResult {
-        var file: UploadFile = undefined;
-        try self.beginFile(&file);
-        defer file.deinit();
-        return uploading.finishPrefixed(&file, source, chunks, tail);
-    }
-
     fn publishBatch(self: *UploadSession, final: bool) !void {
         try self.core.checkOpen();
         if (final) self.global.cancelProbes();
@@ -1924,8 +1935,8 @@ pub const UploadSession = struct {
         try self.publishBatch(true);
     }
 
-    /// Borrows retained results in input order until `deinit`. Empty before
-    /// successful publication or when `retain_results` was disabled.
+    /// Borrow retained results in input order after finish succeeds. A batch flush
+    /// alone leaves this slice empty. Deinit invalidates it.
     pub fn results(self: *const UploadSession) []const storage.PublishResult {
         return if (self.core.state == .published) self.results_list.items else &.{};
     }
@@ -2455,7 +2466,7 @@ fn parseLocations(a: std.mem.Allocator, fetches: anytype) ![]recon.Location {
             };
             for (ranges) |r| {
                 const bytes: recon.ByteRange = .{ .start = r.bytes.start.value, .end = r.bytes.end.value };
-                if (bytes.start > bytes.end) return error.InvalidResponse;
+                _ = try rangeLength(bytes);
                 locations[i] = .{ .hash = hash, .range = try r.chunks.decode(), .byte_range = bytes, .url = item.url.value };
                 i += 1;
             }
@@ -2716,13 +2727,13 @@ test "serial uploads reuse a completed Xorb and propagate write errors" {
     defer session.deinit();
 
     const output = &session.core.packing.writer.serializer.output;
-    _ = try session.addBytes("a");
+    _ = try session.add(.{ .bytes = "a" });
     try std.testing.expect(output.capacity != 0);
     const ptr = output.items.ptr;
-    _ = try session.addBytes("b");
+    _ = try session.add(.{ .bytes = "b" });
     try std.testing.expectEqual(ptr, output.items.ptr);
     try std.testing.expectEqual(0, output.items.len);
-    try std.testing.expectError(error.Forbidden, session.addBytes("c"));
+    try std.testing.expectError(error.Forbidden, session.add(.{ .bytes = "c" }));
     try std.testing.expectEqual(0, output.items.len);
     try server.finish();
 }
@@ -2787,7 +2798,7 @@ test "reject a zero request limit before reading upload data" {
     defer client.deinit();
     var reader = std.Io.Reader.fixed("unchanged");
     const opts: Client.UploadOptions = .{ .limits = .{ .max_requests = 0 } };
-    try std.testing.expectError(error.InvalidConcurrency, client.upload(&reader, opts));
+    try std.testing.expectError(error.InvalidConcurrency, client.upload(.{ .reader = &reader }, opts));
     try std.testing.expectError(error.InvalidConcurrency, client.uploadSession(a, opts));
     try std.testing.expectEqualStrings("unchanged", reader.buffered());
 }
@@ -2945,12 +2956,12 @@ test "a later first chunk locates the unchanged suffix after a miss" {
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
     session.fallback_chunk = next;
-    _ = try session.addChunks(&.{
+    _ = try session.add(.{ .chunks = &.{
         .{ .data = "edit", .hash = hashing.data("edit") },
         .{ .data = "tail", .hash = tail },
-    });
+    } });
     try std.testing.expectEqual(0, session.core.packing.writer.rawSize());
-    _ = try session.addBytes("next");
+    _ = try session.add(.{ .bytes = "next" });
     try std.testing.expectEqual(0, session.core.packing.writer.rawSize());
     try server.finish();
     try std.testing.expectEqual(3, server.exchanges.items.len);
@@ -2989,10 +3000,10 @@ test "prefetched chunk probes honor the window and deduplicate by hash" {
     try std.testing.expect(session.global.probeIndex(first) != null);
     try std.testing.expect(session.global.probeIndex(second) != null);
     // Consume in reverse order. A miss belongs to the hash, not the queue position.
-    _ = try session.addBytes("c");
+    _ = try session.add(.{ .bytes = "c" });
     try std.testing.expect(session.global.missed_remote.contains(second));
     try std.testing.expect(!session.global.missed_remote.contains(first));
-    _ = try session.addBytes("b");
+    _ = try session.add(.{ .bytes = "b" });
     try std.testing.expect(session.global.missed_remote.contains(first));
     try session.prefetchChunks(&.{ first, second });
     try std.testing.expectEqual(0, session.global.probes.items.len);
@@ -3139,9 +3150,9 @@ test "cached shards are scoped to an origin and corrupt hints are skipped" {
 }
 
 test "size hints keep small outputs batched and duplicate large files together" {
-    const small: Client.Output = .{ .id = hashing.data("small"), .writer = undefined };
-    const a: Client.Output = .{ .id = hashing.data("a"), .writer = undefined, .size = verify.parallel_threshold };
-    const b: Client.Output = .{ .id = hashing.data("b"), .writer = undefined, .size = verify.parallel_threshold };
+    const small: Output = .{ .id = hashing.data("small"), .writer = undefined };
+    const a: Output = .{ .id = hashing.data("a"), .writer = undefined, .size = verify.parallel_threshold };
+    const b: Output = .{ .id = hashing.data("b"), .writer = undefined, .size = verify.parallel_threshold };
     try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ small, small, a }, DownloadBatch.limit));
     try std.testing.expectEqual(@as(usize, 2), DownloadBatch.nextBatchSize(&.{ a, a, b }, DownloadBatch.limit));
     try std.testing.expectEqual(@as(usize, 1), DownloadBatch.nextBatchSize(&.{ a, b }, DownloadBatch.limit));
@@ -3150,7 +3161,7 @@ test "size hints keep small outputs batched and duplicate large files together" 
     try std.testing.expectEqual(1, DownloadBatch.nextBatchSize(&.{ a, local }, DownloadBatch.limit));
     try std.testing.expectEqual(1, DownloadBatch.nextBatchSize(&.{ local, a }, DownloadBatch.limit));
     try std.testing.expectEqual(2, DownloadBatch.nextBatchSize(&.{ a, b, local }, null));
-    var many: [DownloadBatch.limit + 1]Client.Output = @splat(small);
+    var many: [DownloadBatch.limit + 1]Output = @splat(small);
     try std.testing.expectEqual(Download.batch_limit, DownloadBatch.nextBatchSize(&many, DownloadBatch.limit));
     for (&many) |*out| out.size = 4096;
     try std.testing.expectEqual(DownloadBatch.limit, DownloadBatch.nextBatchSize(&many, DownloadBatch.limit));
@@ -3241,7 +3252,7 @@ test "shared downloads lend verified bytes and fall back when the cache is pinne
     var buf: [3]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
     var slot: ?Cache.View = null;
-    const out: Client.Output = .{ .id = id, .writer = &writer, .view = &slot };
+    const out: Output = .{ .id = id, .writer = &writer, .view = &slot };
     var decoder: xorb.Decoder = .{ .allocator = a, .source = &src };
     defer decoder.clearAndFree();
     {
@@ -3314,7 +3325,7 @@ test "warm views skip grouping across batches and stop at writer outputs" {
 
     var buf: [1]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    var outputs: [DownloadBatch.limit + 2]Client.Output = undefined;
+    var outputs: [DownloadBatch.limit + 2]Output = undefined;
     var views: [outputs.len - 1]?Cache.View = @splat(null);
     defer for (&views) |*v| if (v.*) |*view| view.release();
     for (outputs[0..views.len], &views) |*out, *v| out.* = .{ .id = id, .writer = &writer, .view = v };
@@ -3341,7 +3352,7 @@ test "batch reads split at byte gaps and retry rejected joins without duplicatin
     defer client.deinit();
     var buf: [4]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    var outputs: [3]Client.Output = undefined;
+    var outputs: [3]Output = undefined;
     var terms: [3]recon.Term = undefined;
     var locations: [3]recon.Location = undefined;
     var files: [3]DownloadBatch.File = undefined;
@@ -3401,7 +3412,7 @@ test "independent reads borrow a worker released after the first group" {
     var terms: [3]recon.Term = undefined;
     var locations: [3]recon.Location = undefined;
     var files: [3]DownloadBatch.File = undefined;
-    var outputs: [3]Client.Output = undefined;
+    var outputs: [3]Output = undefined;
     for (&outputs, &files, &terms, &locations, "abc", [_]*std.Io.Writer{ &first.writer, &second.writer, &last }) |*out, *file, *term, *loc, byte, writer| {
         const hash = hashing.data(&.{byte});
         const id = try hashing.file(a, &.{.{ .hash = hash, .size = 1 }});
@@ -3460,7 +3471,7 @@ test "local rollback keeps a prefix whether or not it was flushed" {
     var out = file.writer(io, &buf);
     const w = &out.interface;
     try w.writeAll("pre");
-    const mark = (try Checkpoint.save(w, 3)).?;
+    const mark = (try Checkpoint.save(&out.interface, 3)).?;
     try w.writeAll("bad");
     try mark.restore(w);
     try std.testing.expectEqualStrings("pre", w.buffered());
@@ -3482,7 +3493,7 @@ test "local rollback discards the speculative tail without flushing" {
     var out = file.writer(io, &buf);
     const w = &out.interface;
     try w.writeAll("!");
-    const mark = (try Checkpoint.save(w, 6)).?;
+    const mark = (try Checkpoint.save(&out.interface, 6)).?;
     try w.writeAll("bad");
     try w.flush();
     try w.writeAll("end");
@@ -3662,9 +3673,9 @@ test "local reconstruction retries files and shared outputs, and skips streams" 
             switch (case) {
                 .positional => {
                     try out.interface.flush();
-                    _ = try client.download(id, &out, .{ .base = base });
+                    _ = try client.download(id, &out.interface, .{ .base = base });
                 },
-                .ordered => _ = try client.download(id, &out, .{ .base = base, .chunks = &chunks }),
+                .ordered => _ = try client.download(id, &out.interface, .{ .base = base, .chunks = &chunks }),
                 .fan, .stream => {
                     var other = std.Io.Writer.fixed(other_data);
                     try other.writeByte('>');
@@ -4062,6 +4073,117 @@ fn sampledRewrite(hit: bool) !void {
     try std.testing.expectEqual(size, result.size);
 }
 
+test "a file resumes a prepared prefix exactly and rolls back a short suffix" {
+    const t = std.testing;
+    const io = t.io;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(io, "source", .{ .read = true });
+    defer file.close(io);
+    var client = try Client.init(t.allocator, io, "", "");
+    defer client.deinit();
+    var session = try client.uploadSession(t.allocator, .{ .probes = .none });
+    defer session.deinit();
+    const data = try t.allocator.alloc(u8, 3 * constants.max_chunk_size + 13);
+    defer t.allocator.free(data);
+    @memset(data, 'a');
+    const prefix = try Scan.prefix(t.allocator, null, data[0 .. constants.max_chunk_size + 9], false);
+    defer t.allocator.free(prefix.chunks);
+    session.fallback_chunk = @splat(1);
+    const input: UploadSession.Prepared = .{ .prefix = &prefix, .fallback = @splat(2) };
+    try t.expectError(error.UnexpectedEndOfFile, session.addPrepared(input, .{ .file = file, .size = data.len }));
+    try t.expectEqual(@as(hashing.Hash, @splat(1)), session.fallback_chunk.?);
+    try t.expectEqual(0, session.results().len);
+    try file.writePositionalAll(io, data[prefix.len..], prefix.len);
+    try file.writePositionalAll(io, "extra", data.len);
+    // The last byte fits in the same buffer for a second read.
+    const short = prefix.len + constants.max_chunk_size + 1;
+    const small = try session.addPrepared(input, .{ .file = file, .size = short });
+    try t.expect(session.core.read_buffer.len <= constants.max_chunk_size);
+    try t.expectEqual((try session.add(.{ .bytes = data[0..short] })).file_hash, small.file_hash);
+
+    const result = try session.addPrepared(input, .{ .file = file, .size = data.len });
+    try t.expectEqual(data.len, result.size);
+    try t.expectEqual((try session.add(.{ .bytes = data })).file_hash, result.file_hash);
+    const whole = try session.addPrepared(input, null);
+    try t.expectEqual((try session.add(.{ .bytes = data[0..prefix.len] })).file_hash, whole.file_hash);
+    const earlier = try Scan.prefix(t.allocator, null, data[0..prefix.len], true);
+    defer t.allocator.free(earlier.chunks);
+    const appended = try session.addPrepared(.{ .prefix = &earlier }, .{ .file = file, .size = data.len });
+    try t.expectEqual(result.file_hash, appended.file_hash);
+    try t.expectEqual(@as(hashing.Hash, @splat(1)), session.fallback_chunk.?);
+}
+
+test "repeated prepared uploads keep working when a full read buffer cannot fit" {
+    const t = std.testing;
+    const a = t.allocator;
+    const n = constants.max_chunk_size;
+    const data = try a.alloc(u8, 2 * n + 1);
+    defer a.free(data);
+    var random = std.Random.DefaultPrng.init(88111);
+    random.random().bytes(data);
+    const prefix = try Scan.prefix(a, null, data[0..n], false);
+    defer a.free(prefix.chunks);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "source", .{ .read = true });
+    defer file.close(t.io);
+    try file.writePositionalAll(t.io, data[n..], n);
+
+    var server = try @import("test_support").Loopback.init(a, t.io, &.{});
+    defer server.deinit();
+    try server.startGlobalDedup(null);
+    var client = try Client.init(a, t.io, server.origin, "");
+    defer client.deinit();
+    const space = try a.alloc(u8, 2 << 20);
+    defer a.free(space);
+    var fixed = std.heap.FixedBufferAllocator.init(space);
+    var session = try client.uploadSession(fixed.allocator(), .{
+        .limits = .{ .max_requests = 1 },
+        .probes = .none,
+        .pack = .{ .compression = .none },
+    });
+    defer session.deinit();
+    session.retain_results = false;
+    var id: ?hashing.Hash = null;
+    for (0..32) |_| {
+        const r = try session.addPrepared(.{ .prefix = &prefix }, .{ .file = file, .size = data.len });
+        try t.expectEqual(data.len, r.size);
+        if (id) |expected| try t.expectEqual(expected, r.file_hash);
+        id = r.file_hash;
+    }
+    try session.finish();
+    try server.finish();
+}
+
+test "prepared prefixes preserve custom boundaries in memory and across a file suffix" {
+    const t = std.testing;
+    const a = t.allocator;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const file = try dir.dir.createFile(t.io, "source", .{ .read = true });
+    defer file.close(t.io);
+    const data = try a.alloc(u8, constants.max_chunk_size + 997);
+    defer a.free(data);
+    @memset(data, 'a');
+    var client = try Client.init(a, t.io, "", "");
+    defer client.deinit();
+    // A fixed chunk spans the canonical cut, the unfinished tail and the suffix.
+    var fixed = try chunker.Fixed.init(17 << 10);
+    var session = try client.uploadSession(a, .{ .probes = .none, .pack = .{ .strategy = fixed.strategy() } });
+    defer session.deinit();
+    const expected = try session.add(.{ .bytes = data });
+    const at = data.len - 200;
+    try file.writePositionalAll(t.io, data[at..], at);
+    for ([_]usize{ data.len, at }) |n| {
+        const p = try Scan.prefix(a, null, data[0..n], n == data.len);
+        defer a.free(p.chunks);
+        const got = try session.addPrepared(.{ .prefix = &p }, if (n == data.len) null else .{ .file = file, .size = data.len });
+        try t.expectEqual(expected.size, got.size);
+        try t.expectEqual(expected.file_hash, got.file_hash);
+    }
+}
+
 test "a prepared prefix resumes at its unfinished chunk and can discard result history" {
     const support = @import("test_support");
     const a = std.testing.allocator;
@@ -4087,15 +4209,15 @@ test "a prepared prefix resumes at its unfinished chunk and can discard result h
     const cut = all[0].data.len;
     const boundary = cut + 11;
     var rest = std.Io.Reader.fixed(data[boundary..]);
-    try std.testing.expectError(error.InvalidChunkSize, session.addPrefixed(&rest, &.{
+    try std.testing.expectError(error.InvalidChunkSize, session.add(.{ .chunks = &.{
         .{ .data = "", .hash = hashing.zero },
-    }, &.{}));
+    }, .bytes = &.{}, .reader = &rest }));
     try std.testing.expect(session.core.state == .open);
     const prefix = try Scan.prefix(a, .{ .io = io }, data[0..boundary], false);
     defer a.free(prefix.chunks);
     try std.testing.expectEqual(1, prefix.chunks.len);
     try std.testing.expectEqualSlices(u8, data[cut..boundary], prefix.tail);
-    const result = try session.addPrefixed(&rest, prefix.chunks, prefix.tail);
+    const result = try session.add(.{ .chunks = prefix.chunks, .bytes = prefix.tail, .reader = &rest });
     try std.testing.expectEqual(data.len, result.size);
     try std.testing.expectEqual(all.len, captured.items.len);
     for (all, captured.items) |chunk, node| {

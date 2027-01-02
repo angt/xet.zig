@@ -1,5 +1,5 @@
-//! Transport requests and reader lifetimes. An `Opener` supplies a `std.Io.Reader` for
-//! each object request.
+//! Open an encoded object by hash, URL and optional inclusive byte range.
+//! The same opener must close every reader, including after a decode error.
 
 const std = @import("std");
 const hashing = @import("hash.zig");

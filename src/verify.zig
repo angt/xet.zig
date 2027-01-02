@@ -1,4 +1,5 @@
-//! File identities from stored Xorb chunks or locally chunked bytes.
+//! Check decoded content against a file ID. A caller-selected strategy
+//! recomputes boundaries across input fragments.
 
 const std = @import("std");
 const Io = std.Io;

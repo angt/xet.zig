@@ -734,11 +734,11 @@ pub fn uploadBytes(
     options: xet.store.PackOptions,
 ) !xet.store.PublishResult {
     var source: std.Io.Reader = .fixed(bytes);
-    return client.upload(&source, .{ .pack = options });
+    return client.upload(.{ .reader = &source }, .{ .pack = options });
 }
 
 /// Adds one buffer to a session
 pub fn addBytes(session: *xet.Client.UploadSession, bytes: []const u8) !void {
     var source: std.Io.Reader = .fixed(bytes);
-    _ = try session.addReader(&source);
+    _ = try session.add(.{ .reader = &source });
 }

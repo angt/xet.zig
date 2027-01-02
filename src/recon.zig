@@ -1,9 +1,9 @@
-//! Reconstructs files from ordered Xorb ranges. An `Opener` supplies the encoded bytes
-//! for each object request.
+//! Map ordered, half-open Xorb chunk ranges to object locations. Byte
+//! ranges on the wire include both endpoints. A plan describes work and
+//! a manifest also supplies the expected identity of every chunk.
 
 const std = @import("std");
 const metrics = @import("stats.zig");
-const module = @This();
 const chunker = @import("chunker.zig");
 const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
@@ -439,6 +439,7 @@ pub const OwnedPlan = struct {
     plan: Plan,
     urls: []u8 = &.{},
 
+    /// Free copied terms, locations and URLs. All borrowed plan slices expire.
     pub fn deinit(self: *OwnedPlan, a: std.mem.Allocator) void {
         a.free(self.urls);
         a.free(self.plan.locations);
@@ -459,6 +460,72 @@ pub const Plan = struct {
     output_length: ?u64 = null,
     /// Trusted file ID for whole-file verification.
     file_hash: ?hashing.Hash = null,
+
+    /// Self-contained filter for a canonical donor. It survives the plan.
+    /// Use rejects only to exclude candidates and verify the full ID before reuse.
+    pub const Sample = struct {
+        offset: u64,
+        len: usize,
+        check: union(enum) { boundary, chunk: hashing.Hash, file: hashing.Hash },
+
+        /// Pass bytes read at offset. A short read is inconclusive. Only true
+        /// rules out this candidate. Verify every survivor against the file ID.
+        pub fn rejects(self: *const Sample, bytes: []const u8) bool {
+            if (bytes.len != self.len) return false;
+            return !switch (self.check) {
+                .boundary => chunker.isCompleteChunk(bytes),
+                .chunk => |id| hashing.eql(id, hashing.data(bytes)),
+                .file => |id| hashing.eql(id, hashing.fileFromRoot(hashing.data(bytes))),
+            };
+        }
+    };
+
+    /// Derive a filter from the plan for byte `at` in `file`. Only a single
+    /// chunk with a known start and a useful boundary can rule out a file.
+    pub fn sample(plan: *const Plan, file: hashing.Node, at: u64) ?Sample {
+        const skip = plan.offset_into_first_range;
+        if (at >= file.size or skip > at or plan.terms.len != 1) return null;
+        const term = plan.terms[0];
+        const len = term.unpacked_length;
+        if (skip >= len or term.range.end -| term.range.start != 1) return null;
+        const start = at - skip;
+        const min = constants.min_chunk_size;
+        if ((start != 0 and start < min) or len < min or len > constants.max_chunk_size or len > file.size - start) return null;
+        if (len == file.size) {
+            // A packed Xorb may also start at zero. Trust its hash as a
+            // leaf only when the file ID confirms the entire root.
+            const leaf = term.range.start == 0 and hashing.eql(hashing.fileFromRoot(term.hash), file.hash);
+            return .{ .offset = 0, .len = len, .check = if (leaf) .{ .chunk = term.hash } else .{ .file = file.hash } };
+        }
+        if (start + len == file.size) return null;
+        // A natural cut depends only on the trailing Gear window. A forced
+        // cut at the size limit requires the whole chunk.
+        const n = if (len == constants.max_chunk_size) len else min;
+        return .{ .offset = start + len - n, .len = n, .check = .boundary };
+    }
+
+    /// Check chunk boundaries and the optional file ID before opening a source.
+    pub fn validateChunks(plan: *const Plan, expected: []const ExpectedChunk) !u64 {
+        var rest = expected;
+        var total: u64 = 0;
+        for (plan.terms) |term| {
+            const count = try termChunkCount(term);
+            if (count > rest.len) return error.SizeMismatch;
+            var size: u64 = 0;
+            for (rest[0..count]) |chunk| {
+                if (chunk.size == 0 or chunk.size > constants.max_chunk_size) return error.InvalidChunkSize;
+                size += chunk.size;
+            }
+            if (size != term.unpacked_length) return error.SizeMismatch;
+            total = std.math.add(u64, total, size) catch return error.InvalidSize;
+            rest = rest[count..];
+        }
+        if (rest.len != 0) return error.SizeMismatch;
+        if (plan.file_hash) |id| {
+            if (!hashing.eql(id, try expectedFileHash(expected))) return error.HashMismatch;
+        }
+        return total;
+    }
 
     /// Copy a plan, including all URL bytes.
     pub fn dupe(self: Plan, a: std.mem.Allocator) !OwnedPlan {
@@ -689,7 +756,7 @@ pub fn decodeOpenedTermVerified(
     if (plan.offset_into_first_range != 0 or plan.output_length != null) return error.UnsupportedRange;
     if (plan.file_hash != null) return error.UnsupportedFileHash;
     try plan.validate();
-    try validateTermChunks(plan.terms[0], expected);
+    _ = try plan.validateChunks(expected);
     var verifier = ChunkVerifier{ .allocator = allocator, .expected = expected, .output = sink };
     defer verifier.pending.deinit(allocator);
     const decoded = decodeTermAt(
@@ -713,28 +780,6 @@ fn validateTermRange(term: Term) !void {
 fn termChunkCount(term: Term) !usize {
     try validateTermRange(term);
     return term.range.end - term.range.start;
-}
-
-fn validateTermChunks(term: Term, expected: []const ExpectedChunk) !void {
-    const count = try termChunkCount(term);
-    if (expected.len != count) return error.SizeMismatch;
-    var total: u64 = 0;
-    for (expected) |chunk| {
-        if (chunk.size == 0 or chunk.size > constants.max_chunk_size) return error.InvalidChunkSize;
-        total = std.math.add(u64, total, chunk.size) catch return error.InvalidSize;
-    }
-    if (total != term.unpacked_length) return error.SizeMismatch;
-}
-
-fn validatePlanChunks(plan: *const Plan, expected: []const ExpectedChunk) !void {
-    var next: usize = 0;
-    for (plan.terms) |term| {
-        const count = try termChunkCount(term);
-        if (count > expected.len -| next) return error.SizeMismatch;
-        try validateTermChunks(term, expected[next..][0..count]);
-        next += count;
-    }
-    if (next != expected.len) return error.SizeMismatch;
 }
 
 /// Decodes term `term_index` from an already opened `source`
@@ -811,12 +856,7 @@ fn consumeTerms(
 ) !u64 {
     const plan = &read.plan;
     const wanted = read.length;
-    if (opts.expected) |expected| {
-        try validatePlanChunks(plan, expected);
-        if (plan.file_hash) |root| {
-            if (!hashing.eql(root, try expectedFileHash(expected))) return error.HashMismatch;
-        }
-    }
+    if (opts.expected) |expected| _ = try plan.validateChunks(expected);
     if (wanted == 0) return 0;
     const terms = if (bounds) |b| plan.terms[b.first..b.end] else plan.terms;
     var skip = if (bounds) |b| b.skip else plan.offset_into_first_range;
@@ -922,10 +962,45 @@ pub const RangeWriter = struct {
 pub const ExpectedChunk = xorb.ExpectedChunk;
 
 /// A whole-file plan built from one shard, with its expected chunks
-pub const ShardPlan = struct {
-    pub const Index = module.Index;
-    pub const fromShard = planFromShard;
-    const File = @import("delta.zig").Cursor;
+pub const Manifest = struct {
+    /// Borrows one immutable MDB shard. Independent callers can build manifests
+    /// concurrently.
+    pub const Index = struct {
+        /// Shard reader over the caller's bytes
+        reader: shard.Reader,
+
+        /// Creates an index over `bytes`
+        pub fn init(bytes: []const u8) !Index {
+            return .{ .reader = try shard.Reader.init(bytes) };
+        }
+
+        /// Checks the file metadata and returns an owned manifest that can outlive the
+        /// index. The shard supplies Xorb hashes with empty URLs. Use a hash-aware opener
+        /// or a resolver for remote reads. Returns `error.NotFound` if the shard has no
+        /// such file.
+        pub fn plan(self: Index, allocator: std.mem.Allocator, file_hash: hashing.Hash) !Manifest {
+            const info = (try self.reader.findFile(file_hash)) orelse return error.NotFound;
+            const terms = try allocator.alloc(Term, info.count);
+            errdefer allocator.free(terms);
+            const locations = try allocator.alloc(Location, info.count);
+            errdefer allocator.free(locations);
+            var out: PlanBuffers = .{ .terms = terms, .locations = locations };
+            defer out.chunks.deinit(allocator);
+            const size = try scanFile(allocator, info, &out);
+            return .{
+                .size = size,
+                .plan = .{ .terms = terms, .locations = locations, .file_hash = file_hash },
+                .chunks = try out.chunks.toOwnedSlice(allocator),
+            };
+        }
+    };
+
+    /// Read one file into an owned manifest. The input shard may be released on return.
+    /// Reuse an Index when looking up several IDs in the same shard.
+    pub fn fromShard(allocator: std.mem.Allocator, bytes: []const u8, id: hashing.Hash) !Manifest {
+        const index = try Index.init(bytes);
+        return index.plan(allocator, id);
+    }
 
     /// File size in bytes
     size: u64,
@@ -934,15 +1009,9 @@ pub const ShardPlan = struct {
     /// Chunks the file must decode to
     chunks: []const ExpectedChunk,
 
-    /// Creates a cursor for local copies and remote fetches. Keep the manifest alive
-    /// while the cursor and its operations borrow its chunks.
-    pub fn cursor(self: *const ShardPlan, allocator: std.mem.Allocator, base: ?File.Base) !File {
-        return File.init(allocator, &self.plan, self.chunks, base);
-    }
-
     /// Iterates Xorb placements in file order. Reuse a run only at a destination that
     /// already stores that Xorb.
-    pub fn runs(self: *const ShardPlan) Runs {
+    pub fn runs(self: *const Manifest) Runs {
         return .{ .terms = self.plan.terms, .chunks = self.chunks };
     }
 
@@ -965,43 +1034,11 @@ pub const ShardPlan = struct {
     };
 
     /// Releases the plan and the expected chunks
-    pub fn deinit(self: *ShardPlan, allocator: std.mem.Allocator) void {
+    pub fn deinit(self: *Manifest, allocator: std.mem.Allocator) void {
         allocator.free(self.chunks);
         allocator.free(self.plan.locations);
         allocator.free(self.plan.terms);
         self.* = undefined;
-    }
-};
-
-/// Borrows one immutable MDB shard. Independent callers can build manifests
-/// concurrently.
-pub const Index = struct {
-    /// Shard reader over the caller's bytes
-    reader: shard.Reader,
-
-    /// Creates an index over `bytes`
-    pub fn init(bytes: []const u8) !Index {
-        return .{ .reader = try shard.Reader.init(bytes) };
-    }
-
-    /// Checks the file metadata and returns an owned manifest that can outlive the
-    /// index. The shard supplies Xorb hashes with empty URLs. Use a hash-aware opener
-    /// or a resolver for remote reads. Returns `error.NotFound` if the shard has no
-    /// such file.
-    pub fn plan(self: Index, allocator: std.mem.Allocator, file_hash: hashing.Hash) !ShardPlan {
-        const info = (try self.reader.findFile(file_hash)) orelse return error.NotFound;
-        const terms = try allocator.alloc(Term, info.count);
-        errdefer allocator.free(terms);
-        const locations = try allocator.alloc(Location, info.count);
-        errdefer allocator.free(locations);
-        var out: PlanBuffers = .{ .terms = terms, .locations = locations };
-        defer out.chunks.deinit(allocator);
-        const size = try scanFile(allocator, info, &out);
-        return .{
-            .size = size,
-            .plan = .{ .terms = terms, .locations = locations, .file_hash = file_hash },
-            .chunks = try out.chunks.toOwnedSlice(allocator),
-        };
     }
 };
 
@@ -1080,16 +1117,6 @@ pub fn validateShardFile(
         try reader.fileAt(0);
     _ = try scanFile(allocator, info, null);
     return info.hash;
-}
-
-/// Builds a checked whole-file plan from a shard
-pub fn planFromShard(
-    allocator: std.mem.Allocator,
-    bytes: []const u8,
-    file_hash: hashing.Hash,
-) !ShardPlan {
-    const index = try Index.init(bytes);
-    return index.plan(allocator, file_hash);
 }
 
 /// Decodes the plan and checks every chunk against `expected`.
@@ -2310,7 +2337,7 @@ test "shard plans validate Merkle roots and preserve every selected chunk" {
         package.shard_bytes,
         null,
     ));
-    var result = try planFromShard(allocator, package.shard_bytes, package.file_hash);
+    var result = try Manifest.fromShard(allocator, package.shard_bytes, package.file_hash);
     defer result.deinit(allocator);
     try std.testing.expectEqual(@as(u64, data.len), result.size);
     try std.testing.expectEqual(package.objects.len, result.plan.terms.len);
@@ -2340,7 +2367,7 @@ test "shard plan for an empty file contains no chunks" {
         var mutable = empty;
         mutable.deinit(allocator);
     }
-    var empty_plan = try planFromShard(allocator, empty.shard_bytes, empty.file_hash);
+    var empty_plan = try Manifest.fromShard(allocator, empty.shard_bytes, empty.file_hash);
     defer empty_plan.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 0), empty_plan.size);
     try std.testing.expectEqual(@as(usize, 0), empty_plan.chunks.len);
@@ -2402,7 +2429,7 @@ test "verified consumption round-trips fixed chunk boundaries" {
         var mutable = package;
         mutable.deinit(allocator);
     }
-    var manifest = try planFromShard(allocator, package.shard_bytes, package.file_hash);
+    var manifest = try Manifest.fromShard(allocator, package.shard_bytes, package.file_hash);
     defer manifest.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 3), manifest.chunks.len);
 
@@ -2437,7 +2464,7 @@ test "verified consumption rejects an incorrect file root" {
         var mutable = package;
         mutable.deinit(allocator);
     }
-    var manifest = try planFromShard(allocator, package.shard_bytes, package.file_hash);
+    var manifest = try Manifest.fromShard(allocator, package.shard_bytes, package.file_hash);
     defer manifest.deinit(allocator);
     manifest.plan.file_hash = hashing.data("wrong root");
 
@@ -2465,7 +2492,7 @@ test "verified consumption accepts a canonical file" {
         var mutable = package;
         mutable.deinit(allocator);
     }
-    var manifest = try planFromShard(allocator, package.shard_bytes, package.file_hash);
+    var manifest = try Manifest.fromShard(allocator, package.shard_bytes, package.file_hash);
     defer manifest.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), manifest.chunks.len);
 

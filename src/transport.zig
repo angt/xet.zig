@@ -1,5 +1,6 @@
-//! Shared transport for CAS and Hub requests. Use the same Io as the HTTP
-//! client and keep this transport alive while its connections are pooled.
+//! Send CAS and Hub requests using the connection pool's I/O runtime.
+//! Keep the transport alive while the pool can reuse its connections.
+
 const std = @import("std");
 const Io = std.Io;
 const Client = std.http.Client;
@@ -196,6 +197,7 @@ fn runTask(t: *const Transport, op: Io.Operation) !Io.Operation.Result {
     return task.await(t.io);
 }
 
+/// Read the response head and map transport failures to request errors.
 pub fn receive(req: *Client.Request) !Client.Response {
     return req.receiveHead(&.{}) catch |err| {
         if (req.connection) |conn| {
@@ -224,12 +226,15 @@ pub const Retry = struct {
     after_ms: u32 = 0,
     const delays = [_]u32{ 250, 1000 };
     const max_delay = 60;
+    /// A retry budget with no retries remaining.
     pub const none: Retry = .{ .attempts = delays.len };
 
+    /// Whether another delay and request are permitted.
     pub fn available(r: Retry) bool {
         return r.attempts < delays.len;
     }
 
+    /// Map a retryable status to an error and honor the server delay if present.
     pub fn status(r: *Retry, res: *const Client.Response) !void {
         const err: anyerror = switch (res.head.status) {
             .too_many_requests => error.RateLimited,
@@ -254,6 +259,7 @@ pub const Retry = struct {
         return err;
     }
 
+    /// Wait before replaying a transient failure or return the original error.
     pub fn wait(r: *Retry, io: Io, err: anyerror) !void {
         switch (err) {
             error.RateLimited, error.ServerError, error.RetryShard => {},

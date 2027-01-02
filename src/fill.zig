@@ -1,11 +1,12 @@
-//! Share written regions of a file without retaining its contents.
+//! Let readers wait for regions of a temporary file. The producer owns the
+//! writer and signals a terminal result even when reconstruction fails.
 
 const std = @import("std");
 const Io = std.Io;
-const Client = @import("http.zig").Client;
-const Hash = @import("hash.zig").Hash;
-const workers = @import("concurrent.zig").positional_workers;
+pub const workers = 16;
 
+/// One producer and any number of readers. Hold this value at a stable address.
+/// Start the producer separately and check its result before publishing the file.
 pub const Fill = struct {
     io: Io,
     /// An empty, readable and writable regular file without append mode.
@@ -15,32 +16,12 @@ pub const Fill = struct {
     mutex: Io.Mutex = .init,
     changed: Io.Condition = .init,
     result: ?anyerror!u64 = null,
-    // The writer publishes and clears this slice under the mutex before run returns.
+    // The writer publishes and clears this slice under the mutex before Client.fill returns.
     regions: []const Region = &.{},
 
     const Region = struct { start: u64, end: u64 };
 
-    /// Run once on a task that can progress independently of the readers.
-    /// Only a successful return verifies the file. Discard provisional reads on error.
-    pub fn run(f: *Fill, client: *Client, id: Hash, buffer: []u8, opts: Client.DownloadOptions) !u64 {
-        var out: Output = .{ .fill = f, .writer = f.file.writer(f.io, buffer) };
-        const result = download(&out, client, id, opts);
-        f.finish(result);
-        return result;
-    }
-
-    fn download(out: *Output, client: *Client, id: Hash, opts: Client.DownloadOptions) !u64 {
-        if (opts.range != null) return error.InvalidOptions;
-        // Reuse may rewind the writer and replace bytes. Wait for verification.
-        if (opts.base == null and client.files == null) out.writer.interface.vtable = &.{ .drain = drain };
-        const saved = if (opts.chunks) |list| list.items.len else 0;
-        errdefer if (opts.chunks) |list| list.shrinkRetainingCapacity(saved);
-        const n = client.download(id, &out.writer, opts) catch |err| return out.writer.err orelse err;
-        out.writer.interface.flush() catch |err| return out.writer.err orelse err;
-        return n;
-    }
-
-    /// Wake readers if the producer could not be started. Use instead of run.
+    /// Wake readers if the producer could not be started.
     pub fn fail(f: *Fill, err: anyerror) void {
         f.finish(err);
     }
@@ -74,10 +55,22 @@ pub const Fill = struct {
     }
 };
 
-const Output = struct {
+// Only an active producer needs the writer and the region table. Clear the
+// borrowed slice under the reader lock before returning from Client.fill.
+pub const Producer = struct {
     fill: *Fill,
     writer: Io.File.Writer,
     regions: [workers]Fill.Region = undefined,
+
+    pub fn init(f: *Fill, buffer: []u8, live: bool) Producer {
+        var w = f.file.writer(f.io, buffer);
+        if (live) w.interface.vtable = &.{ .drain = drain };
+        return .{ .fill = f, .writer = w };
+    }
+
+    pub fn finish(p: *Producer, result: anyerror!u64) void {
+        p.fill.finish(result);
+    }
 };
 
 pub fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
@@ -92,7 +85,7 @@ pub fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Er
 // and slots cannot be reused until all earlier work joins that prefix.
 pub fn publish(out: *Io.File.Writer, start: u64, end: u64) void {
     if (out.interface.vtable.drain != drain or start == end) return;
-    const o: *Output = @fieldParentPtr("writer", out);
+    const o: *Producer = @fieldParentPtr("writer", out);
     const f = o.fill;
     f.mutex.lockUncancelable(f.io);
     defer f.mutex.unlock(f.io);
@@ -126,8 +119,7 @@ test "fill publishes only actual writes and joins both sides of a gap" {
     defer file.close(io);
     var f: Fill = .{ .io = io, .file = file };
     var buf: [8]u8 = undefined;
-    var out: Output = .{ .fill = &f, .writer = file.writer(io, &buf) };
-    out.writer.interface.vtable = &.{ .drain = drain };
+    var out = Producer.init(&f, &buf, true);
     try out.writer.interface.writeAll("ab");
     try t.expectEqual(0, f.regions.len);
     try out.writer.interface.flush();
@@ -152,8 +144,7 @@ test "fill publishes only actual writes and joins both sides of a gap" {
 
 test "fill tracks one bounded window across many rounds" {
     var f = Fill{ .io = std.testing.io, .file = .stdout() };
-    var out: Output = .{ .fill = &f, .writer = f.file.writer(f.io, &.{}) };
-    out.writer.interface.vtable = &.{ .drain = drain };
+    var out = Producer.init(&f, &.{}, true);
     for (0..100) |i| {
         const base = i * 2 * workers;
         for (0..workers) |j| {
@@ -172,4 +163,33 @@ test "fill tracks one bounded window across many rounds" {
     f.finish(100 * 2 * workers);
     try std.testing.expectEqual(0, f.regions.len);
     try f.wait(0, 100 * 2 * workers);
+}
+
+test "a short drain publishes only the committed prefix even if the next write fails" {
+    const t = std.testing;
+    const Short = struct {
+        fn write(ctx: ?*anyopaque, file: Io.File, header: []const u8, _: []const []const u8, _: usize, offset: u64) Io.File.WritePositionalError!usize {
+            if (offset != 0) return error.NoSpaceLeft;
+            return t.io.vtable.fileWritePositional(ctx, file, header[0..2], &.{""}, 1, offset);
+        }
+    };
+    var vt = t.io.vtable.*;
+    vt.fileWritePositional = Short.write;
+    const io: Io = .{ .vtable = &vt, .userdata = t.io.userdata };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "short", .{ .read = true });
+    defer file.close(io);
+    var buf: [4]u8 = undefined;
+    var f: Fill = .{ .io = io, .file = file };
+    var out = Producer.init(&f, &buf, true);
+    try out.writer.interface.writeAll("abcd");
+    try t.expectError(error.WriteFailed, out.writer.interface.flush());
+    try t.expectEqual(error.NoSpaceLeft, out.writer.err.?);
+    try t.expectEqual(2, try file.length(io));
+    try t.expectEqual(1, f.regions.len);
+    try t.expectEqual(2, f.regions[0].end);
+    try f.wait(0, 2);
+    f.finish(out.writer.err.?);
+    try t.expectError(error.NoSpaceLeft, f.wait(0, 2));
 }

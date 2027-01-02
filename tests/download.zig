@@ -4,6 +4,34 @@ const std = @import("std");
 const xet = @import("xet");
 const support = @import("test_support");
 
+test "invalid byte ranges fail before cache lookup, URL parsing or output" {
+    const t = std.testing;
+    var cache = try xet.Cache.init(t.allocator, t.io, .{});
+    defer cache.deinit();
+    var client = try xet.Client.init(t.allocator, t.io, "", "");
+    defer client.deinit();
+    const id = xet.hash.zero;
+    const Never = struct {
+        fn read(_: *anyopaque, _: xet.Hash, _: xet.Download.ByteRange, _: *std.Io.Writer) !void {
+            return error.UnexpectedDispatch;
+        }
+    };
+    const source: xet.Download.Source = .{ .context = &client, .read_fn = Never.read };
+    var writer = std.Io.Writer.fixed(&.{});
+    for ([_]?*xet.Cache{ null, &cache }) |c| {
+        client.cache = c;
+        for ([_]xet.Download.ByteRange{
+            .{ .start = 2, .end = 1 },
+            .{ .start = 0, .end = std.math.maxInt(u64) },
+        }) |r| {
+            try t.expectError(error.InvalidRange, source.read(id, r, &writer));
+            try t.expectError(error.InvalidRange, client.getPlan(id, r));
+            try t.expectError(error.InvalidRange, client.borrow(id, .{ .range = r }));
+            try t.expectError(error.InvalidRange, client.download(id, &writer, .{ .range = r }));
+        }
+    }
+}
+
 test "simple HTTP upload and download keep client and operation allocators separate" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -73,7 +101,7 @@ test "download appends to a file writer with buffered data" {
     var buffer: [16]u8 = undefined;
     var writer = file.writer(io, &buffer);
     try writer.interface.writeAll("prefix");
-    try std.testing.expectEqual(3, try client.download(id, &writer, .{}));
+    try std.testing.expectEqual(3, try client.download(id, &writer.interface, .{}));
     try writer.interface.flush();
     var result: [9]u8 = undefined;
     try std.testing.expectEqual(result.len, try file.readPositionalAll(io, &result, 0));
@@ -197,7 +225,7 @@ test "HTTP upload and download support fixed chunk boundaries" {
 
     // One writer can be shared in ordered mode. Each file resets its detector.
     output.clearRetainingCapacity();
-    const out: xet.Client.Output = .{
+    const out: xet.Download.Output = .{
         .id = published.file_hash,
         .writer = &output.writer,
         .strategy = fixed.strategy(),
@@ -955,7 +983,7 @@ test "independent batches propagate worker errors and join before returning" {
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
     var writers: [96]std.Io.Writer = @splat(std.Io.Writer.fixed(&.{}));
-    var outputs: [96]xet.Client.Output = undefined;
+    var outputs: [96]xet.Download.Output = undefined;
     for (&outputs, &writers) |*out, *writer| out.* = .{ .id = xet.hash.zero, .writer = writer };
     try std.testing.expectError(error.InvalidConcurrency, client.downloadManyConcurrent(&outputs, 0));
     outputs[48].id = bad;
@@ -1025,7 +1053,7 @@ test "oversized reconstruction requests retry with fewer IDs" {
     var client = try xet.Client.init(a, io, server.origin, "");
     defer client.deinit();
     var sink: std.Io.Writer = .fixed(&.{});
-    var outputs: [4]xet.Client.Output = @splat(.{ .id = empty, .writer = &sink });
+    var outputs: [4]xet.Download.Output = @splat(.{ .id = empty, .writer = &sink });
     outputs[2].id = bad;
     outputs[3].id = bad;
     try std.testing.expectError(error.HashMismatch, client.downloadMany(&outputs));
@@ -1057,7 +1085,7 @@ test "a rejected large POST limits later batches without growing GET URLs" {
     defer client.deinit();
 
     var sink = std.Io.Writer.fixed(&.{});
-    var files: [2 * xet.Download.batch_limit]xet.Client.Output = undefined;
+    var files: [2 * xet.Download.batch_limit]xet.Download.Output = undefined;
     for (&files, 0..) |*out, i| out.* = .{
         .id = xet.hash.data(&.{@intCast(i)}),
         .writer = &sink,
@@ -1091,7 +1119,7 @@ test "a GET-only reconstruction endpoint is remembered across batches" {
     var stats: xet.Stats = .{};
     client.stats = &stats;
     var sink: std.Io.Writer = .fixed(&.{});
-    const outputs: [2]xet.Client.Output = @splat(.{ .id = xet.hash.zero, .writer = &sink });
+    const outputs: [2]xet.Download.Output = @splat(.{ .id = xet.hash.zero, .writer = &sink });
     try client.downloadMany(&outputs);
     try client.downloadMany(&outputs);
     try server.finish();
@@ -1128,7 +1156,7 @@ test "equal concurrent outputs share one transfer across batch boundaries" {
     defer client.deinit();
     var stats: xet.Stats = .{};
     client.stats = &stats;
-    var outputs: [51]xet.Client.Output = undefined;
+    var outputs: [51]xet.Download.Output = undefined;
     var writers: [outputs.len]std.Io.Writer = undefined;
     var bufs: [outputs.len][data.len]u8 = undefined;
     var lists: [2]std.ArrayList(xet.hash.Node) = @splat(.empty);
@@ -1181,7 +1209,7 @@ test "readRanges joins adjacent, overlapping and nested reads and detects short 
     client.stats = &stats;
     var buf: [12]u8 = @splat('!');
     var overlap: [14]u8 = undefined;
-    const ranges = [_]xet.Client.ReadRange{
+    const ranges = [_]xet.Download.Range{
         .{ .id = id, .start = 3, .dest = buf[0..4] },
         .{ .id = id, .start = 1, .dest = buf[8..10] },
         .{ .id = id, .start = std.math.maxInt(u64), .dest = buf[0..0] },
@@ -1218,7 +1246,7 @@ test "readRanges joins workers before returning a failed transfer" {
     var client = try xet.Client.init(a, std.testing.io, server.origin, "");
     defer client.deinit();
     var buf: [3]u8 = @splat('!');
-    var ranges: [3]xet.Client.ReadRange = undefined;
+    var ranges: [3]xet.Download.Range = undefined;
     for (&ranges, 0..) |*r, i| r.* = .{ .id = xet.hash.zero, .start = 2 * i, .dest = buf[i..][0..1] };
     try std.testing.expectError(error.BadRequest, client.readRanges(&ranges, 3));
     try std.testing.expectEqualStrings("!!!", &buf);
@@ -1961,12 +1989,12 @@ test "fill serves early and late readers from one HTTP download and propagates e
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "tmp", .{ .read = true });
     defer file.close(io);
+    var buf: [32]u8 = undefined;
     var fill: xet.Download.Fill = .{ .io = io, .file = file };
     var dest: [4]u8 = undefined;
     var reader = try io.concurrent(xet.Download.Fill.read, .{ &fill, 1, &dest });
     defer reader.cancel(io) catch {};
-    var buf: [32]u8 = undefined;
-    try t.expectEqual(data.len, try fill.run(&client, id, &buf, .{}));
+    try t.expectEqual(data.len, try client.fill(id, &fill, &buf, .{}));
     try reader.await(io);
     try t.expectEqualStrings(data[1..5], &dest);
     try fill.read(8, &dest);
@@ -1979,7 +2007,7 @@ test "fill serves early and late readers from one HTTP download and propagates e
     var failed: xet.Download.Fill = .{ .io = io, .file = bad };
     var waiting = try io.concurrent(xet.Download.Fill.wait, .{ &failed, 0, 100 });
     defer waiting.cancel(io) catch {};
-    try t.expectError(error.HashMismatch, failed.run(&client, xet.hash.zero, &.{}, .{}));
+    try t.expectError(error.HashMismatch, client.fill(xet.hash.zero, &failed, &.{}, .{}));
     try t.expectError(error.HashMismatch, waiting.await(io));
     try t.expectError(error.HashMismatch, failed.read(0, &dest));
     try server.finish();

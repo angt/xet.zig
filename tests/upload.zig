@@ -93,9 +93,16 @@ test "HTTP and custom uploads share the file writer and produce identical payloa
     var left = std.Io.Reader.fixed(data[cut + tail.len ..]);
     var right = left;
     try std.testing.expectEqualDeep(
-        try http.addPrefixed(&left, chunks[0..1], tail),
-        try local.addPrefixed(1, &right, chunks[0..1], tail, opts),
+        try http.add(.{ .chunks = chunks[0..1], .bytes = tail, .reader = &left }),
+        try local.add(1, .{ .chunks = chunks[0..1], .bytes = tail, .reader = &right }, opts),
     );
+    // A prepared prefix followed by final bytes needs no reader.
+    const input: xet.Upload.Input = .{ .chunks = chunks[0..1], .bytes = data[cut..] };
+    var expected: xet.hash.Aggregator = .{};
+    for (chunks) |chunk| try expected.add(chunk.node());
+    const result = try http.add(input);
+    try std.testing.expectEqual(try expected.fileHash(), result.file_hash);
+    try std.testing.expectEqualDeep(result, try local.add(2, input, opts));
     try local.finish();
     try http.finish();
     try server.finish();
@@ -243,7 +250,7 @@ fn captureUpload(
     } else if (mode == .prepared) {
         const chunks = try xet.chunker.chunkBuffer(allocator, data);
         defer allocator.free(chunks);
-        _ = try session.addChunks(chunks);
+        _ = try session.add(.{ .chunks = chunks });
     } else {
         try support.addBytes(&session, data);
     }
@@ -408,7 +415,7 @@ test "UploadSession packs two files into one Xorb" {
     var session = try client.uploadSession(allocator, .{ .pack = .{ .compression = .none } });
     defer session.deinit();
     const inputs = [_][]const u8{ "first", "second" };
-    for (inputs) |input| _ = try session.addBytes(input);
+    for (inputs) |input| _ = try session.add(.{ .bytes = input });
     try session.finish();
     try server.finish();
 
@@ -1133,7 +1140,7 @@ fn reconstructHttpShard(
     expected: []const u8,
     objects: []const *const xet.xorb.Serialized,
 ) !void {
-    var manifest = try xet.recon.planFromShard(allocator, shard_bytes, file_hash);
+    var manifest = try xet.Manifest.fromShard(allocator, shard_bytes, file_hash);
     defer manifest.deinit(allocator);
     const Context = struct {
         objects: []const *const xet.xorb.Serialized,
@@ -1173,7 +1180,7 @@ fn reconstructCapturedHttp(
     file_hash: xet.Hash,
     expected: []const u8,
 ) !void {
-    var manifest = try xet.recon.planFromShard(
+    var manifest = try xet.Manifest.fromShard(
         allocator,
         try capturedHttpShard(exchanges),
         file_hash,
@@ -1258,9 +1265,9 @@ test "queued upload releases staging if the last HTTP Xorb is rejected before di
         .probes = .none,
     });
     defer session.deinit();
-    _ = try session.addBytes("a");
-    _ = try session.addBytes("b");
-    _ = try session.addBytes("tail");
+    _ = try session.add(.{ .bytes = "a" });
+    _ = try session.add(.{ .bytes = "b" });
+    _ = try session.add(.{ .bytes = "tail" });
     try t.expect(budget.staged != 0);
     try server.finish();
     session.before_upload = .{ .context = &client, .call = Reject.check };
@@ -1290,10 +1297,10 @@ test "queued upload keeps the previous HTTP batch on late Xorb or shard rejectio
             .probes = .none,
         });
         defer session.deinit();
-        const first = try session.addBytes("old");
+        const first = try session.add(.{ .bytes = "old" });
         try session.flushBatch();
-        try t.expectEqual(first.file_hash, (try session.addBytes("old")).file_hash);
-        const second = try session.addBytes("new");
+        try t.expectEqual(first.file_hash, (try session.add(.{ .bytes = "old" })).file_hash);
+        const second = try session.add(.{ .bytes = "new" });
         try t.expectError(error.Forbidden, session.finish());
         try t.expectError(error.AlreadyFinished, session.finish());
         try server.finish();

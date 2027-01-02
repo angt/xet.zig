@@ -400,7 +400,7 @@ test "automatic probes follow remote matches across shards" {
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
     for ([_][]const u8{ "AAA", "AAA", "BBB", "AAA" }) |data|
-        _ = try session.addBytes(data);
+        _ = try session.add(.{ .bytes = data });
     try session.finish();
     try server.finish();
     for (server.exchanges.items[0..2]) |req|
@@ -434,7 +434,7 @@ fn checkAdaptive(opts: xet.Client.UploadOptions, expected: usize) !void {
     for (0..64) |i| {
         var data = [_]u8{ @intCast(i), 0 };
         while (xet.dedup.eligible(xet.hash.data(&data))) data[1] += 1;
-        _ = try session.addBytes(&data);
+        _ = try session.add(.{ .bytes = &data });
     }
     try session.finish();
     try server.finish();
@@ -476,7 +476,7 @@ fn checkProbes(probes: xet.Client.Probes, sampled: []const u8, expected: []const
 
     for ([_][]const u8{ "", "AAA", "BBB", sampled, "AAA", sampled }) |input| {
         var reader = std.Io.Reader.fixed(input);
-        _ = try session.addReader(&reader);
+        _ = try session.add(.{ .reader = &reader });
     }
     try session.finish();
     try server.finish();
@@ -514,7 +514,7 @@ test "disabled probes still consult a caller index" {
     var session = try client.uploadSession(a, .{ .probes = .none });
     defer session.deinit();
     session.dedup_source = index.source();
-    _ = try session.addBytes("a");
+    _ = try session.add(.{ .bytes = "a" });
     try session.finish();
     try server.finish();
     try std.testing.expectEqual(1, server.exchanges.items.len);
@@ -556,8 +556,8 @@ fn checkBuffered(probes: xet.Client.Probes, comptime n: usize, comptime len: usi
     var session = try client.uploadSession(a, .{});
     defer session.deinit();
     session.probes = probes;
-    _ = try session.addBytes("AAA");
-    for (chunks) |chunk| _ = try session.addBytes(chunk.data);
+    _ = try session.add(.{ .bytes = "AAA" });
+    for (chunks) |chunk| _ = try session.add(.{ .bytes = chunk.data });
     try session.finish();
     try std.testing.expectEqual(3 + len * n, stats.snapshot().logical);
     try std.testing.expectEqual(len * n, stats.snapshot().deduplicated);
@@ -580,10 +580,10 @@ test "auto uses file extents and leaves unknown streams and explicit probes alon
     defer client.deinit();
     var session = try client.uploadSession(a, .{ .probes = .{ .per_file_min = 3, .sample = false } });
     defer session.deinit();
-    _ = try session.addBytes("a");
-    _ = try session.addBytes("bb");
-    _ = try session.addChunks(&.{.{ .data = "ccc", .hash = xet.hash.data("ccc") }});
-    _ = try session.addChunks(&.{.{ .data = "dd", .hash = xet.hash.data("dd") }});
+    _ = try session.add(.{ .bytes = "a" });
+    _ = try session.add(.{ .bytes = "bb" });
+    _ = try session.add(.{ .chunks = &.{.{ .data = "ccc", .hash = xet.hash.data("ccc") }} });
+    _ = try session.add(.{ .chunks = &.{.{ .data = "dd", .hash = xet.hash.data("dd") }} });
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "source", .{ .read = true });
@@ -594,9 +594,9 @@ test "auto uses file extents and leaves unknown streams and explicit probes alon
     const nodes = [_]xet.hash.Node{.{ .hash = xet.hash.data("e"), .size = 1 }};
     _ = try session.addFile(file, .{ .data = .{ .nodes = &nodes } });
     var reader = std.Io.Reader.fixed("f");
-    _ = try session.addReader(&reader);
+    _ = try session.add(.{ .reader = &reader });
     session.probes.first = .per_file;
-    _ = try session.addBytes("g");
+    _ = try session.add(.{ .bytes = "g" });
     try session.finish();
     try server.finish();
     const expected = [_][]const u8{ "a", "ccc", "eee", "f", "g" };

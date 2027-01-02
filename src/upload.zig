@@ -1,5 +1,6 @@
-//! Packs files into shared Xorbs. Use `initConcurrent` for bounded storage writes or
-//! `init` to dispatch each operation yourself.
+//! Pack one file at a time into shared Xorbs. Session.initConcurrent dispatches
+//! storage writes. Session.init leaves dispatch to the caller. A file result
+//! identifies the content before the session publishes its shard.
 
 const std = @import("std");
 const Compute = @import("compute.zig");
@@ -220,6 +221,17 @@ pub const Core = struct {
 /// One producer plans files and calls `next` or `poll`. Workers may complete issued operations
 /// concurrently. Keep the session at a stable address while in use.
 pub const Session = struct {
+    /// A single file in order. Trust complete chunks, then chunk bytes and reader
+    /// contents as one stream. All fields are borrowed for the call. Empty is valid.
+    pub const Input = struct {
+        /// Complete chunks with trusted hashes and boundaries.
+        chunks: []const chunker.Chunk = &.{},
+        /// Unchunked bytes following the prepared prefix.
+        bytes: []const u8 = &.{},
+        /// Remaining bytes, from the current position through EOF.
+        reader: ?*std.Io.Reader = null,
+    };
+
     /// One file of this session
     pub const File = module.File;
     /// One unit of work for the caller
@@ -335,59 +347,12 @@ pub const Session = struct {
         self.file_id = file_id;
     }
 
-    /// Consume the reader from its current position to EOF and queue one file.
-    pub fn addReader(
-        self: *Session,
-        file_id: FileId,
-        reader: *std.Io.Reader,
-        opts: storage.PackOptions,
-    ) !storage.PublishResult {
-        return self.addPrefixed(file_id, reader, &.{}, &.{}, opts);
-    }
-
-    /// The reader starts after the trusted chunks and the unfinished tail.
-    /// The chunks follow the same contract as addChunks. All slices are borrowed.
-    pub fn addPrefixed(
-        self: *Session,
-        file_id: FileId,
-        reader: *std.Io.Reader,
-        chunks: []const chunker.Chunk,
-        tail: []const u8,
-        opts: storage.PackOptions,
-    ) !storage.PublishResult {
+    /// Packs one file and queues its plan for publication.
+    pub fn add(self: *Session, file_id: FileId, input: Input, opts: storage.PackOptions) !storage.PublishResult {
         var file: module.File = undefined;
         try self.beginFile(&file, file_id, opts);
         defer file.deinit();
-        return finishPrefixed(&file, reader, chunks, tail);
-    }
-
-    /// Adds a whole in-memory file and queues its plan for publication.
-    pub fn addBytes(
-        self: *Session,
-        file_id: FileId,
-        input: []const u8,
-        opts: storage.PackOptions,
-    ) !storage.PublishResult {
-        var file: module.File = undefined;
-        try self.beginFile(&file, file_id, opts);
-        defer file.deinit();
-        return finishBytes(&file, input);
-    }
-
-    /// Adds one complete file chunked by the caller, preserving session packing and deduplication.
-    /// Each hash must match its bytes. The chunks must follow the configured file boundaries.
-    /// The caller may release the slices on return. An empty slice adds an empty file.
-    pub fn addChunks(
-        self: *Session,
-        file_id: FileId,
-        chunks: []const chunker.Chunk,
-        opts: storage.PackOptions,
-    ) !storage.PublishResult {
-        var file: module.File = undefined;
-        try self.beginFile(&file, file_id, opts);
-        defer file.deinit();
-        try file.publisher.writePrepared(chunks);
-        return file.finish();
+        return finishInput(&file, input);
     }
 
     /// Issues one operation or returns null if the queue is empty. More work can
@@ -406,6 +371,7 @@ pub const Session = struct {
         return .{ .work = work, .session = self };
     }
 
+    /// Manual dispatch result. Done means the remaining shards have been published.
     pub const Poll = union(enum) { ready: module.Operation, pending, done };
 
     /// Like next, but after close also issue the shards, one at a time.
@@ -831,7 +797,7 @@ fn readBuffer(file: *File, min: usize, size: usize) ![]u8 {
     return session.read_buffer;
 }
 
-// A local upload reads exactly the advertised extent, even if the file grows.
+/// Read at most the declared remaining extent. An early EOF is an error.
 pub fn readFile(reader: *std.Io.File.Reader, buffer: []u8) ![]u8 {
     const left = (try reader.getSize()) - reader.logicalPos();
     const dst = buffer[0..@min(left, buffer.len)];
@@ -877,6 +843,7 @@ fn probeBlock(file: *File, chunks: []const chunker.Chunk) !?usize {
     return 0;
 }
 
+/// Finish from a sized reader, preserving the unfinished prefix across reads.
 pub fn finishFile(file: *File, reader: *std.Io.File.Reader, prefix: []const u8, probe: bool) !storage.PublishResult {
     if (file.publisher.opts.strategy != null or try reader.getSize() < constants.target_xorb_size)
         return finishReader(file, reader, prefix);
@@ -922,14 +889,15 @@ noinline fn readAhead(file: *File, reader: *std.Io.File.Reader, prefix: []const 
     return finishBytes(file, tail);
 }
 
-/// Uses the caller's buffered bytes directly and reuses one large read buffer per session.
-pub fn finishPrefixed(file: *File, source: *std.Io.Reader, chunks: []const chunker.Chunk, tail: []const u8) !storage.PublishResult {
-    if (chunks.len != 0) try file.publisher.writePrepared(chunks);
-    if (tail.len != 0) try file.write(tail);
-    return finishReader(file, source, source.buffered());
+/// Consume trusted chunks, then stream raw bytes without inserting a cut.
+pub fn finishInput(file: *File, input: Session.Input) !storage.PublishResult {
+    if (input.chunks.len != 0) try file.publisher.writePrepared(input.chunks);
+    const reader = input.reader orelse return finishBytes(file, input.bytes);
+    if (input.bytes.len != 0) try file.write(input.bytes);
+    return finishReader(file, reader, reader.buffered());
 }
 
-pub fn finishBytes(file: *File, bytes: []const u8) !storage.PublishResult {
+fn finishBytes(file: *File, bytes: []const u8) !storage.PublishResult {
     if (bytes.len != 0) try file.publisher.writeLast(bytes);
     return file.finish();
 }
@@ -943,7 +911,9 @@ const FirstRead = struct {
     const buffer = bytes[2048..];
 };
 
-fn finishReader(file: *File, source: anytype, prefix: []const u8) !storage.PublishResult {
+/// Append a pending tail before reading the rest. A stream may already hold
+/// the prefix in its buffer. A seekable reader starts after that prefix.
+pub fn finishReader(file: *File, source: anytype, prefix: []const u8) !storage.PublishResult {
     const stream = @TypeOf(source) == *std.Io.Reader;
     if (prefix.len != 0) {
         try file.write(prefix);
@@ -957,23 +927,23 @@ fn finishReader(file: *File, source: anytype, prefix: []const u8) !storage.Publi
     var extra: [1]u8 = undefined;
     var carry: usize = 0;
     while (true) : (first = false) {
-        const size: usize = if (stream or first) min else constants.target_xorb_size;
-        const borrow = size == min and file.scratch.len < min and
+        const borrow = file.scratch.len < min and
             file.session.read_buffer.len == 0 and FirstRead.mutex.tryLock();
         defer if (borrow) FirstRead.mutex.unlock();
-        const buffer: []u8 = if (borrow) FirstRead.buffer else try readBuffer(file, min, size);
+        const buffer: []u8 = if (borrow) FirstRead.buffer else try readBuffer(file, min, min);
         const part = if (stream) blk: {
             if (carry != 0) buffer[0] = extra[0];
             const n = carry + try source.readSliceShort(buffer[carry..]);
             carry = 0;
             break :blk buffer[0..n];
         } else try readFile(source, buffer);
-        if (part.len < buffer.len or (!stream and source.logicalPos() == try source.getSize()))
-            return finishBytes(file, part);
-        // Check for EOF before growing the session buffer. Any byte read
-        // belongs at the start of the next block.
-        const grow = stream and first and file.scratch.len < min and buffer.len < constants.target_xorb_size;
-        if (grow and source.bufferedLen() == 0) {
+        const left: ?u64 = if (stream) null else (try source.getSize()) - source.logicalPos();
+        if (part.len < buffer.len or left == 0) return finishBytes(file, part);
+        // Grow only if a larger read can save a call. For streams, probe
+        // for EOF and carry the first byte into the next block.
+        const grow = first and file.scratch.len < min and buffer.len < constants.target_xorb_size and
+            (stream or left.? > buffer.len);
+        if (stream and grow and source.bufferedLen() == 0) {
             carry = try source.readSliceShort(&extra);
             if (carry == 0) return finishBytes(file, part);
         }
@@ -1006,9 +976,9 @@ test "default uploads mix BG4, LZ4 and raw chunks in one Xorb" {
         if (i % 2 == 1) b.* = 0x40;
     }
     const zeros: [weights.len]u8 = @splat(0);
-    _ = try session.addBytes(0, &weights, opts);
-    _ = try session.addBytes(1, &zeros, opts);
-    _ = try session.addBytes(2, "tail", opts);
+    _ = try session.add(0, .{ .bytes = &weights }, opts);
+    _ = try session.add(1, .{ .bytes = &zeros }, opts);
+    _ = try session.add(2, .{ .bytes = "tail" }, opts);
     try session.finish();
 
     try t.expectEqual(1, destination.count(.xorb));
@@ -1039,7 +1009,7 @@ test "finish refuses to publish when a worker fails while it drains" {
     defer destination.deinit();
     var session = Session.init(allocator, destination.store(), .{});
     defer session.deinit();
-    _ = try session.addBytes(1, "alpha", .{ .compression = .none, .max_xorb_chunks = 1 });
+    _ = try session.add(1, .{ .bytes = "alpha" }, .{ .compression = .none, .max_xorb_chunks = 1 });
     var operation = session.next().?;
     var hook = Hook{ .operation = &operation };
     test_hook.finish = .{ .context = &hook, .callback = Hook.cancel };
@@ -1057,12 +1027,12 @@ test "invalid prepared chunks release the file and an empty manifest is valid" {
     defer destination.deinit();
     var session = Session.init(a, destination.store(), .{});
     defer session.deinit();
-    try std.testing.expectError(error.InvalidChunkSize, session.addChunks(0, &.{
+    try std.testing.expectError(error.InvalidChunkSize, session.add(0, .{ .chunks = &.{
         .{ .hash = hashing.data("abc"), .data = "abc" },
         .{ .hash = hashing.data(""), .data = "" },
-    }, .{}));
-    const empty = try session.addChunks(1, &.{}, .{});
-    const streamed = try session.addBytes(2, "", .{});
+    } }, .{}));
+    const empty = try session.add(1, .{ .chunks = &.{} }, .{});
+    const streamed = try session.add(2, .{ .bytes = "" }, .{});
     try std.testing.expectEqual(streamed, empty);
 }
 
@@ -1083,7 +1053,7 @@ test "aborting one upload rolls back only its own progress" {
         const node = hashing.Node{ .hash = hashing.data("abc"), .size = 3 };
         try file.reuse(.{ .xorb_hash = hashing.data("xorb"), .chunk_index_start = 0, .nodes = &.{node} });
         try std.testing.expectEqual(3, stats.snapshot().logical);
-        _ = try second.addBytes(0, "data", .{});
+        _ = try second.add(0, .{ .bytes = "data" }, .{});
         try std.testing.expectEqual(7, stats.snapshot().logical);
     }
     const totals = stats.snapshot();
@@ -1102,7 +1072,7 @@ test "indexed writes only read gaps and reject changed source bytes" {
     defer session.deinit();
     var stats: Stats = .{};
     session.stats = &stats;
-    _ = try session.addBytes(0, "abc", .{});
+    _ = try session.add(0, .{ .bytes = "abc" }, .{});
     try session.flushBatch();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1307,7 +1277,7 @@ test "reader boundary and continued reads fit a small upload allocator" {
     for ([_]usize{ n, n + 1, bytes.len }) |len| {
         var reference = Session.init(t.allocator, storage.noStore(), .{});
         defer reference.deinit();
-        const expected = try reference.addBytes(0, bytes[0..len], .{});
+        const expected = try reference.add(0, .{ .bytes = bytes[0..len] }, .{});
         for ([_]bool{ false, true }) |busy| {
             if (busy) try t.expect(FirstRead.mutex.tryLock());
             defer if (busy) FirstRead.mutex.unlock();
@@ -1318,7 +1288,7 @@ test "reader boundary and continued reads fit a small upload allocator" {
             defer session.deinit();
             var src = std.Io.Reader.fixed(bytes[0..len]);
             var reader = src.limited(.unlimited, &.{});
-            const result = try session.addReader(0, &reader.interface, .{});
+            const result = try session.add(0, .{ .reader = &reader.interface }, .{});
             try t.expectEqual(len, result.size);
             try t.expectEqual(expected.file_hash, result.file_hash);
             try t.expectEqual(if (busy) @as(usize, n) else 0, session.core.read_buffer.len);
@@ -1358,15 +1328,15 @@ test "reader boundary preserves short reads and rolls back a failed read" {
         var retry = Session.init(t.allocator, storage.noStore(), .{});
         defer retry.deinit();
         var bad = Reader{ .rest = bytes[0..len], .fail = true };
-        try t.expectError(error.ReadFailed, retry.addReader(0, &bad.interface, .{}));
+        try t.expectError(error.ReadFailed, retry.add(0, .{ .reader = &bad.interface }, .{}));
         try t.expectEqual(0, retry.core.packing.writer.count());
         if (len <= n) try t.expectEqual(0, retry.core.read_buffer.len);
-        const expected = try retry.addBytes(0, bytes[0..len], .{});
+        const expected = try retry.add(0, .{ .bytes = bytes[0..len] }, .{});
 
         var session = Session.init(t.allocator, storage.noStore(), .{});
         defer session.deinit();
         var good = Reader{ .rest = bytes[0..len] };
-        const result = try session.addReader(0, &good.interface, .{});
+        const result = try session.add(0, .{ .reader = &good.interface }, .{});
         try t.expectEqual(len, result.size);
         try t.expectEqual(expected.file_hash, result.file_hash);
     }
@@ -1379,19 +1349,19 @@ test "reader scratch is released on error and busy readers reuse session storage
     defer session.deinit();
 
     var bad = std.Io.Reader.failing;
-    try t.expectError(error.ReadFailed, session.addReader(0, &bad, .{}));
+    try t.expectError(error.ReadFailed, session.add(0, .{ .reader = &bad }, .{}));
     try t.expect(FirstRead.mutex.tryLock());
     defer FirstRead.mutex.unlock();
 
-    const expected = try session.addBytes(0, "data", .{});
+    const expected = try session.add(0, .{ .bytes = "data" }, .{});
     var bytes = std.Io.Reader.fixed("data");
     var first = bytes.limited(.limited(4), &.{});
-    const result = try session.addReader(1, &first.interface, .{});
+    const result = try session.add(1, .{ .reader = &first.interface }, .{});
     try t.expectEqual(expected.file_hash, result.file_hash);
     const buf = session.core.read_buffer;
     try t.expectEqual(constants.max_chunk_size, buf.len);
     var second = std.Io.Reader.fixed("data");
-    try t.expectEqual(expected.file_hash, (try session.addReader(2, &second, .{})).file_hash);
+    try t.expectEqual(expected.file_hash, (try session.add(2, .{ .reader = &second }, .{})).file_hash);
     try t.expectEqual(buf.ptr, session.core.read_buffer.ptr);
 
     var file: File = undefined;

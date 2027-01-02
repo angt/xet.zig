@@ -1,6 +1,6 @@
-//! Immutable packs of decoded files. All integers on disk are little-endian.
-//! Map the image with `open`, load only the directory with `File.init` or supply the
-//! directory bytes to `Index.open`.
+//! Store immutable decoded files behind a little-endian directory keyed by file ID.
+//! The directory checksum covers metadata. Trust or verify the payload separately.
+
 const std = @import("std");
 const hashing = @import("hash.zig");
 const Io = std.Io;
@@ -113,6 +113,7 @@ pub const Index = struct {
     data_start: usize,
     size: u64,
 
+    /// Bytes required to compute the directory length before reading the index.
     pub const header_size = @sizeOf(Header);
 
     /// Returns the required prefix length, including the header. Pass at least

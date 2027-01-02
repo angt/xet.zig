@@ -1,5 +1,5 @@
-//! Content-defined chunking for Xet. Use `Chunker` for a stream and `chunkBuffer` for
-//! a complete in-memory file.
+//! Split bytes at canonical or caller-selected boundaries. Use chunkBuffer
+//! for contiguous input or keep a Chunker across fragments of one file.
 
 const std = @import("std");
 const parallel = @import("parallel.zig");
@@ -96,6 +96,7 @@ pub const Fixed = struct {
         return .init(self);
     }
 
+    /// Return the number of new bytes through the next fixed boundary, or null.
     pub fn next(self: *Fixed, previous: []const u8, input: []const u8) !?usize {
         const remaining = self.size -| previous.len;
         if (remaining == 0) return error.InvalidChunkBoundary;

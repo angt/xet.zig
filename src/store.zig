@@ -1,5 +1,5 @@
-//! Packs chunks into Xorbs and records their locations in shards. The application
-//! supplies the destination for both object types.
+//! Send encoded Xorbs and shard metadata to a storage callback.
+//! Keep the destination alive through the last outstanding operation.
 
 const std = @import("std");
 const Compute = @import("compute.zig");
@@ -325,12 +325,7 @@ pub const XorbWriter = struct {
     fn deliver(self: *XorbWriter, object: *xorb.Serialized) !hashing.Hash {
         if (self.stored.get(object.hash)) |index| {
             if (self.carries_committed) self.retained = self.xorbs.items.len;
-            if (!self.discarding) {
-                if (self.new_xorb_listener) |listener| try listener.callback(
-                    listener.context,
-                    self.xorbs.items[index],
-                );
-            }
+            try self.notifyXorb(index);
             if (self.op_listener) |listener| _ = try listener.callback(listener.context, .{
                 .reference = .{
                     .xorb_hash = object.hash,
@@ -338,11 +333,7 @@ pub const XorbWriter = struct {
                     .nodes = object.nodes,
                 },
             });
-            if (self.flush_listener) |listener| try listener.callback(
-                listener.context,
-                object.hash,
-            );
-            return object.hash;
+            return self.flushed(object.hash);
         }
         try self.stored.ensureUnusedCapacity(self.allocator, 1);
         const item: Object = .{
@@ -369,12 +360,19 @@ pub const XorbWriter = struct {
             } });
             if (disposition == .retain) object.bytes = &.{};
         };
-        if (!self.discarding and index < self.xorbs.items.len) {
-            if (self.new_xorb_listener) |listener|
-                try listener.callback(listener.context, self.xorbs.items[index]);
-        }
-        if (self.flush_listener) |listener| try listener.callback(listener.context, object.hash);
-        return object.hash;
+        try self.notifyXorb(index);
+        return self.flushed(object.hash);
+    }
+
+    fn notifyXorb(self: *XorbWriter, index: usize) !void {
+        const listener = self.new_xorb_listener orelse return;
+        if (!self.discarding and index < self.xorbs.items.len)
+            try listener.callback(listener.context, self.xorbs.items[index]);
+    }
+
+    fn flushed(self: *XorbWriter, id: hashing.Hash) !hashing.Hash {
+        if (self.flush_listener) |listener| try listener.callback(listener.context, id);
+        return id;
     }
 };
 
@@ -543,6 +541,11 @@ pub fn publish(allocator: std.mem.Allocator, package: *const Package, store: Sto
 pub const max_shard_size = 64 * 1024 * 1024;
 const empty_shard_size = shard.header_size + 2 * shard.entry_size;
 
+fn shardCapacity(limit: usize) !usize {
+    if (limit < empty_shard_size) return error.ShardTooLarge;
+    return (limit - empty_shard_size) / shard.entry_size;
+}
+
 /// Stores one shard, splitting it when it is larger than the limit
 pub fn publishShard(
     allocator: std.mem.Allocator,
@@ -560,7 +563,7 @@ fn publishShardLimited(
     destination: Store,
     limit: usize,
 ) !void {
-    if (limit < empty_shard_size) return error.ShardTooLarge;
+    const capacity = try shardCapacity(limit);
     if (bytes.len <= limit) return putShard(destination, bytes, raw_size);
 
     const reader = try shard.Reader.init(bytes);
@@ -576,7 +579,7 @@ fn publishShardLimited(
                 for (records.items) |record| record.deinit(allocator);
                 records.clearRetainingCapacity();
             }
-            var room = (limit - empty_shard_size) / shard.entry_size;
+            var room = capacity;
             while (remaining != 0) : (remaining -= 1) {
                 const info = if (files) try reader.fileAt(index) else try reader.xorbAt(index);
                 const count = if (files) (info.end - info.offset) / shard.entry_size else @as(usize, info.count) + 1;
@@ -780,8 +783,7 @@ pub const Shards = struct {
     }
 
     fn prepare(it: *Shards, limit: usize) !void {
-        if (limit < empty_shard_size) return error.ShardTooLarge;
-        const capacity = (limit - empty_shard_size) / shard.entry_size;
+        const capacity = try shardCapacity(limit);
         it.remaining_xorbs = try shard.prepareRecords(it.files, it.objects);
         it.remaining_files = it.files;
         var total: usize = 0;
@@ -2822,4 +2824,51 @@ test "parallel grouping rolls back the writer when a full Xorb fails" {
     const chunk = chunker.Chunk{ .data = &bytes, .hash = hashing.data(&bytes) };
     try t.expectError(error.InjectedStoreFailure, p.writeMisses(&.{ chunk, chunk }));
     try t.expectEqual(0, p.writer.count());
+}
+
+test "Xorb listeners observe stored and repeated chunks in order without taking bytes twice" {
+    const Trace = struct {
+        events: [8]u8 = undefined,
+        n: usize = 0,
+
+        fn note(raw: *anyopaque, event: u8) void {
+            const trace: *@This() = @ptrCast(@alignCast(raw));
+            trace.events[trace.n] = event;
+            trace.n += 1;
+        }
+        fn put(raw: *anyopaque, _: Object) !void {
+            note(raw, 'p');
+        }
+        fn take(raw: *anyopaque, obj: Object, a: std.mem.Allocator) !void {
+            note(raw, 't');
+            a.free(obj.data);
+        }
+        fn operation(raw: *anyopaque, op: Operation) !OperationDisposition {
+            note(raw, if (op == .store) 's' else 'r');
+            return .release;
+        }
+        fn closed(raw: *anyopaque, _: shard.Xorb) !void {
+            note(raw, 'c');
+        }
+        fn flushed(raw: *anyopaque, _: hashing.Hash) !void {
+            note(raw, 'f');
+        }
+    };
+    for ([_]bool{ false, true }) |observe| {
+        var trace: Trace = .{};
+        var w = XorbWriter.init(std.testing.allocator, .{
+            .context = &trace,
+            .put_fn = Trace.put,
+            .take_fn = Trace.take,
+        }, .none);
+        defer w.deinit();
+        if (observe) w.op_listener = .{ .context = &trace, .callback = Trace.operation };
+        w.new_xorb_listener = .{ .context = &trace, .callback = Trace.closed };
+        w.flush_listener = .{ .context = &trace, .callback = Trace.flushed };
+        for (0..2) |_| {
+            try w.add(.{ .data = "abc", .hash = hashing.data("abc") });
+            _ = try w.flush();
+        }
+        try std.testing.expectEqualStrings(if (observe) "pscfcrf" else "tcfcf", trace.events[0..trace.n]);
+    }
 }

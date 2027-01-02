@@ -175,7 +175,7 @@ test "footerless and empty-lookup shards validate and plan with unknown encoded 
             bytes,
             file_hash,
         ));
-        var manifest = try xet.recon.planFromShard(allocator, bytes, file_hash);
+        var manifest = try xet.Manifest.fromShard(allocator, bytes, file_hash);
         defer manifest.deinit(allocator);
         try std.testing.expectEqual(@as(usize, 1), manifest.plan.terms.len);
         try std.testing.expect(manifest.plan.locations[0].byte_range == null);
@@ -211,7 +211,7 @@ test "unknown encoded length uses transport and verifies nonzero chunk start" {
         .serialized_size = 0,
     }});
     defer allocator.free(bytes);
-    var manifest = try xet.recon.planFromShard(allocator, bytes, file_hash);
+    var manifest = try xet.Manifest.fromShard(allocator, bytes, file_hash);
     defer manifest.deinit(allocator);
     try std.testing.expect(manifest.plan.locations[0].byte_range == null);
     var fetch_context = SliceOpener{ .bytes = object.bytes };
@@ -651,7 +651,7 @@ fn exercisePartialShard(allocator: std.mem.Allocator, comptime streaming: bool) 
     var fixture = try initPartialFixture(allocator);
     defer fixture.object.deinit(allocator);
     defer allocator.free(fixture.shard_bytes);
-    var manifest = try xet.recon.planFromShard(allocator, fixture.shard_bytes, fixture.file_hash);
+    var manifest = try xet.Manifest.fromShard(allocator, fixture.shard_bytes, fixture.file_hash);
     defer manifest.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 3), manifest.size);
     try std.testing.expectEqual(@as(usize, 1), manifest.chunks.len);

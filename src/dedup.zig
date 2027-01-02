@@ -1,4 +1,5 @@
-//! Finds previously stored runs of chunks in an upload session or a shard index.
+//! Find a previously stored contiguous run at the start of a list of nodes.
+//! Callers keep index data stable while a run borrows it.
 
 const std = @import("std");
 const hashing = @import("hash.zig");

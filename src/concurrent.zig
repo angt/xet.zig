@@ -1,5 +1,5 @@
-//! Bounded transfers with `std.Io.Select`. Transport tasks stay on the transfer
-//! runtime. Verification can use a separate compute runtime.
+//! Schedule transfer tasks on the I/O runtime and compute work on the
+//! selected compute runtime. Join outstanding work before reclaiming buffers.
 
 const std = @import("std");
 const Compute = @import("compute.zig");
@@ -555,8 +555,10 @@ const frame_buffer_size = 2 * verify.frame_group * constants.max_chunk_size;
 const serial_buffer_size = frame_buffer_size / 2;
 
 pub const default_window = 8;
-pub const positional_workers = 16;
+const positional_workers = fill.workers;
 
+// Both drains require an embedded File.Writer.interface. Adapters that
+// transform bytes before forwarding them keep their own drain.
 pub fn fileWriter(w: *std.Io.Writer) ?*std.Io.File.Writer {
     if (w.vtable.drain != std.Io.File.Writer.drain and w.vtable.drain != fill.drain) return null;
     return @alignCast(@fieldParentPtr("interface", w));
@@ -3989,4 +3991,29 @@ test "late positional readers share only runs with room for their stored boundar
         }
     }
     try t.expectEqual(0, remote.opened.load(.monotonic));
+}
+
+test "positional fills publish gaps before verification and clear them on failure" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "fill", .{ .read = true });
+    defer file.close(io);
+    var f: fill.Fill = .{ .io = io, .file = file };
+    var out = fill.Producer.init(&f, &.{}, true);
+    var d = Destination{ .out = &out.writer, .pos = 3 };
+    try d.writeAll("def");
+    try t.expectEqual(1, f.regions.len);
+    try t.expectEqual(3, f.regions[0].start);
+    try f.wait(3, 3);
+    try out.writer.interface.writeAll("abc");
+    try t.expectEqual(1, f.regions.len);
+    try t.expectEqual(0, f.regions[0].start);
+    try t.expectEqual(6, f.regions[0].end);
+    var bytes: [6]u8 = undefined;
+    try t.expectEqual(6, try file.readPositionalAll(io, &bytes, 0));
+    try t.expectEqualStrings("abcdef", &bytes);
+    out.finish(error.HashMismatch);
+    try t.expectError(error.HashMismatch, f.wait(3, 3));
 }

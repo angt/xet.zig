@@ -1,8 +1,8 @@
-//! Plans local copies and remote fetches for a file with known chunk hashes.
+//! Walk a verified chunk list in file order. Each operation either borrows
+//! a local match or describes a fetch. Release the operation after use.
 
 const module = @This();
 const std = @import("std");
-const constants = @import("constants.zig");
 const hashing = @import("hash.zig");
 const recon = @import("recon.zig");
 
@@ -121,22 +121,6 @@ pub const Operation = union(enum) {
     }
 };
 
-/// A complete download program for one file.
-/// Borrows target metadata and owns every base match the operations hold.
-pub const Program = struct {
-    /// Expected size of the file
-    size: u64,
-    /// Steps in file order
-    operations: []Operation,
-
-    /// Releases the operations and the list that holds them
-    pub fn deinit(self: *Program, allocator: std.mem.Allocator) void {
-        for (self.operations) |*operation| operation.deinit();
-        allocator.free(self.operations);
-        self.* = undefined;
-    }
-};
-
 /// Produces owned operations one at a time, without collecting the whole plan
 pub const Cursor = struct {
     /// One step of this program
@@ -149,6 +133,7 @@ pub const Cursor = struct {
     pub const TargetChunk = module.TargetChunk;
     /// What to read for one file and where to read it
     pub const Plan = recon.Plan;
+    /// Metadata returned by Client.getPlan or Plan.dupe. Free it with its allocator.
     pub const OwnedPlan = recon.OwnedPlan;
     /// The size and hash a decoded chunk must have
     pub const ExpectedChunk = recon.ExpectedChunk;
@@ -202,6 +187,11 @@ pub const Cursor = struct {
         match: ?module.BaseMatch,
     };
 
+    /// Borrow the plan and its matching chunks together through the last fetch.
+    pub fn fromManifest(allocator: std.mem.Allocator, manifest: *const recon.Manifest, base: ?module.Base) !Cursor {
+        return init(allocator, &manifest.plan, manifest.chunks, base);
+    }
+
     /// Validates a whole-file plan against the expected chunks. Keep the plan and
     /// nodes alive through the last issued fetch.
     pub fn init(
@@ -216,7 +206,7 @@ pub const Cursor = struct {
             .target = target,
             .expected_chunks = expected_chunks,
             .base = base,
-            .size = try validateTarget(target, expected_chunks),
+            .size = try target.validateChunks(expected_chunks),
             .locator = recon.Locator.init(allocator, target.locations),
         };
     }
@@ -337,57 +327,3 @@ pub const Cursor = struct {
         self.lookahead = null;
     }
 };
-
-/// Collects every operation of one file into a program
-pub fn plan(
-    allocator: std.mem.Allocator,
-    target: *const recon.Plan,
-    expected_chunks: []const recon.ExpectedChunk,
-    base: ?Base,
-) !Program {
-    var cursor = try Cursor.init(allocator, target, expected_chunks, base);
-    defer cursor.deinit();
-    var operations: std.ArrayList(Operation) = .empty;
-    errdefer {
-        for (operations.items) |*operation| operation.deinit();
-        operations.deinit(allocator);
-    }
-    while (try cursor.next()) |operation_value| {
-        var operation = operation_value;
-        errdefer operation.deinit();
-        try operations.append(allocator, operation);
-    }
-    return .{ .size = cursor.size, .operations = try operations.toOwnedSlice(allocator) };
-}
-
-/// Checks that the plan describes `expected_chunks` and returns the file size.
-/// Returns `error.SizeMismatch`, `error.InvalidRange` or `error.HashMismatch`
-/// when the plan and the chunks disagree.
-pub fn validateTarget(
-    target: *const recon.Plan,
-    expected_chunks: []const recon.ExpectedChunk,
-) !u64 {
-    var nodes: hashing.Aggregator = .{};
-    var next: usize = 0;
-    var total: u64 = 0;
-    for (target.terms) |term| {
-        if (term.range.start >= term.range.end) return error.InvalidRange;
-        const count: usize = term.range.end - term.range.start;
-        if (count > expected_chunks.len -| next) return error.SizeMismatch;
-        var term_size: u64 = 0;
-        for (expected_chunks[next..][0..count]) |chunk| {
-            if (chunk.size == 0 or chunk.size > constants.max_chunk_size)
-                return error.InvalidChunkSize;
-            term_size = std.math.add(u64, term_size, chunk.size) catch return error.InvalidSize;
-            total = std.math.add(u64, total, chunk.size) catch return error.InvalidSize;
-            if (target.file_hash != null) try nodes.add(chunk);
-        }
-        if (term_size != term.unpacked_length) return error.SizeMismatch;
-        next += count;
-    }
-    if (next != expected_chunks.len) return error.SizeMismatch;
-    if (target.file_hash) |expected_hash| {
-        if (!hashing.eql(expected_hash, try nodes.fileHash())) return error.HashMismatch;
-    }
-    return total;
-}

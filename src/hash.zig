@@ -1,5 +1,5 @@
-//! Xet hashes for chunks, Xorbs, files and Merkle nodes. Use `toHex` and `fromHex` for
-//! the text representation.
+//! Construct Xet IDs from chunks in file order. Use the Xet text conversion
+//! functions at API boundaries. A chunk hash and a file ID have different roles.
 
 const std = @import("std");
 const constants = @import("constants.zig");
@@ -229,7 +229,11 @@ pub fn xorb(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
 /// Returns the file ID for ordered chunk nodes. An empty file has ID `zero`.
 pub fn file(allocator: std.mem.Allocator, nodes: []const Node) !Hash {
     if (nodes.len == 0) return zero;
-    const root = try aggregate(allocator, nodes);
+    return fileFromRoot(try aggregate(allocator, nodes));
+}
+
+/// File ID for the Merkle root of a nonempty file. Empty files use zero.
+pub fn fileFromRoot(root: Hash) Hash {
     return keyed(zero, &root);
 }
 
@@ -304,7 +308,7 @@ pub const Aggregator = struct {
     pub fn fileHash(self: *const Aggregator) !Hash {
         if (self.leaves == 0) return zero;
         const value = try self.root();
-        return keyed(zero, &value);
+        return fileFromRoot(value);
     }
 };
 
@@ -319,6 +323,7 @@ pub const Subtree = struct {
     bounds: Bounds,
     size: u64,
 
+    /// Mark real file edges only. Interior boundaries can change after concatenation.
     pub const Bounds = struct {
         at_start: bool = false,
         at_end: bool = false,
@@ -330,6 +335,7 @@ pub const Subtree = struct {
         return build(a, bounds, try totalSize(chunks), chunks, .{}, .{});
     }
 
+    /// Free the summary using the allocator passed to init or concat.
     pub fn deinit(self: *Subtree, a: std.mem.Allocator) void {
         self.nodes.deinit(a);
         self.levels.deinit(a);
@@ -359,9 +365,10 @@ pub const Subtree = struct {
         return self.nodes.items[0].hash;
     }
 
+    /// Return the file ID only when the summary includes both file edges.
     pub fn fileHash(self: *const Subtree) ?Hash {
         const value = self.root() orelse return null;
-        return if (self.nodes.items.len == 0) zero else keyed(zero, &value);
+        return if (self.nodes.items.len == 0) zero else fileFromRoot(value);
     }
 
     fn cursor(self: *const Subtree) Cursor {

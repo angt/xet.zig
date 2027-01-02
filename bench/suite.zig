@@ -516,9 +516,9 @@ fn push(s: *Suite, c: Case, t: *Trial) !void {
     for (0..count) |i| {
         if (relocated and i == 1) try session.flushBatch();
         results[i] = if (relocated or c == .@"push.prepared")
-            try session.addChunks(i, if (i == 0) input.chunks else moved, opts)
+            try session.add(i, .{ .chunks = if (i == 0) input.chunks else moved }, opts)
         else
-            try session.addBytes(i, if (tiny) s.small.?.slice(i) else input.bytes, opts);
+            try session.add(i, .{ .bytes = if (tiny) s.small.?.slice(i) else input.bytes }, opts);
         try drain(&session);
     }
     try session.close();

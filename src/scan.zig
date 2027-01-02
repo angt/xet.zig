@@ -1,5 +1,6 @@
-//! Hash a local file once, optionally copying it or retaining upload data.
-//! Reuse a Scan between files. Results borrow its lists until the next scan.
+//! Compute a file ID without a store. A reusable Scan owns descriptor lists.
+//! A standalone prefix owns its descriptor slice and borrows the input bytes.
+
 const Scan = @This();
 const std = @import("std");
 const Compute = @import("compute.zig");
@@ -15,12 +16,14 @@ allocator: std.mem.Allocator,
 chunks: std.ArrayList(chunker.Chunk) = .empty,
 nodes: std.ArrayList(hash.Node) = .empty,
 
+/// Release both reusable lists and invalidate all borrowed scan results.
 pub fn deinit(s: *Scan) void {
     s.chunks.deinit(s.allocator);
     s.nodes.deinit(s.allocator);
     s.* = undefined;
 }
 
+/// Choose what to keep or copy while computing the ID in a single pass.
 pub const Options = struct {
     /// Chunks borrow the whole input buffer. Nodes keep only hashes and sizes,
     /// up to the given count. On overflow the ID is still valid and data is none.
@@ -36,8 +39,10 @@ pub const Options = struct {
     strategy: ?chunker.Strategy = null,
 };
 
+/// Borrowed until the next scan or deinit. Chunks also borrow the file buffer.
 pub const Data = union(enum) { none, chunks: []const chunker.Chunk, nodes: []const hash.Node };
 
+/// The complete file ID is available even when a node limit prevented retention.
 pub const Result = struct {
     id: hash.Hash,
     data: Data,
@@ -75,15 +80,16 @@ pub fn file(s: *Scan, io: Io, source: Io.File, size: u64, buffer: []u8, opts: Op
     };
 }
 
+/// The first len bytes of a file. The descriptor slice is owned by the caller.
+/// Chunk data and the unfinished tail both point into the original input.
 pub const Prefix = struct {
     chunks: []const chunker.Chunk,
     tail: []const u8,
     len: usize,
 };
 
-/// Prepare a canonical prefix for addPrefixed. Set final only at EOF.
-/// Free the descriptor slice with allocator.free. All bytes borrow input.
-/// Pass null for scalar chunking.
+/// Prepare canonical boundaries. Only set final at EOF. Pass null for scalar
+/// work. Free prefix.chunks with allocator and keep the input until use ends.
 pub fn prefix(allocator: std.mem.Allocator, compute: ?Compute, input: []const u8, final: bool) std.mem.Allocator.Error!Prefix {
     var it: chunker.Iterator = .{ .compute = compute, .input = input, .final = final };
     var chunks: std.ArrayList(chunker.Chunk) = .empty;

@@ -1029,7 +1029,7 @@ fn reconstructCapturedPackageWith(
     const shard_bytes = for (destination.objects.items) |object| {
         if (object.kind == .shard) break object.data;
     } else return error.TestMissingPublishedShard;
-    var manifest = try xet.recon.planFromShard(allocator, shard_bytes, file_hash);
+    var manifest = try xet.Manifest.fromShard(allocator, shard_bytes, file_hash);
     defer manifest.deinit(allocator);
     const Context = struct {
         store: *support.MemoryStore,
